@@ -9,6 +9,9 @@
 #include <type_traits>
 
 #include "quant/nvfp4.h"
+#if defined(CX_ARCH_PACK_BLACKWELL)
+#include "arch/blackwell/bw_ds41_sm120.h"
+#endif
 
 namespace vx::ds41::kern {
 
@@ -5454,6 +5457,11 @@ static inline bool use_volta_tc_dense() {
 void launch_linear_fp8_sm70(const __half* A, const uint8_t* W_fp8, const uint8_t* S_e8m0,
                             __half* C, int M, int N, int K, cudaStream_t stream) {
   if (M <= 0 || N <= 0 || K <= 0) return;
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  if (vx::arch::blackwell::bw_ds41_try_linear_fp8(A, W_fp8, S_e8m0, C, nullptr, M, N, K, stream)) {
+    return;
+  }
+#endif
   if (M > 16 && ds41_try_cublas_linear_fp8(A, W_fp8, S_e8m0, C, M, N, K, stream)) {
     return;
   }
@@ -5525,6 +5533,11 @@ void launch_linear_fp8_sm70(const __half* A, const uint8_t* W_fp8, const uint8_t
 void launch_linear_fp8_to_f32_sm70(const __half* A, const uint8_t* W_fp8, const uint8_t* S_e8m0,
                                    float* C, int M, int N, int K, cudaStream_t stream) {
   if (M <= 0 || N <= 0 || K <= 0) return;
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  if (vx::arch::blackwell::bw_ds41_try_linear_fp8(A, W_fp8, S_e8m0, nullptr, C, M, N, K, stream)) {
+    return;
+  }
+#endif
   if (M > 16 && ds41_try_cublas_linear_fp8_to_f32(A, W_fp8, S_e8m0, C, M, N, K, stream)) {
     return;
   }
@@ -5742,6 +5755,12 @@ void launch_fused_gate_up_swiglu_fp8_sm70(const __half* A,
                                           const uint8_t* W_up, const uint8_t* S_up,
                                           __half* out, __half* tmp_g, __half* tmp_u,
                                           int M, int N, int K, float limit, cudaStream_t stream) {
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  if (vx::arch::blackwell::bw_ds41_try_fused_gate_up_swiglu_fp8(
+          A, W_gate, S_gate, W_up, S_up, out, M, N, K, limit, stream)) {
+    return;
+  }
+#endif
   if (M == 1 && (K & 31) == 0) {
     k_fused_gate_up_swiglu_fp8_m1_sm70<<<(N + 3) / 4, 128, 0, stream>>>(
         A, W_gate, S_gate, W_up, S_up, out, N, K, limit);
@@ -6010,6 +6029,13 @@ void launch_moe_expert_sm70(const __half* x_all, const int32_t* tok_ids, const f
                             float* y_accum, float* scratch_inter,
                             int dim, int inter_dim, float swiglu_limit, cudaStream_t stream) {
   if (n_tok <= 0) return;
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  if (vx::arch::blackwell::bw_ds41_try_moe_mxfp4_single(
+          x_all, tok_ids, tok_weights, n_tok, packed_slab, expert_dtype,
+          y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream)) {
+    return;
+  }
+#endif
   if (is_vtq_dtype(expert_dtype)) {
     launch_moe_expert_vtq_sm70(x_all, tok_ids, tok_weights, n_tok, packed_slab, expert_dtype,
                                y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
@@ -6089,6 +6115,11 @@ void launch_moe_expert_sm70(const __half* x_all, const int32_t* tok_ids, const f
 
 void launch_moe_prequant_x_sm70(const __half* x_all, int M, int dim, DType expert_dtype, cudaStream_t stream) {
   if (M <= 0) return;
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  if (vx::arch::blackwell::bw_ds41_cache_prequant_x(x_all, M, dim, expert_dtype)) {
+    return;
+  }
+#endif
   if (is_vtq_dtype(expert_dtype)) {
     launch_moe_prequant_x_vtq_sm70(x_all, M, dim, stream);
     return;
@@ -6108,6 +6139,13 @@ void launch_moe_expert_prequant_sm70(const int32_t* tok_ids, const float* tok_we
                                      float* y_accum, float* scratch_inter,
                                      int dim, int inter_dim, float swiglu_limit, cudaStream_t stream) {
   if (n_tok <= 0) return;
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  if (vx::arch::blackwell::bw_ds41_try_moe_mxfp4_prequant(
+          tok_ids, tok_weights, n_tok, packed_slab, expert_dtype,
+          y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream)) {
+    return;
+  }
+#endif
   if (is_vtq_dtype(expert_dtype)) {
     launch_moe_expert_prequant_vtq_sm70(tok_ids, tok_weights, n_tok, packed_slab, expert_dtype,
                                         y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream);
@@ -6187,6 +6225,13 @@ void launch_moe_experts_batched_sm70(const __half* x_all, const int32_t* tok_ids
                                      int dim, int inter_dim, float swiglu_limit, cudaStream_t stream,
                                      int total_inter_rows, int M_prequant) {
   if (n_tasks <= 0) return;
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  if (vx::arch::blackwell::bw_ds41_try_moe_mxfp4_batched(
+          x_all, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok, expert_dtype,
+          y_accum, scratch_inter, dim, inter_dim, swiglu_limit, stream)) {
+    return;
+  }
+#endif
   if (is_vtq_dtype(expert_dtype)) {
     launch_moe_experts_batched_vtq_sm70(x_all, tok_ids, tok_weights, tasks_dev, n_tasks, max_n_tok,
                                         expert_dtype, y_accum, scratch_inter, dim, inter_dim, swiglu_limit,
