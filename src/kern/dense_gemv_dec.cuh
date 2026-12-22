@@ -971,6 +971,28 @@ template <> struct Unit<T_GGML_NVFP4> {
     const uint8_t* b = row + 36 * (u >> 1);
     const int half = u & 1;
     const uint32_t sw = ld16_al2(b + 2 * half);
+#if VX_ARCH_HAS_HW_FP4_CVT
+    const uint32_t sc_h2_u = ::vx::gpu::cvt_ue4m3x2_to_f16x2_u32(static_cast<uint16_t>(sw));
+    const float2 sc2 = __half22float2(*reinterpret_cast<const __half2*>(&sc_h2_u));
+    const float sc[2] = {sc2.x, sc2.y};
+#pragma unroll
+    for (int sub = 0; sub < 2; ++sub) {
+      const float s_val = sc[sub];
+      const uint2 q2 = ld8_unal(b + 4 + 16 * half + 8 * sub);
+      const uint32_t qw[2] = {q2.x, q2.y};
+#pragma unroll
+      for (int k = 0; k < 2; ++k) {
+        const uint32_t w4 = qw[k];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const uint32_t h2_u = ::vx::gpu::cvt_e2m1x2_to_f16x2_u32(static_cast<uint8_t>((w4 >> (8 * j)) & 0xffu));
+          const float2 fv = __half22float2(*reinterpret_cast<const __half2*>(&h2_u));
+          w[16 * sub + 4 * k + j] = __fmul_rn(s_val, fv.x);
+          w[16 * sub + 8 + 4 * k + j] = __fmul_rn(s_val, fv.y);
+        }
+      }
+    }
+#else
     const float sc[2] = {quant::nvfp::ue4m3_to_f32_half(static_cast<uint8_t>(sw & 0xffu)),
                          quant::nvfp::ue4m3_to_f32_half(static_cast<uint8_t>(sw >> 8))};
     const Iq4Table t = nvfp4_table();
@@ -989,6 +1011,7 @@ template <> struct Unit<T_GGML_NVFP4> {
         }
       }
     }
+#endif
   }
 };
 template <> struct Unit<T_Q1_0> {

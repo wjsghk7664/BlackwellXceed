@@ -13,7 +13,9 @@
 //      - 1x full-rate FP16: mma.m16n8k16.f16.f16 (Attention / GDN / GDP / VTQ intra-block)
 //   3. ABI-immune device capability probing via cudaDeviceGetAttribute (CUDA 12.8..13.x safe).
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 
@@ -115,6 +117,13 @@ __device__ __forceinline__ uint32_t ld_unaligned_u32(const uint8_t* p) {
   if (off == 0u) return lo;
   const uint32_t hi = ld_nc_noalloc_u32(base + 1);
   return __funnelshift_r(lo, hi, off * 8u);
+}
+
+// Fast-path 32-bit read-only load for naturally 4B-aligned 36B GGML_NVFP4 blocks (falls back safely if unaligned).
+__device__ __forceinline__ uint32_t ld_u32_fast_aligned4(const uint8_t* p) {
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+  if ((addr & 3u) == 0u) return ld_nc_noalloc_u32(p);
+  return ld_unaligned_u32(p);
 }
 
 // Native Blackwell 5th-gen Block-Scaled MXFP4 Tensor Core with byte-id selector `BID` in {0, 2}:
@@ -248,6 +257,27 @@ inline int recommended_group_m(const DeviceTraits& t) {
   if (t.l2_bytes >= 90 * 1024 * 1024) return 8;   // RTX 5090 (96 MB) / RTX PRO 6000 (128 MB)
   if (t.l2_bytes >= 44 * 1024 * 1024) return 6;   // RTX 5070 / 5070 Ti / 5080 (48-64 MB)
   return 4;                                        // RTX 5060 / 5060 Ti (32 MB) / DGX Spark (24 MB)
+}
+
+// Shape- and L2-aware 2D swizzle `group_m` (ported from BlackwellXceed-Dense bxd-v031):
+// Balances active A vs B L2 working set across every Blackwell SKU (32..128 MiB L2, 36..188 SMs).
+inline int select_bw_w4a4_group_m(const DeviceTraits& t, int M, int K, bool two_term, bool use_large) {
+  const int bm = use_large ? 128 : (two_term ? 64 : 128);
+  const int bn = use_large ? (two_term ? 128 : 256) : 128;
+  const int tok_tiles = std::max(1, (M + bm - 1) / bm);
+
+  const int env_gm = bw_env_int("VX_BW_GROUP_M", 0);
+  if (env_gm > 0) return std::clamp(env_gm, 1, tok_tiles);
+
+  const int active_ctas = use_large ? std::max(1, t.sms) : std::max(1, t.sms * 2);
+  const double a_tile_b = static_cast<double>(bm) * static_cast<double>(K) * (two_term ? 1.125 : 0.5625);
+  const double b_tile_b = static_cast<double>(bn) * static_cast<double>(K) * 0.5625;
+  const double l2_budget = std::max(16.0 * 1024.0 * 1024.0, 0.55 * static_cast<double>(t.l2_bytes));
+  const int ideal_gm = static_cast<int>(std::lround(std::sqrt(
+      static_cast<double>(active_ctas) * b_tile_b / std::max(1.0, a_tile_b))));
+  const int max_a_gm = std::max(4, static_cast<int>((0.35 * l2_budget) / std::max(1.0, a_tile_b)));
+  const int cap_gm = std::min({16, tok_tiles, max_a_gm});
+  return std::clamp(ideal_gm, std::min(4, tok_tiles), std::max(1, cap_gm));
 }
 
 // DGX Spark (24 MB L2, 227 GB/s LPDDR5X) benefits from tighter prefill chunking below 24K ctx

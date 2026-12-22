@@ -643,7 +643,7 @@ inline bool launch_bw_mxfp8_linear(
   const unsigned qg = static_cast<unsigned>(std::clamp<int64_t>((total_blks + 31) / 32, 1, 65535));
   k_bw_quant_act_mxfp8_sm120<SrcT><<<qg, 256, 0, s>>>(x, ldx, M, K, sc.a_codes, sc.a_scales);
 
-  const int gm = recommended_group_m(dt);
+  const int gm = select_bw_w4a4_group_m(dt, M, K, false, false);
   if (M <= 64) {
     constexpr int kBM = 64, kBN = 64;
     constexpr size_t kAStage = kBM * 128 + kBM * 4;
@@ -1109,7 +1109,7 @@ inline bool try_launch_bw_hc3_vtq_gu(
   if (!is_blackwell_sm12x(cc) || !vx::quant::vtq::is_vtq(gu_type)) return false;
   if (d.H <= 0 || (d.H & 127) != 0 || d.ff <= 0 || cells <= 0) return false;
   const int64_t gu_rb = slab / d.ff;
-  const unsigned gy = static_cast<unsigned>(std::min(cells, 64));
+  const unsigned gy = static_cast<unsigned>(std::min(cells, 256));
   const dim3 g_gu(static_cast<unsigned>((d.ff + 31) / 32), gy);
   switch (gu_type) {
 #define XBW_VGU(V)                                                                                                  \
@@ -1136,7 +1136,7 @@ inline bool try_launch_bw_hc3_vtq_down(
     cudaStream_t s, int cc) {
   if (!is_blackwell_sm12x(cc) || !vx::quant::vtq::is_vtq(down_type)) return false;
   if (d.ff <= 0 || (d.ff & 127) != 0 || d.H <= 0 || cells <= 0) return false;
-  const unsigned gy = static_cast<unsigned>(std::min(cells, 64));
+  const unsigned gy = static_cast<unsigned>(std::min(cells, 256));
   const dim3 g_dn(static_cast<unsigned>((d.H + 31) / 32), gy);
   switch (down_type) {
 #define XBW_VDN(V)                                                                                                  \

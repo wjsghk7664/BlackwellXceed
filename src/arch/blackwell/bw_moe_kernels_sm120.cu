@@ -101,7 +101,7 @@ bool bw_try_launch_hc3_fp4_decode(
   if (dn_vtq) {
     return try_launch_bw_hc3_vtq_down(down_type, G, hbuf, d, slab, down_row, dbuf, cells, s, cc);
   }
-  const unsigned gy = static_cast<unsigned>(std::min(cells, 64));
+  const unsigned gy = static_cast<unsigned>(std::min(cells, 256));
   const dim3 g_dn(static_cast<unsigned>((d.H + 31) / 32), gy);
   if (down_type == vx::kern::T_GGML_NVFP4) {
     k_bw_fp4_hc3_down_sm120<Fp4WeightLayout::GgmlNvfp4><<<g_dn, 256, 0, s>>>(
@@ -133,24 +133,31 @@ bool bw_try_launch_hc3_fp4_gu(
   }
   if (d.H <= 0 || (d.H & 63) != 0 || d.ff <= 0 || (d.ff & 63) != 0 || cells <= 0) return false;
   const int64_t gu_rb = slab / d.ff;
-  const unsigned gy = static_cast<unsigned>(std::min(cells, 64));
+  const unsigned gy = static_cast<unsigned>(std::min(cells, 256));
   const dim3 g_gu(static_cast<unsigned>((d.ff + 7) / 8), gy);
+  const bool use_smem_x = (d.H <= 4096) && ((d.H & 3) == 0);
+  const size_t gu_smem = use_smem_x ? (4ull * static_cast<size_t>(d.H) * sizeof(__half)) : 0ull;
+  auto launch_gu = [&]<Fp4WeightLayout WL>() {
+    if (use_smem_x) {
+      k_bw_fp4_hc3_gu_swiglu_sm120<WL, true><<<g_gu, 256, gu_smem, s>>>(
+          G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok, G->ent_dst,
+          x, slab, gu_rb, d.ff, d.H, swiglu_limit, hbuf);
+    } else {
+      k_bw_fp4_hc3_gu_swiglu_sm120<WL, false><<<g_gu, 256, 0, s>>>(
+          G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok, G->ent_dst,
+          x, slab, gu_rb, d.ff, d.H, swiglu_limit, hbuf);
+    }
+  };
   if (gu_type == vx::kern::T_GGML_NVFP4) {
-    k_bw_fp4_hc3_gu_swiglu_sm120<Fp4WeightLayout::GgmlNvfp4><<<g_gu, 256, 0, s>>>(
-        G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok, G->ent_dst,
-        x, slab, gu_rb, d.ff, d.H, swiglu_limit, hbuf);
+    launch_gu.template operator()<Fp4WeightLayout::GgmlNvfp4>();
     return true;
   }
   if (gu_type == vx::kern::T_MXFP4) {
-    k_bw_fp4_hc3_gu_swiglu_sm120<Fp4WeightLayout::GgmlMxfp4><<<g_gu, 256, 0, s>>>(
-        G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok, G->ent_dst,
-        x, slab, gu_rb, d.ff, d.H, swiglu_limit, hbuf);
+    launch_gu.template operator()<Fp4WeightLayout::GgmlMxfp4>();
     return true;
   }
   if (gu_type == vx::kern::T_NVFP4) {
-    k_bw_fp4_hc3_gu_swiglu_sm120<Fp4WeightLayout::VxNvfp4><<<g_gu, 256, 0, s>>>(
-        G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok, G->ent_dst,
-        x, slab, gu_rb, d.ff, d.H, swiglu_limit, hbuf);
+    launch_gu.template operator()<Fp4WeightLayout::VxNvfp4>();
     return true;
   }
   return false;
