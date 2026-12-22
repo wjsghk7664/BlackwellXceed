@@ -17,7 +17,8 @@ struct DiscoveredServeBundle {
   std::filesystem::path model_path;    // Primary .gguf (shard 1), .fitq file, or DS41 model directory
   std::filesystem::path drafter_path;  // Auto-discovered sibling DFlash / MTP drafter (optional)
   std::filesystem::path vision_path;   // Auto-discovered sibling mmproj vision projector (optional)
-  std::string model_id;                // Invariant display / router ID (shard-1 stem for splits, stem/qualified for singles)
+  std::vector<std::filesystem::path> shard_paths;  // Exact verified 1-per-index shard paths (1..N) for split GGUF
+  std::string model_id;                // Stable canonical ID (<subdir>/<stem> in subdirs, shard-1 stem for splits)
   std::string display_name;            // Short base stem (without -00001-of-NNNNN for split GGUF)
   std::string source_dir;              // Canonical directory holding primary model file
   std::string quant_tag;               // Inferred quantization tag (e.g., Q4_K_M, FITQ_T3P5)

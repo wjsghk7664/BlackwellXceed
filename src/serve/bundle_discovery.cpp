@@ -12,6 +12,16 @@
 #include <sstream>
 #include <unordered_map>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <nlohmann/json.hpp>
 
 #include "gguf/gguf.h"
@@ -97,31 +107,131 @@ std::string dir_label_for_model_id(const fs::path& dir) {
   return fn;
 }
 
-bool is_direct_child_of_canonical_root(const fs::path& child, const fs::path& canon_root) {
-  const fs::path c = strip_trailing_separators(child);
+// Relative directory label under canonical root using forward slashes ("" when `dir == canon_root`).
+std::string relative_dir_label(const fs::path& dir, const fs::path& canon_root) {
+  const fs::path d = strip_trailing_separators(dir);
+  const fs::path r = strip_trailing_separators(canon_root);
+  if (d.empty() || r.empty()) return {};
+  std::error_code ec;
+  if (d == r || (fs::equivalent(d, r, ec) && !ec)) return {};
+  ec.clear();
+  const fs::path rel = fs::relative(d, r, ec);
+  if (ec || rel.empty()) return dir_label_for_model_id(d);
+  std::string out;
+  for (const auto& part : rel) {
+    const std::string s = vx::platform::path_to_utf8(part);
+    if (s.empty() || s == "." || s == "..") continue;
+    if (!out.empty()) out.push_back('/');
+    out += s;
+  }
+  return out;
+}
+
+// Fail-closed check for POSIX symlinks and Windows symlinks / NTFS directory junctions / reparse points.
+bool is_symlink_or_reparse_point(const fs::path& p) {
+  std::error_code ec;
+  const fs::file_status st = fs::symlink_status(p, ec);
+  if (ec) return true;
+  if (fs::is_symlink(st)) return true;
+#if defined(_WIN32)
+  const DWORD attrs = GetFileAttributesW(p.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES) return true;
+  if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return true;
+#endif
+  return false;
+}
+
+// Path-component prefix check on canonicalized paths (`canon_cand` strictly inside `canon_root`, or equal if `allow_equal`).
+bool is_canonical_within_root(const fs::path& canon_cand, const fs::path& canon_root, bool allow_equal = false) {
+  const fs::path c = strip_trailing_separators(canon_cand);
   const fs::path r = strip_trailing_separators(canon_root);
   if (c.empty() || r.empty()) return false;
   std::error_code ec;
-  if (fs::equivalent(c, r, ec) && !ec) return false;
-  if (!c.has_parent_path()) return false;
+  if (c == r || (fs::equivalent(c, r, ec) && !ec)) return allow_equal;
+
+  size_t r_len = 0;
+  for (auto it = r.begin(); it != r.end(); ++it) ++r_len;
+  size_t c_len = 0;
+  fs::path prefix;
+  for (auto it = c.begin(); it != c.end(); ++it) {
+    ++c_len;
+    if (c_len <= r_len) prefix /= *it;
+  }
+  if (c_len < r_len) return false;
+  if (c_len == r_len) {
+    ec.clear();
+    return allow_equal && (c == r || (fs::equivalent(c, r, ec) && !ec));
+  }
   ec.clear();
-  if (fs::equivalent(c.parent_path(), r, ec) && !ec) return true;
-  return c.parent_path() == r;
+  return prefix == r || (fs::equivalent(prefix, r, ec) && !ec);
 }
 
+// Strict cache containment guard (P0-1):
+// 1. Inspects `symlink_status` (+ Win32 FILE_ATTRIBUTE_REPARSE_POINT) on `cand` AND EVERY ancestor
+//    directory component from `cand.parent_path()` up to `canon_root`.
+// 2. Canonicalizes `cand.parent_path()` and verifies component-prefix containment within `canon_root`.
+// 3. Canonicalizes `cand` and verifies strict component-prefix containment within `canon_root`.
 bool is_strictly_inside_canonical_root(const fs::path& cand, const fs::path& canon_root) {
   const fs::path r = strip_trailing_separators(canon_root);
-  std::error_code ec;
-  const fs::path c = strip_trailing_separators(fs::canonical(cand, ec));
-  if (ec || c.empty() || r.empty()) return false;
-  if (fs::equivalent(c, r, ec) && !ec) return false;
-  fs::path cur = c;
-  while (cur.has_parent_path() && cur.parent_path() != cur) {
-    cur = cur.parent_path();
-    ec.clear();
-    if ((fs::equivalent(cur, r, ec) && !ec) || cur == r) return true;
+  const fs::path clean_cand = strip_trailing_separators(cand);
+  if (clean_cand.empty() || r.empty()) return false;
+  if (is_symlink_or_reparse_point(clean_cand)) return false;
+
+  std::error_code eq_ec;
+  if (clean_cand == r || (fs::equivalent(clean_cand, r, eq_ec) && !eq_ec)) return false;
+
+  if (!clean_cand.has_parent_path()) return false;
+  fs::path cur = strip_trailing_separators(clean_cand.parent_path());
+  bool reached_root = false;
+  while (!cur.empty()) {
+    if (cur == r) {
+      reached_root = true;
+      break;
+    }
+    if (is_symlink_or_reparse_point(cur)) return false;
+    std::error_code ec;
+    if (fs::equivalent(cur, r, ec) && !ec) {
+      reached_root = true;
+      break;
+    }
+    if (!cur.has_parent_path() || cur.parent_path() == cur) break;
+    cur = strip_trailing_separators(cur.parent_path());
   }
-  return false;
+  if (!reached_root) return false;
+
+  std::error_code ec;
+  const fs::path parent = strip_trailing_separators(clean_cand.parent_path());
+  const fs::path canon_parent = fs::canonical(parent, ec);
+  if (ec || !is_canonical_within_root(canon_parent, r, /*allow_equal=*/true)) return false;
+
+  ec.clear();
+  const fs::path canon_cand = fs::canonical(clean_cand, ec);
+  if (ec || !is_canonical_within_root(canon_cand, r, /*allow_equal=*/false)) return false;
+  return true;
+}
+
+// Verify an entire directory tree contains no symlinks/junctions/reparse points before `fs::remove_all`.
+bool dir_tree_safe_to_remove(const fs::path& dir, const fs::path& canon_root) {
+  if (!is_strictly_inside_canonical_root(dir, canon_root)) return false;
+  std::vector<fs::path> stack;
+  stack.push_back(strip_trailing_separators(dir));
+  while (!stack.empty()) {
+    const fs::path cur = std::move(stack.back());
+    stack.pop_back();
+    std::error_code ec;
+    for (const auto& ent : fs::directory_iterator(cur, ec)) {
+      if (ec) return false;
+      const fs::path ep = ent.path();
+      if (is_symlink_or_reparse_point(ep)) return false;
+      const fs::file_status st = fs::symlink_status(ep, ec);
+      if (ec) return false;
+      if (st.type() == fs::file_type::directory) {
+        stack.push_back(ep);
+      }
+    }
+    if (ec) return false;
+  }
+  return true;
 }
 
 struct SplitShardInfo {
@@ -260,6 +370,7 @@ void attach_siblings(const fs::path& dir,
 
 struct ScannedServeEntry {
   fs::path path;  // Primary file (shard 1 for split GGUF) or DS41 dir
+  std::vector<fs::path> shard_paths;  // Exact verified 1-per-index shard paths (1..N) for split GGUF
   std::string base_name;
   uint64_t total_bytes = 0;
   int shard_count = 1;
@@ -269,9 +380,11 @@ struct ScannedServeEntry {
 };
 
 // Scans a single directory for complete, runnable model entries:
-// - Split GGUF groups are keyed strictly by `(base_stem, shard_total)` and MUST have all shards `1..shard_total`!
-// - Incomplete or inconsistent split groups are rejected rather than returned as broken bundles.
-std::vector<ScannedServeEntry> scan_runnable_entries_in_dir(const fs::path& dir) {
+// - Split GGUF groups are keyed strictly by `(base_stem, shard_total)` and MUST have exact 1-per-index
+//   shards `1..shard_total` with NO duplicate shard indices (e.g. `.gguf` + `.GGUF`)!
+// - Incomplete or inconsistent/duplicate-shard split groups are rejected rather than returned as broken bundles.
+std::vector<ScannedServeEntry> scan_runnable_entries_in_dir(const fs::path& dir,
+                                                            const fs::path* enforce_canon_root = nullptr) {
   std::vector<ScannedServeEntry> out;
   std::error_code ec;
   if (dir.empty() || !fs::is_directory(dir, ec)) return out;
@@ -279,14 +392,16 @@ std::vector<ScannedServeEntry> scan_runnable_entries_in_dir(const fs::path& dir)
   struct SplitGroup {
     fs::path shard1_path;
     uint64_t total_bytes = 0;
-    std::set<int> seen_shards;
+    std::map<int, fs::path> shard_paths;
     bool inconsistent = false;
   };
   std::map<std::pair<std::string, int>, SplitGroup> split_groups;
   std::vector<fs::path> single_files;
 
   for (const auto& e : fs::directory_iterator(dir, ec)) {
+    if (enforce_canon_root && is_symlink_or_reparse_point(e.path())) continue;
     if (!e.is_regular_file(ec)) continue;
+    if (enforce_canon_root && !is_strictly_inside_canonical_root(e.path(), *enforce_canon_root)) continue;
     const std::string fname = vx::platform::path_to_utf8(e.path().filename());
     if (is_vision_filename(fname) || is_drafter_filename(fname)) continue;
     if (ends_with_ci(fname, ".fitq")) {
@@ -300,10 +415,14 @@ std::vector<ScannedServeEntry> scan_runnable_entries_in_dir(const fs::path& dir)
         if (sp.shard_idx < 1 || sp.shard_idx > sp.shard_total || sp.shard_total < 1) {
           g.inconsistent = true;
         } else {
-          g.seen_shards.insert(sp.shard_idx);
+          const auto [it, inserted] = g.shard_paths.emplace(sp.shard_idx, e.path());
+          (void)it;
+          if (!inserted) {
+            g.inconsistent = true;  // Duplicate shard index (e.g. .gguf + .GGUF)!
+          }
         }
         g.total_bytes += ec ? 0ull : fsz;
-        if (sp.shard_idx == 1) g.shard1_path = e.path();
+        if (sp.shard_idx == 1 && !g.inconsistent) g.shard1_path = e.path();
       } else {
         single_files.push_back(e.path());
       }
@@ -327,12 +446,17 @@ std::vector<ScannedServeEntry> scan_runnable_entries_in_dir(const fs::path& dir)
   for (const auto& [key, g] : split_groups) {
     const auto& [stem, shard_total] = key;
     if (g.inconsistent || shard_total < 1 || g.shard1_path.empty()) continue;
-    if (static_cast<int>(g.seen_shards.size()) != shard_total ||
-        *g.seen_shards.begin() != 1 || *g.seen_shards.rbegin() != shard_total) {
+    if (static_cast<int>(g.shard_paths.size()) != shard_total ||
+        g.shard_paths.begin()->first != 1 || g.shard_paths.rbegin()->first != shard_total) {
       continue;
     }
     ScannedServeEntry e;
     e.path = g.shard1_path;
+    e.shard_paths.reserve(g.shard_paths.size());
+    for (const auto& [idx, spath] : g.shard_paths) {
+      (void)idx;
+      e.shard_paths.push_back(spath);
+    }
     e.base_name = stem;
     e.total_bytes = g.total_bytes;
     e.shard_count = shard_total;
@@ -419,8 +543,9 @@ DiscoveredServeBundle discover_serve_bundle(const std::filesystem::path& input,
           break;
         }
       }
-      if (!found) return DiscoveredServeBundle{};  // Incomplete split GGUF group rejected!
+      if (!found) return DiscoveredServeBundle{};  // Incomplete or duplicate-shard split GGUF group rejected!
       out.model_path = found->path;
+      out.shard_paths = found->shard_paths;
       out.total_bytes = found->total_bytes;
       out.shard_count = found->shard_count;
       out.display_name = found->base_name;
@@ -450,6 +575,7 @@ DiscoveredServeBundle discover_serve_bundle(const std::filesystem::path& input,
   });
   const auto& best = entries.front();
   out.model_path = best.path;
+  out.shard_paths = best.shard_paths;
   out.total_bytes = best.total_bytes;
   out.shard_count = best.shard_count;
   out.is_fitq = best.is_fitq;
@@ -479,21 +605,23 @@ std::vector<DiscoveredServeBundle> scan_serve_models_dir(const std::filesystem::
 
   auto collect_dir = [&](const fs::path& raw_d, bool is_root_dir) {
     const fs::path d = strip_trailing_separators(raw_d);
-    const auto entries = scan_runnable_entries_in_dir(d);
+    if (!is_root_dir && !is_strictly_inside_canonical_root(d, root)) return;
+    const auto entries = scan_runnable_entries_in_dir(d, &root);
     if (entries.empty()) return;
 
-    // Invariant intrinsic IDs matching Codex R4-R12:
-    // - single `.gguf` / `.fitq` -> `raw_stem` (`m`)
-    // - split GGUF -> shard-1 stem (`m-00001-of-00002`), NEVER shifting to `m` when siblings are deleted!
-    // - same-dir dup-ext singles (`m.GGUF` + `m.gguf` or `m.gguf` + `m.fitq`):
-    //   root gets `raw_filename`, child subdir gets `<dir>/<raw_filename>` from the start!
+    // Stable canonical IDs (P0-2 + Codex R4-R12):
+    // - root single `.gguf` / `.fitq` -> `raw_stem` (`m`), or `raw_filename` on same-dir dup-ext
+    // - root split GGUF -> shard-1 stem (`m-00001-of-00002`), NEVER shifting when siblings are deleted
+    // - subdirectory models ALWAYS get a stable directory-qualified canonical ID (`<rel_dir>/<stem>`,
+    //   or `<rel_dir>/<raw_filename>` on dup-ext, or `<rel_dir>` for DS41 dirs) even when alone, so adding
+    //   `a__repo/m.gguf` alongside `b__repo/m.gguf` NEVER shifts `b__repo/m`'s ID!
     std::unordered_map<std::string, int> single_stem_counts;
     for (const auto& e : entries) {
       if (!e.is_split && !e.is_ds41_dir) {
         single_stem_counts[vx::platform::path_to_utf8(e.path.stem())]++;
       }
     }
-    const std::string parent_name = dir_label_for_model_id(d);
+    const std::string rel_dir = is_root_dir ? std::string() : relative_dir_label(d, root);
     for (const auto& e : entries) {
       const fs::path canon = fs::weakly_canonical(e.path, ec);
       const std::string pkey = vx::platform::path_to_utf8(ec ? e.path : canon);
@@ -501,6 +629,7 @@ std::vector<DiscoveredServeBundle> scan_serve_models_dir(const std::filesystem::
 
       DiscoveredServeBundle b{};
       b.model_path = e.path;
+      b.shard_paths = e.shard_paths;
       b.total_bytes = e.total_bytes;
       b.shard_count = e.shard_count;
       b.is_fitq = e.is_fitq;
@@ -513,19 +642,18 @@ std::vector<DiscoveredServeBundle> scan_serve_models_dir(const std::filesystem::
       const std::string raw_stem = e.is_ds41_dir ? e.base_name : vx::platform::path_to_utf8(e.path.stem());
       const std::string raw_filename = e.is_ds41_dir ? e.base_name : vx::platform::path_to_utf8(e.path.filename());
       const bool dup_ext_single = (!e.is_split && !e.is_ds41_dir && single_stem_counts[raw_stem] > 1);
-      std::string intrinsic_name = raw_stem;
-      if (dup_ext_single) {
-        intrinsic_name = (!is_root_dir && !parent_name.empty()) ? (parent_name + "/" + raw_filename) : raw_filename;
+      std::string intrinsic_name;
+      if (e.is_ds41_dir) {
+        intrinsic_name = (!is_root_dir && !rel_dir.empty()) ? rel_dir : raw_stem;
+      } else {
+        const std::string leaf = dup_ext_single ? raw_filename : raw_stem;
+        intrinsic_name = (!is_root_dir && !rel_dir.empty()) ? (rel_dir + "/" + leaf) : leaf;
       }
 
       std::string id = intrinsic_name;
       if (!used_ids.insert(id).second) {
         int suffix = 2;
-        if (!is_root_dir && !parent_name.empty() && intrinsic_name.find('/') == std::string::npos) {
-          id = parent_name + "/" + intrinsic_name;
-        } else {
-          id = intrinsic_name + "-" + std::to_string(suffix++);
-        }
+        id = intrinsic_name + "-" + std::to_string(suffix++);
         while (!used_ids.insert(id).second) {
           id = intrinsic_name + "-" + std::to_string(suffix++);
         }
@@ -533,11 +661,11 @@ std::vector<DiscoveredServeBundle> scan_serve_models_dir(const std::filesystem::
       if (!e.is_split && !e.is_ds41_dir) {
         if (is_root_dir) {
           used_ids.insert(raw_filename);
-        } else if (!parent_name.empty()) {
-          used_ids.insert(parent_name + "/" + raw_filename);
+        } else if (!rel_dir.empty()) {
+          used_ids.insert(rel_dir + "/" + raw_filename);
         }
         if (dup_ext_single) {
-          used_ids.insert(raw_stem);
+          used_ids.insert(is_root_dir ? raw_stem : (rel_dir + "/" + raw_stem));
         }
       }
       b.model_id = id;
@@ -551,10 +679,12 @@ std::vector<DiscoveredServeBundle> scan_serve_models_dir(const std::filesystem::
   // Level 0: direct files in `root`
   collect_dir(root, /*is_root_dir=*/true);
 
-  // Level 1 & Level 2 subdirectories (sorted deterministically)
+  // Level 1 & Level 2 subdirectories (sorted deterministically; NEVER traverse symlinks/junctions!)
   std::vector<fs::path> level1;
   for (const auto& e : fs::directory_iterator(root, ec)) {
-    if (e.is_directory(ec)) level1.push_back(root / e.path().filename());
+    const fs::path ep = root / e.path().filename();
+    if (is_symlink_or_reparse_point(ep)) continue;
+    if (e.is_directory(ec)) level1.push_back(ep);
   }
   std::sort(level1.begin(), level1.end());
   for (const auto& sub : level1) {
@@ -564,7 +694,9 @@ std::vector<DiscoveredServeBundle> scan_serve_models_dir(const std::filesystem::
     if (out.size() > before) continue;
     std::vector<fs::path> level2;
     for (const auto& e2 : fs::directory_iterator(sub, ec)) {
-      if (e2.is_directory(ec)) level2.push_back(sub / e2.path().filename());
+      const fs::path ep2 = sub / e2.path().filename();
+      if (is_symlink_or_reparse_point(ep2)) continue;
+      if (e2.is_directory(ec)) level2.push_back(ep2);
     }
     std::sort(level2.begin(), level2.end());
     for (const auto& sub2 : level2) {
@@ -660,11 +792,15 @@ bool remove_cached_serve_model(std::string_view query,
   std::vector<fs::path> repo_ci_matches;
   if (is_hf_prefix || q.find('/') != std::string::npos || q.find("__") != std::string::npos) {
     for (const auto& ent : fs::directory_iterator(root, ec)) {
-      if (!ent.is_directory(ec)) continue;
-      const std::string dn_exact = vx::platform::path_to_utf8(ent.path().filename());
+      const fs::path ep = root / ent.path().filename();
+      // Include reparse-point directories in repo matching so `dir_tree_safe_to_remove` emits
+      // an explicit security refusal rather than silently falling through!
+      const bool looks_dir = ent.is_directory(ec) || is_symlink_or_reparse_point(ep);
+      if (!looks_dir) continue;
+      const std::string dn_exact = vx::platform::path_to_utf8(ep.filename());
       const std::string dn_low = to_lower_ascii(dn_exact);
-      if (dn_exact == q || dn_exact == q_slug) repo_exact_matches.push_back(ent.path());
-      if (dn_low == q_low || dn_low == q_slug_low) repo_ci_matches.push_back(ent.path());
+      if (dn_exact == q || dn_exact == q_slug) repo_exact_matches.push_back(ep);
+      if (dn_low == q_low || dn_low == q_slug_low) repo_ci_matches.push_back(ep);
     }
   }
   auto resolve_unique_repo_dir = [&](std::string& rerr) -> fs::path {
@@ -689,8 +825,8 @@ bool remove_cached_serve_model(std::string_view query,
       err_out = "no cached repository matched '" + std::string(query) + "'";
       return false;
     }
-    if (!is_strictly_inside_canonical_root(rd, root)) {
-      err_out = "refusing to delete path outside cache directory";
+    if (!dir_tree_safe_to_remove(rd, root)) {
+      err_out = "refusing to delete symlink/junction or path outside cache directory";
       return false;
     }
     fs::remove_all(rd, ec);
@@ -704,25 +840,16 @@ bool remove_cached_serve_model(std::string_view query,
 
   const auto bundles = scan_serve_models_dir(root, false, false);
 
-  // Two-pass ID/alias resolution matching Codex R4-R12:
+  // Two-pass ID/alias resolution (P0-2 + Codex R4-R12):
   // Pass 1 finalizes ALL display IDs and global/per-dir stem & filename counts so NO alias shadows a listed ID!
+  // Subdirectory models carry stable directory-qualified canonical IDs (`<rel_dir>/<stem>`); bare short stems
+  // match ONLY when exact root match OR strictly unique across the entire cache (else explicit ambiguity error!).
   std::set<std::string> all_display_ids_exact;
   std::set<std::string> all_display_ids_ci;
-  std::unordered_map<std::string, int> global_stem_counts_exact;
-  std::unordered_map<std::string, int> global_stem_counts_ci;
-  std::unordered_map<std::string, int> single_filename_counts_exact;
-  std::unordered_map<std::string, int> single_filename_counts_ci;
   std::map<std::pair<std::string, std::string>, int> dir_stem_counts;
   for (const auto& b : bundles) {
     all_display_ids_exact.insert(b.model_id);
     all_display_ids_ci.insert(to_lower_ascii(b.model_id));
-    global_stem_counts_exact[b.display_name]++;
-    global_stem_counts_ci[to_lower_ascii(b.display_name)]++;
-    if (b.shard_count == 1 && !b.is_ds41_dir) {
-      const std::string fn = vx::platform::path_to_utf8(b.model_path.filename());
-      single_filename_counts_exact[fn]++;
-      single_filename_counts_ci[to_lower_ascii(fn)]++;
-    }
     dir_stem_counts[{b.source_dir, b.display_name}]++;
   }
 
@@ -732,9 +859,9 @@ bool remove_cached_serve_model(std::string_view query,
   bool has_repo_conflict_model = false;
 
   for (const auto& b : bundles) {
-    const fs::path sd = vx::platform::utf8_path(b.source_dir);
-    const bool in_subdir = is_direct_child_of_canonical_root(sd, root);
-    const std::string dir_lbl = dir_label_for_model_id(sd);
+    const fs::path sd = strip_trailing_separators(vx::platform::utf8_path(b.source_dir));
+    const std::string rel_dir = relative_dir_label(sd, root);
+    const bool in_subdir = !rel_dir.empty();
     const std::string shard1_stem = b.is_ds41_dir ? b.display_name : vx::platform::path_to_utf8(b.model_path.stem());
     const std::string raw_filename = b.is_ds41_dir ? b.display_name : vx::platform::path_to_utf8(b.model_path.filename());
     const bool stem_unique_in_dir = (dir_stem_counts[{b.source_dir, b.display_name}] == 1);
@@ -755,31 +882,28 @@ bool remove_cached_serve_model(std::string_view query,
       if (all_display_ids_exact.count(a) == 0) exact_only_aliases.insert(a);
     };
 
-    if (in_subdir && !dir_lbl.empty()) {
-      if (b.model_id.find('/') == std::string::npos) {
-        add_alias(dir_lbl + "/" + b.model_id, true, true);
-      }
-      add_alias(dir_lbl + "/" + shard1_stem, true, true);
+    if (in_subdir) {
+      add_alias(rel_dir + "/" + shard1_stem, true, true);
       if (stem_unique_in_dir) {
-        add_alias(dir_lbl + "/" + b.display_name, true, true);
+        add_alias(rel_dir + "/" + b.display_name, true, true);
       }
       if (b.shard_count == 1 && !b.is_ds41_dir) {
-        add_exact_only_alias(dir_lbl + "/" + raw_filename);
-        if (b.model_id.find('/') == std::string::npos && single_filename_counts_exact[raw_filename] == 1) {
-          add_exact_only_alias(raw_filename);
-        }
+        add_exact_only_alias(rel_dir + "/" + raw_filename);
+        add_exact_only_alias(raw_filename);
       }
-    } else if (b.shard_count == 1 && !b.is_ds41_dir) {
-      add_exact_only_alias(raw_filename);
-    }
-
-    if (b.shard_count > 1) {
-      const std::string low_dn = to_lower_ascii(b.display_name);
-      const bool glob_exact = (global_stem_counts_exact[b.display_name] == 1) &&
-                              (single_filename_counts_exact.count(b.display_name) == 0);
-      const bool glob_ci = (global_stem_counts_ci[low_dn] == 1) &&
-                           (single_filename_counts_ci.count(low_dn) == 0);
-      add_alias(b.display_name, glob_exact, glob_ci);
+      // Bare short stem aliases: registered unconditionally unless shadowing a listed canonical ID;
+      // if multiple bundles share the bare stem, `alias_exact_matches.size() > 1` refuses with ambiguity error!
+      add_alias(b.display_name, true, true);
+      if (b.shard_count > 1) {
+        add_alias(shard1_stem, true, true);
+      }
+    } else {
+      if (b.shard_count == 1 && !b.is_ds41_dir) {
+        add_exact_only_alias(raw_filename);
+      }
+      if (b.shard_count > 1) {
+        add_alias(b.display_name, true, true);
+      }
     }
 
     if (exact_aliases.count(q) > 0 || exact_only_aliases.count(q) > 0) {
@@ -807,11 +931,10 @@ bool remove_cached_serve_model(std::string_view query,
         conflict_ids.insert(b.model_id);
         conflict_ids.insert(b.display_name);
         if (b.shard_count == 1 && !b.is_ds41_dir) conflict_ids.insert(raw_filename);
-        if (!dir_lbl.empty()) {
-          conflict_ids.insert(dir_lbl + "/" + shard1_stem);
-          conflict_ids.insert(dir_lbl + "/" + b.display_name);
-          if (b.shard_count == 1 && !b.is_ds41_dir) conflict_ids.insert(dir_lbl + "/" + raw_filename);
-          if (b.model_id.find('/') == std::string::npos) conflict_ids.insert(dir_lbl + "/" + b.model_id);
+        if (!rel_dir.empty()) {
+          conflict_ids.insert(rel_dir + "/" + shard1_stem);
+          conflict_ids.insert(rel_dir + "/" + b.display_name);
+          if (b.shard_count == 1 && !b.is_ds41_dir) conflict_ids.insert(rel_dir + "/" + raw_filename);
         }
         for (const auto& cid : conflict_ids) {
           if (cid == q || to_lower_ascii(cid) == q_low) {
@@ -866,8 +989,8 @@ bool remove_cached_serve_model(std::string_view query,
     size_t ci_conflicts = 0;
     for (const auto& other : bundles) {
       if (&other == cand) continue;
-      const fs::path osd = vx::platform::utf8_path(other.source_dir);
-      const std::string odir = is_direct_child_of_canonical_root(osd, root) ? dir_label_for_model_id(osd) : std::string();
+      const fs::path osd = strip_trailing_separators(vx::platform::utf8_path(other.source_dir));
+      const std::string odir = relative_dir_label(osd, root);
       const std::string ofn = other.is_ds41_dir ? other.display_name : vx::platform::path_to_utf8(other.model_path.filename());
       bool collides = (to_lower_ascii(other.display_name) == q_low) || (to_lower_ascii(ofn) == q_low);
       if (!collides && !odir.empty()) {
@@ -892,10 +1015,14 @@ bool remove_cached_serve_model(std::string_view query,
 
   if (target != nullptr) {
     if (!is_strictly_inside_canonical_root(target->model_path, root)) {
-      err_out = "refusing to delete path outside cache directory";
+      err_out = "refusing to delete symlink/junction or path outside cache directory";
       return false;
     }
     if (target->is_ds41_dir) {
+      if (!dir_tree_safe_to_remove(target->model_path, root)) {
+        err_out = "refusing to delete directory containing symlink/junction outside cache directory";
+        return false;
+      }
       fs::remove_all(target->model_path, ec);
       if (ec) {
         err_out = "failed to remove '" + vx::platform::path_to_utf8(target->model_path) + "': " + ec.message();
@@ -908,24 +1035,57 @@ bool remove_cached_serve_model(std::string_view query,
     const std::string main_fn = vx::platform::path_to_utf8(target->model_path.filename());
     const SplitShardInfo target_si = parse_split_gguf_name(main_fn);
     bool removed_any = false;
-    auto remove_sidecars = [](const fs::path& p) {
+    auto remove_sidecars = [&](const fs::path& p) {
       std::error_code rec;
       for (const char* ext : {".vx_rev", ".bxd_rev"}) {
         fs::path sp = p;
         sp += ext;
-        (void)fs::remove(sp, rec);
+        if (fs::exists(sp, rec) && !rec && is_strictly_inside_canonical_root(sp, root)) {
+          (void)fs::remove(sp, rec);
+        }
       }
     };
     if (target_si.is_split) {
+      // P0-3: Re-verify exact 1-per-index split shard paths on disk before deleting ANY shard!
+      // Refuse deletion if duplicate shard indices or out-of-range shards or symlinks/junctions exist.
+      std::map<int, fs::path> verified_shards;
       for (const auto& ent : fs::directory_iterator(sd, ec)) {
-        if (!ent.is_regular_file(ec)) continue;
-        const SplitShardInfo si = parse_split_gguf_name(vx::platform::path_to_utf8(ent.path().filename()));
-        if (si.is_split && si.base_stem == target_si.base_stem && si.shard_total == target_si.shard_total) {
-          std::error_code rec;
-          if (fs::remove(ent.path(), rec) && !rec) {
-            removed_any = true;
-            remove_sidecars(ent.path());
-          }
+        if (ec) {
+          err_out = "failed scanning directory for split model '" + target->model_id + "'";
+          return false;
+        }
+        const fs::path ep = sd / ent.path().filename();
+        const SplitShardInfo si = parse_split_gguf_name(vx::platform::path_to_utf8(ep.filename()));
+        if (!si.is_split || si.base_stem != target_si.base_stem || si.shard_total != target_si.shard_total) {
+          continue;
+        }
+        if (is_symlink_or_reparse_point(ep) || !is_strictly_inside_canonical_root(ep, root)) {
+          err_out = "refusing to delete symlink/junction or path outside cache directory";
+          return false;
+        }
+        if (si.shard_idx < 1 || si.shard_idx > si.shard_total) {
+          err_out = "refusing to delete inconsistent split model '" + target->model_id + "'";
+          return false;
+        }
+        if (!verified_shards.emplace(si.shard_idx, ep).second) {
+          err_out = "refusing to delete split model '" + target->model_id + "': duplicate shard index " +
+                    std::to_string(si.shard_idx);
+          return false;
+        }
+      }
+      if (static_cast<int>(verified_shards.size()) != target_si.shard_total ||
+          verified_shards.empty() || verified_shards.begin()->first != 1 ||
+          verified_shards.rbegin()->first != target_si.shard_total ||
+          (!target->shard_paths.empty() && verified_shards.size() != target->shard_paths.size())) {
+        err_out = "refusing to delete incomplete or modified split model '" + target->model_id + "'";
+        return false;
+      }
+      for (const auto& [idx, spath] : verified_shards) {
+        (void)idx;
+        std::error_code rec;
+        if (fs::remove(spath, rec) && !rec) {
+          removed_any = true;
+          remove_sidecars(spath);
         }
       }
     } else {
@@ -933,11 +1093,16 @@ bool remove_cached_serve_model(std::string_view query,
       removed_any = fs::remove(target->model_path, rec) && !rec;
       if (removed_any) remove_sidecars(target->model_path);
     }
-    if (removed_any && is_direct_child_of_canonical_root(sd, root)) {
-      std::error_code eec;
-      if (fs::is_empty(sd, eec) && !eec) (void)fs::remove(sd, eec);
-    }
     if (removed_any) {
+      // Prune empty ancestor subdirectories strictly below canonical `root` (never crossing symlinks/junctions).
+      fs::path prune = sd;
+      while (!prune.empty() && is_strictly_inside_canonical_root(prune, root)) {
+        std::error_code eec;
+        if (!fs::is_empty(prune, eec) || eec) break;
+        const fs::path parent = strip_trailing_separators(prune.parent_path());
+        if (!fs::remove(prune, eec) || eec) break;
+        prune = parent;
+      }
       removed_id_out = target->model_id;
       return true;
     }
@@ -952,8 +1117,8 @@ bool remove_cached_serve_model(std::string_view query,
       err_out = "no cached model matched '" + std::string(query) + "'";
       return false;
     }
-    if (!is_strictly_inside_canonical_root(rd, root)) {
-      err_out = "refusing to delete path outside cache directory";
+    if (!dir_tree_safe_to_remove(rd, root)) {
+      err_out = "refusing to delete symlink/junction or path outside cache directory";
       return false;
     }
     fs::remove_all(rd, ec);

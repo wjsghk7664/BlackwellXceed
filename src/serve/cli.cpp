@@ -1987,6 +1987,17 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
         next_a.opt.erase("mmproj");
       }
     } else {
+      std::error_code ec;
+      const bool path_exists = fs::exists(utf8_path(new_model), ec) && !ec;
+      if (!catalog_map.empty() && !path_exists) {
+        return HttpReply{404, "application/json",
+                         json{{"error",
+                               {{"message", std::format("model '{}' not found in model catalog", new_model)},
+                                {"type", "invalid_request_error"},
+                                {"param", "model"},
+                                {"code", "model_not_found"}}}}
+                             .dump(-1, ' ', false, json::error_handler_t::replace)};
+      }
       std::string perr;
       if (!validate_swap_file(new_model, "model", perr, /*allow_fitq_dir=*/true)) {
         return swap_err(400, perr, "invalid_request_error");
