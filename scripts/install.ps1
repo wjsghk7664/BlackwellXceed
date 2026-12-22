@@ -1,19 +1,24 @@
 <#
 .SYNOPSIS
-  BlackwellXceed (`vx`) Windows x64 Installer
+  BlackwellXceed (`vx`) Windows x64 Installer (RTX 50-series sm_120a)
 .DESCRIPTION
-  Queries GitHub Releases dynamically for a Windows x64 `.zip` release archive or `.exe` binary,
-  verifies SHA-256 against `SHA256SUMS.txt` or `<asset>.sha256`, extracts & installs `vx.exe`
-  (plus companion binaries when bundled), and adds `$InstallDir` to User PATH.
-  If a release has no prebuilt Windows asset attached, prints build-from-source guidance.
+  Queries GitHub Releases dynamically for a compatible Windows x64 Blackwell CUDA `.zip`
+  release archive (or explicit `-Variant host`), verifies SHA-256 against `SHA256SUMS.txt`
+  or `<asset>.sha256`, extracts & installs `vx.exe` (plus companion binaries and bundled
+  `share/blackwellxceed/{scripts,assets}` + `share/licenses/blackwellxceed` layout so
+  `vx pull --list` works immediately out-of-tree), and adds the binary directory to User PATH.
+  If a release has no compatible Blackwell Windows asset attached, prints exact source-build
+  commands matching `fork/profile.cmake`.
 .EXAMPLE
   irm https://raw.githubusercontent.com/wjsghk7664/BlackwellXceed/main/scripts/install.ps1 | iex
 #>
 param(
   [string]$Version = "latest",
-  [string]$InstallDir = "$env:LOCALAPPDATA\BlackwellXceed",
+  [string]$InstallDir = "$env:LOCALAPPDATA\BlackwellXceed\bin",
   [string]$Repo = "wjsghk7664/BlackwellXceed",
   [string]$Asset = "",
+  [ValidateSet("cuda", "host")]
+  [string]$Variant = "cuda",
   [switch]$NoPath
 )
 
@@ -24,14 +29,22 @@ if (-not [Environment]::Is64BitOperatingSystem) {
   throw "BlackwellXceed requires 64-bit Windows (x64)."
 }
 
-function Show-BuildFromSourceGuidance([string]$RepoSlug, [string]$RelTag) {
+$NormInstallDir = $InstallDir.TrimEnd('\', '/')
+$IsBinLayout = ((Split-Path -Leaf $NormInstallDir) -ieq "bin")
+$PrefixDir = if ($IsBinLayout) { Split-Path -Parent $NormInstallDir } else { $NormInstallDir }
+
+function Show-BuildFromSourceGuidance([string]$RepoSlug, [string]$RelTag, [string]$Prefix) {
   Write-Host ""
-  Write-Host "[vx] No prebuilt Windows x64 release asset was found on $RepoSlug ($RelTag)." -ForegroundColor Yellow
+  Write-Host "[vx] No compatible prebuilt Windows x64 ($Variant, Blackwell sm_120a) release asset was found on $RepoSlug ($RelTag)." -ForegroundColor Yellow
+  if ($Variant -eq "cuda") {
+    Write-Host "Note: non-Blackwell CUDA archives (e.g. Ampere sm80/sm86) are incompatible with SM 120 and are intentionally excluded."
+  }
   Write-Host "Build BlackwellXceed from source on Windows x64 (VS 2022 Build Tools + CUDA 12.9+):"
   Write-Host "  git clone https://github.com/$RepoSlug.git"
   Write-Host "  cd BlackwellXceed"
   Write-Host "  cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=ON -DVX_CUDA_ARCH=120a-real"
-  Write-Host "  cmake --build build --target vx -j"
+  Write-Host "  cmake --build build -j"
+  Write-Host "  cmake --install build --prefix `"$Prefix`""
   Write-Host ""
 }
 
@@ -60,7 +73,7 @@ try {
   }
 } catch {
   if ([string]::IsNullOrWhiteSpace($Asset)) {
-    Show-BuildFromSourceGuidance -RepoSlug $Repo -RelTag $Version
+    Show-BuildFromSourceGuidance -RepoSlug $Repo -RelTag $Version -Prefix $PrefixDir
     throw "Failed to query GitHub Release metadata at $ApiUrl : $($_.Exception.Message)"
   }
 }
@@ -74,6 +87,8 @@ function Find-AssetByName([string]$Name) {
   return $null
 }
 
+$IncompatArchRe = '(?i)(ampere|sm80|sm86|volta|sm70|turing|sm75|ada|sm89|hopper|sm90)'
+
 $ChosenName = $Asset
 $ChosenUrl = $null
 
@@ -81,17 +96,29 @@ if (-not [string]::IsNullOrWhiteSpace($ChosenName)) {
   $hit = Find-AssetByName $ChosenName
   $ChosenUrl = if ($hit) { [string]$hit.browser_download_url } else { "$BaseUrl/$ChosenName" }
 } else {
-  # Prefer Windows x64 `.zip` release archives (matching scripts/package_windows_release.ps1),
-  # then standalone `.exe` binaries.
   $winZips = @($Assets | Where-Object { $_.name -match '(?i)(windows.*x64|win64).*\.zip$' })
-  $preferredZip = $winZips | Where-Object { $_.name -match '(?i)(blackwell|cuda|sm120|ampere)' } | Select-Object -First 1
-  if (-not $preferredZip) { $preferredZip = $winZips | Select-Object -First 1 }
+  $preferredZip = $null
+  if ($Variant -eq "host") {
+    $preferredZip = $winZips | Where-Object { $_.name -match '(?i)host' } | Select-Object -First 1
+  } else {
+    # Strictly require Blackwell/SM120 tag and exclude Ampere/older/host archives.
+    $preferredZip = $winZips | Where-Object {
+      ($_.name -match '(?i)(blackwell|sm120)') -and ($_.name -notmatch $IncompatArchRe) -and ($_.name -notmatch '(?i)host')
+    } | Select-Object -First 1
+  }
 
   if ($preferredZip) {
     $ChosenName = [string]$preferredZip.name
     $ChosenUrl = [string]$preferredZip.browser_download_url
   } else {
-    $winExe = $Assets | Where-Object { $_.name -match '(?i)^vx.*(win64|windows).*\.exe$' } | Select-Object -First 1
+    $winExe = $null
+    if ($Variant -eq "host") {
+      $winExe = $Assets | Where-Object { $_.name -match '(?i)^vx.*(win64|windows).*host.*\.exe$' } | Select-Object -First 1
+    } else {
+      $winExe = $Assets | Where-Object {
+        ($_.name -match '(?i)^vx.*(win64|windows).*(blackwell|sm120).*\.exe$') -and ($_.name -notmatch $IncompatArchRe) -and ($_.name -notmatch '(?i)host')
+      } | Select-Object -First 1
+    }
     if ($winExe) {
       $ChosenName = [string]$winExe.name
       $ChosenUrl = [string]$winExe.browser_download_url
@@ -99,7 +126,7 @@ if (-not [string]::IsNullOrWhiteSpace($ChosenName)) {
   }
 
   if ([string]::IsNullOrWhiteSpace($ChosenName)) {
-    Show-BuildFromSourceGuidance -RepoSlug $Repo -RelTag $RelTag
+    Show-BuildFromSourceGuidance -RepoSlug $Repo -RelTag $RelTag -Prefix $PrefixDir
     exit 1
   }
 }
@@ -165,8 +192,8 @@ try {
   }
   Write-Host "[vx] SHA-256 verified ($($Actual.Substring(0, 16))...)"
 
-  New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-  $DestExe = Join-Path $InstallDir "vx.exe"
+  New-Item -ItemType Directory -Path $NormInstallDir -Force | Out-Null
+  $DestExe = Join-Path $NormInstallDir "vx.exe"
 
   if ($ChosenName -match '(?i)\.zip$') {
     $ExtractDir = Join-Path $TmpDir "extract"
@@ -176,12 +203,48 @@ try {
       throw "Extracted archive $ChosenName did not contain vx.exe."
     }
     $BinSrcDir = $FoundVx.DirectoryName
+    $PkgRoot = if ((Split-Path -Leaf $BinSrcDir) -ieq "bin") { Split-Path -Parent $BinSrcDir } else { $BinSrcDir }
+
     Copy-Item -Path $FoundVx.FullName -Destination $DestExe -Force
     foreach ($extra in @("vx-serve.exe", "vx-spec.exe", "vx-prefill.exe", "bx.exe")) {
       $extraSrc = Join-Path $BinSrcDir $extra
       if (Test-Path $extraSrc) {
-        Copy-Item -Path $extraSrc -Destination (Join-Path $InstallDir $extra) -Force
+        Copy-Item -Path $extraSrc -Destination (Join-Path $NormInstallDir $extra) -Force
       }
+    }
+    Get-ChildItem -Path $BinSrcDir -Filter "*.dll" -File -ErrorAction SilentlyContinue | ForEach-Object {
+      Copy-Item -Path $_.FullName -Destination (Join-Path $NormInstallDir $_.Name) -Force
+    }
+
+    # Preserve full CMake install layout (`share/blackwellxceed/{scripts,assets}`, `share/licenses/blackwellxceed`)
+    # so `vx pull --list` and `vx fetch-mtp` work immediately out-of-tree.
+    $ShareDst = Join-Path $PrefixDir "share"
+    $ShareSrc = Join-Path $PkgRoot "share"
+    if (Test-Path $ShareSrc) {
+      New-Item -ItemType Directory -Path $ShareDst -Force | Out-Null
+      Copy-Item -Path (Join-Path $ShareSrc "*") -Destination $ShareDst -Recurse -Force
+    }
+
+    $ScriptsSrc = @(
+      (Join-Path $PkgRoot "share\blackwellxceed\scripts"),
+      (Join-Path $PkgRoot "scripts"),
+      (Join-Path $PkgRoot "share\cudaxceed\scripts")
+    ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($ScriptsSrc) {
+      $ScriptsDst = if ($IsBinLayout) { Join-Path $ShareDst "blackwellxceed\scripts" } else { Join-Path $NormInstallDir "scripts" }
+      New-Item -ItemType Directory -Path $ScriptsDst -Force | Out-Null
+      Copy-Item -Path (Join-Path $ScriptsSrc "*") -Destination $ScriptsDst -Recurse -Force
+    }
+
+    $AssetsSrc = @(
+      (Join-Path $PkgRoot "share\blackwellxceed\assets"),
+      (Join-Path $PkgRoot "assets"),
+      (Join-Path $PkgRoot "share\cudaxceed\assets")
+    ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($AssetsSrc) {
+      $AssetsDst = if ($IsBinLayout) { Join-Path $ShareDst "blackwellxceed\assets" } else { Join-Path $NormInstallDir "assets" }
+      New-Item -ItemType Directory -Path $AssetsDst -Force | Out-Null
+      Copy-Item -Path (Join-Path $AssetsSrc "*") -Destination $AssetsDst -Recurse -Force
     }
   } else {
     Copy-Item -Path $DownloadPath -Destination $DestExe -Force
@@ -192,11 +255,11 @@ try {
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $Entries = @()
     if ($UserPath) { $Entries = $UserPath -split ";" | Where-Object { $_ -ne "" } }
-    if ($Entries -notcontains $InstallDir) {
-      $NewPath = if ($UserPath) { "$UserPath;$InstallDir" } else { $InstallDir }
+    if ($Entries -notcontains $NormInstallDir) {
+      $NewPath = if ($UserPath) { "$UserPath;$NormInstallDir" } else { $NormInstallDir }
       [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
-      $env:Path = "$env:Path;$InstallDir"
-      Write-Host "[vx] Added $InstallDir to User PATH (restart terminal if needed)."
+      $env:Path = "$env:Path;$NormInstallDir"
+      Write-Host "[vx] Added $NormInstallDir to User PATH (restart terminal if needed)."
     }
   }
 

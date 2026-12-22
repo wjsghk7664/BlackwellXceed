@@ -369,18 +369,23 @@ ModelFiles ModelFiles::open(const fs::path& path) {
     return mf;
   }
 
-  static const std::regex split(R"((.*)-(\d{5})-of-(\d{5})\.gguf)");
+  static const std::regex split(R"((.*)-(\d{4,6})(-of-)(\d{4,6})(\.gguf))", std::regex::icase);
   std::smatch m;
   const auto u8name = path.filename().u8string();
   const std::string name(reinterpret_cast<const char*>(u8name.data()), u8name.size());
   std::vector<fs::path> files;
-  if (std::regex_match(name, m, split)) {
-    const int count = std::stoi(m[3].str());
+  if (std::regex_match(name, m, split) && m[2].length() == m[4].length()) {
+    const int width = static_cast<int>(m[2].length());
+    const int count = std::stoi(m[4].str());
     if (count <= 0) fail("invalid GGUF shard count {} in {}", count, name);
+    const std::string sep = m[3].str();
+    const std::string ext = m[5].str();
     for (int k = 1; k <= count; ++k) {
-      char tail[32];
-      std::snprintf(tail, sizeof tail, "-%05d-of-%05d.gguf", k, count);
-      const std::string shard_u8 = m[1].str() + tail;
+      char idx_buf[16];
+      char cnt_buf[16];
+      std::snprintf(idx_buf, sizeof idx_buf, "%0*d", width, k);
+      std::snprintf(cnt_buf, sizeof cnt_buf, "%0*d", width, count);
+      const std::string shard_u8 = m[1].str() + "-" + idx_buf + sep + cnt_buf + ext;
       files.push_back(path.parent_path() / fs::path(std::u8string(reinterpret_cast<const char8_t*>(shard_u8.data()), shard_u8.size())));
     }
   } else {

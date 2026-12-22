@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
-# BlackwellXceed (`vx`) Linux Installer (x86_64 & ARM64 / DGX Spark)
-# Matches `.github/workflows/release.yml` release tarballs (`.tar.gz` + `SHA256SUMS.txt` / `.sha256`).
+# BlackwellXceed (`vx`) Linux Installer (x86_64 RTX 50-series sm_120a & ARM64 DGX Spark sm_121a)
+# Strictly selects Blackwell CUDA release tarballs (or explicit host-only tarballs),
+# verifies SHA-256 against `SHA256SUMS.txt` / `.sha256`, and preserves the full CMake install
+# layout (`bin/` + `share/blackwellxceed/{scripts,assets}` + `share/licenses/blackwellxceed`)
+# so `vx pull --list` works immediately out-of-tree.
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/wjsghk7664/BlackwellXceed/main/scripts/install.sh | bash
 # Optional env vars:
 #   VX_VERSION=v0.7.0                   Install a specific release tag (default: latest)
-#   VX_INSTALL_DIR=/usr/local/bin       Destination directory (default: $HOME/.local/bin)
+#   VX_INSTALL_DIR=/usr/local/bin       Binary destination directory (default: $HOME/.local/bin)
 #   VX_REPO=wjsghk7664/BlackwellXceed   Override GitHub repository
 #   VX_ASSET=<asset-name>               Override exact release asset filename (.tar.gz or raw binary)
-#   VX_VARIANT=cuda|host                Prefer CUDA or host-only tarball when resolving release assets (default: cuda)
+#   VX_VARIANT=cuda|host                Select Blackwell CUDA or host-only archive (default: cuda)
 set -euo pipefail
 
 REPO="${VX_REPO:-wjsghk7664/BlackwellXceed}"
@@ -28,16 +31,41 @@ case "$ARCH" in
   x86_64|amd64)
     ARCH_KEY="x86_64"
     ARCH_RE='(x86_64|amd64)'
+    BW_ARCH_RE='(blackwell|sm120)'
+    DEFAULT_CUDA_ARCH="120a-real"
     ;;
   aarch64|arm64)
     ARCH_KEY="aarch64"
     ARCH_RE='(aarch64|arm64)'
+    BW_ARCH_RE='(blackwell|sm121)'
+    DEFAULT_CUDA_ARCH="121a-real"
     ;;
   *)
     echo "Error: unsupported CPU architecture '$ARCH' (expected x86_64 or aarch64)." >&2
     exit 1
     ;;
 esac
+
+if [[ "$VARIANT" != "cuda" && "$VARIANT" != "host" ]]; then
+  echo "Error: invalid VX_VARIANT='${VARIANT}' (expected 'cuda' or 'host')." >&2
+  exit 1
+fi
+
+if [[ "$(basename "$INSTALL_DIR")" == "bin" ]]; then
+  PREFIX_DIR="$(dirname "$INSTALL_DIR")"
+else
+  PREFIX_DIR="$INSTALL_DIR"
+fi
+
+print_source_build_guidance() {
+  echo "" >&2
+  echo "Build BlackwellXceed from source for Linux ${ARCH_KEY} (CUDA arch ${DEFAULT_CUDA_ARCH}, matching fork/profile.cmake):" >&2
+  echo "  git clone https://github.com/${REPO}.git" >&2
+  echo "  cd BlackwellXceed" >&2
+  echo "  cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=ON -DVX_CUDA_ARCH=${DEFAULT_CUDA_ARCH}" >&2
+  echo "  cmake --build build -j" >&2
+  echo "  cmake --install build --prefix \"${PREFIX_DIR}\"" >&2
+}
 
 if [[ "$VERSION" == "latest" ]]; then
   API_URL="https://api.github.com/repos/${REPO}/releases/latest"
@@ -80,6 +108,8 @@ resolve_asset_url() {
   fi
 }
 
+INCOMPAT_ARCH_RE='(ampere|sm80|sm86|volta|sm70|turing|sm75|ada|sm89|hopper|sm90)'
+
 ASSET=""
 ASSET_URL=""
 if [[ -n "${VX_ASSET:-}" ]]; then
@@ -89,38 +119,41 @@ if [[ -n "${VX_ASSET:-}" ]]; then
     ASSET_URL="${BASE_URL}/${ASSET}"
   fi
 elif [[ "$HAS_RELEASE_META" -eq 1 && -s "$ASSET_LIST" ]]; then
-  # Prefer matching `.tar.gz` release archive produced by `.github/workflows/release.yml`,
-  # falling back to host tarball or standalone binary if present.
   if [[ "$VARIANT" == "host" ]]; then
     ASSET="$(awk -F'\t' -v ar="$ARCH_RE" 'tolower($1) ~ ("linux.*" ar ".*host.*\\.tar\\.gz$") { print $1; exit }' "$ASSET_LIST")"
+    if [[ -z "$ASSET" ]]; then
+      ASSET="$(awk -F'\t' -v ar="$ARCH_RE" 'tolower($1) ~ ("^vx-linux-" ar ".*host") && tolower($1) !~ /\.sha256$/ { print $1; exit }' "$ASSET_LIST")"
+    fi
   else
-    ASSET="$(awk -F'\t' -v ar="$ARCH_RE" 'tolower($1) ~ ("linux.*" ar ".*(cuda|blackwell|sm120|ampere).*\\.tar\\.gz$") { print $1; exit }' "$ASSET_LIST")"
+    # Strictly match Blackwell archives for this CPU architecture; never select Ampere/Volta/Ada/Hopper or host-only tarballs.
+    ASSET="$(awk -F'\t' -v ar="$ARCH_RE" -v bw="$BW_ARCH_RE" -v bad="$INCOMPAT_ARCH_RE" \
+      'tolower($1) ~ ("linux.*" ar ".*" bw ".*\\.tar\\.gz$") && tolower($1) !~ bad && tolower($1) !~ /host/ { print $1; exit }' "$ASSET_LIST")"
+    if [[ -z "$ASSET" ]]; then
+      ASSET="$(awk -F'\t' -v ar="$ARCH_RE" -v bw="$BW_ARCH_RE" -v bad="$INCOMPAT_ARCH_RE" \
+        'tolower($1) ~ ("^vx-linux-" ar ".*" bw) && tolower($1) !~ bad && tolower($1) !~ /host/ && tolower($1) !~ /\.sha256$/ { print $1; exit }' "$ASSET_LIST")"
+    fi
   fi
-  if [[ -z "$ASSET" ]]; then
-    ASSET="$(awk -F'\t' -v ar="$ARCH_RE" 'tolower($1) ~ ("linux.*" ar ".*\\.tar\\.gz$") { print $1; exit }' "$ASSET_LIST")"
-  fi
-  if [[ -z "$ASSET" ]]; then
-    ASSET="$(awk -F'\t' -v ar="$ARCH_RE" 'tolower($1) ~ ("^vx-linux-" ar) && tolower($1) !~ /\\.sha256$/ { print $1; exit }' "$ASSET_LIST")"
-  fi
+
   if [[ -n "$ASSET" ]]; then
     ASSET_URL="$(resolve_asset_url "$ASSET")"
   else
-    echo "Error: no prebuilt Linux ${ARCH_KEY} release asset found for ${REPO} (${VERSION})." >&2
+    echo "Error: no compatible Linux ${ARCH_KEY} (${VARIANT}, target ${DEFAULT_CUDA_ARCH}) release asset found for ${REPO} (${VERSION})." >&2
+    if [[ "$VARIANT" == "cuda" ]]; then
+      echo "Note: non-Blackwell CUDA archives (e.g. Ampere sm80/sm86) are incompatible with SM 120/121 and are intentionally excluded." >&2
+    fi
     echo "Available release assets:" >&2
     awk -F'\t' '{ print "  - " $1 }' "$ASSET_LIST" >&2
-    echo "" >&2
-    echo "Build from source instead:" >&2
-    echo "  git clone https://github.com/${REPO}.git" >&2
-    echo "  cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=ON -DVX_CUDA_ARCH=120a-real" >&2
-    echo "  cmake --build build --target vx -j" >&2
+    if [[ "$VARIANT" == "cuda" ]]; then
+      echo "" >&2
+      echo "For a CPU/host-only install (no CUDA), re-run with VX_VARIANT=host." >&2
+    fi
+    print_source_build_guidance
     exit 1
   fi
 else
   echo "Error: failed to query GitHub Release metadata at ${API_URL}." >&2
   echo "Set VX_ASSET=<filename> explicitly or build from source:" >&2
-  echo "  git clone https://github.com/${REPO}.git" >&2
-  echo "  cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=ON -DVX_CUDA_ARCH=120a-real" >&2
-  echo "  cmake --build build --target vx -j" >&2
+  print_source_build_guidance
   exit 1
 fi
 
@@ -184,12 +217,71 @@ if [[ "$ASSET" == *.tar.gz || "$ASSET" == *.tgz ]]; then
     exit 1
   fi
   BIN_DIR="$(dirname "$VX_BIN")"
+  if [[ "$(basename "$BIN_DIR")" == "bin" ]]; then
+    PKG_ROOT="$(dirname "$BIN_DIR")"
+  else
+    PKG_ROOT="$BIN_DIR"
+  fi
+
   install -m 0755 "$VX_BIN" "${INSTALL_DIR}/vx"
   for extra in vx-serve vx-spec vx-prefill bx; do
     if [[ -f "${BIN_DIR}/${extra}" ]]; then
       install -m 0755 "${BIN_DIR}/${extra}" "${INSTALL_DIR}/${extra}"
     fi
   done
+
+  # Preserve full CMake install layout (`share/blackwellxceed/{scripts,assets}`, `share/licenses/blackwellxceed`)
+  # so bundled Python tools (`vx pull --list`, `vx fetch-mtp`) work immediately out-of-tree.
+  if [[ "$(basename "$INSTALL_DIR")" == "bin" ]]; then
+    SHARE_DST="$(dirname "$INSTALL_DIR")/share"
+  else
+    SHARE_DST="${INSTALL_DIR}/share"
+  fi
+  if [[ -d "${PKG_ROOT}/share" ]]; then
+    mkdir -p "$SHARE_DST"
+    cp -R "${PKG_ROOT}/share/." "$SHARE_DST/"
+  fi
+
+  # Resolve bundled scripts directory (handles standard `share/blackwellxceed/scripts` or flat `scripts/`).
+  SCRIPTS_SRC=""
+  for cand in \
+    "${PKG_ROOT}/share/blackwellxceed/scripts" \
+    "${PKG_ROOT}/scripts" \
+    "${PKG_ROOT}/share/cudaxceed/scripts"; do
+    if [[ -d "$cand" ]]; then
+      SCRIPTS_SRC="$cand"
+      break
+    fi
+  done
+  if [[ -n "$SCRIPTS_SRC" ]]; then
+    if [[ "$(basename "$INSTALL_DIR")" == "bin" ]]; then
+      mkdir -p "${SHARE_DST}/blackwellxceed/scripts"
+      cp -R "${SCRIPTS_SRC}/." "${SHARE_DST}/blackwellxceed/scripts/"
+    else
+      mkdir -p "${INSTALL_DIR}/scripts"
+      cp -R "${SCRIPTS_SRC}/." "${INSTALL_DIR}/scripts/"
+    fi
+  fi
+
+  ASSETS_SRC=""
+  for cand in \
+    "${PKG_ROOT}/share/blackwellxceed/assets" \
+    "${PKG_ROOT}/assets" \
+    "${PKG_ROOT}/share/cudaxceed/assets"; do
+    if [[ -d "$cand" ]]; then
+      ASSETS_SRC="$cand"
+      break
+    fi
+  done
+  if [[ -n "$ASSETS_SRC" ]]; then
+    if [[ "$(basename "$INSTALL_DIR")" == "bin" ]]; then
+      mkdir -p "${SHARE_DST}/blackwellxceed/assets"
+      cp -R "${ASSETS_SRC}/." "${SHARE_DST}/blackwellxceed/assets/"
+    else
+      mkdir -p "${INSTALL_DIR}/assets"
+      cp -R "${ASSETS_SRC}/." "${INSTALL_DIR}/assets/"
+    fi
+  fi
 else
   install -m 0755 "${TMP_DIR}/${ASSET}" "${INSTALL_DIR}/vx"
 fi

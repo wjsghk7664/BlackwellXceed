@@ -287,8 +287,10 @@ class GpuBackend final : public Backend {
     gpu::Config c;
     const bool pin_slots = eff_opts.count("slots") > 0 || eff_opts.count("requests") > 0;
     const std::string raw_ctx = get(eff_opts, "ctx", get(eff_opts, "max-context", ""));
-    const bool ctx_is_auto = (raw_ctx == "auto" || raw_ctx == "AUTO" || get(eff_opts, "ctx-auto", "0") == "1");
-    const bool pin_ctx = !ctx_is_auto && (eff_opts.count("ctx") > 0 || eff_opts.count("max-context") > 0);
+    const bool raw_ctx_is_auto = (raw_ctx == "auto" || raw_ctx == "AUTO");
+    const bool has_numeric_ctx = !raw_ctx.empty() && !raw_ctx_is_auto;
+    const bool ctx_is_auto = !has_numeric_ctx && (raw_ctx_is_auto || get(eff_opts, "ctx-auto", "0") == "1");
+    const bool pin_ctx = has_numeric_ctx;
     const bool pin_device = eff_opts.count("device") > 0;
     const bool pin_prefill = eff_opts.count("no-prefill") > 0 || eff_opts.count("prefill-ws-mb") > 0;
     constexpr int kMaxSlots = 4096;
@@ -1787,9 +1789,20 @@ class GpuBackend final : public Backend {
     }
     // Reserve transient VRAM for on-demand CUDA Vision encoder when --mmproj or embedded ViT tensors are active.
     {
-      const std::string explicit_mmproj_res = get(o, "mmproj", "");
-      const bool vis_disabled = !explicit_mmproj_res.empty() &&
-                                (explicit_mmproj_res == "0" || explicit_mmproj_res == "off" || explicit_mmproj_res == "none");
+      auto is_vis_off = [](std::string_view v) {
+        if (v.empty()) return false;
+        std::string lo;
+        lo.reserve(v.size());
+        for (unsigned char ch : v) lo.push_back(static_cast<char>(std::tolower(ch)));
+        return lo == "0" || lo == "off" || lo == "none" || lo == "false";
+      };
+      std::string explicit_mmproj_res = get(o, "mmproj", "");
+      if (explicit_mmproj_res.empty()) {
+        if (const auto env_mm = platform::env_utf8("VX_MMPROJ"); env_mm && !env_mm->empty()) {
+          explicit_mmproj_res = *env_mm;
+        }
+      }
+      const bool vis_disabled = (o.count("no-vision") > 0) || is_vis_off(explicit_mmproj_res);
       if (!vis_disabled) {
         const std::string mpath_res = !mf.shards().empty() ? platform::path_to_utf8(mf.shards().front().path) : std::string();
         const std::string mm_res = vision::discover_mmproj_path(mpath_res, explicit_mmproj_res);
@@ -2311,11 +2324,22 @@ class GpuBackend final : public Backend {
         if (explicit_vis_max_tok < 4 || explicit_vis_max_tok > 16384)
           fail("--vision-max-tokens {}: expected in [4, 16384]", explicit_vis_max_tok);
       }
-      const std::string explicit_mmproj = get(o, "mmproj", "");
+      auto is_vis_off = [](std::string_view v) {
+        if (v.empty()) return false;
+        std::string lo;
+        lo.reserve(v.size());
+        for (unsigned char ch : v) lo.push_back(static_cast<char>(std::tolower(ch)));
+        return lo == "0" || lo == "off" || lo == "none" || lo == "false";
+      };
+      std::string explicit_mmproj = get(o, "mmproj", "");
+      if (explicit_mmproj.empty()) {
+        if (const auto env_mm = platform::env_utf8("VX_MMPROJ"); env_mm && !env_mm->empty()) {
+          explicit_mmproj = *env_mm;
+        }
+      }
       const std::string model_path_str = !mf.shards().empty() ? platform::path_to_utf8(mf.shards().front().path) : std::string();
-      if (!explicit_mmproj.empty() &&
-          (explicit_mmproj == "0" || explicit_mmproj == "off" || explicit_mmproj == "none")) {
-        // explicitly disabled
+      if ((o.count("no-vision") > 0) || is_vis_off(explicit_mmproj)) {
+        // explicitly disabled (disables both external mmproj auto-discovery and embedded ViT tensors)
       } else {
         const std::string mm_path = vision::discover_mmproj_path(model_path_str, explicit_mmproj);
         if (!mm_path.empty()) {

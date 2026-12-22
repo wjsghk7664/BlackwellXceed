@@ -652,15 +652,48 @@ int cmd_plan(const Args& a) {
           plan_has_drafter, plan_drafter_s, !a.has("arm"));
   auto in = plan::inputs_from_model(mb, km);
   plan::set_ledger_kv_policy(in, mb, km, m5_mtp_active, /*tp_ep=*/false);
+  auto is_auto_str = [](std::string_view sv) {
+    if (sv.size() != 4) return false;
+    return std::tolower(static_cast<unsigned char>(sv[0])) == 'a' &&
+           std::tolower(static_cast<unsigned char>(sv[1])) == 'u' &&
+           std::tolower(static_cast<unsigned char>(sv[2])) == 't' &&
+           std::tolower(static_cast<unsigned char>(sv[3])) == 'o';
+  };
+  bool plan_ctx_auto = false;
   if (a.has("ctx") && a.has("max-context")) {
-    const int c1 = parse_strict_int(a.get("ctx"), "--ctx");
-    const int c2 = parse_strict_int(a.get("max-context"), "--max-context");
-    if (c1 != c2) fail("conflicting --ctx {} and --max-context {}", c1, c2);
-    in.ctx = c1;
+    const std::string s1 = a.get("ctx");
+    const std::string s2 = a.get("max-context");
+    const bool a1 = is_auto_str(s1);
+    const bool a2 = is_auto_str(s2);
+    if (a1 && a2) {
+      plan_ctx_auto = true;
+      in.ctx = 32768;
+    } else if (a1 != a2) {
+      fail("conflicting --ctx {} and --max-context {}", s1, s2);
+    } else {
+      const int c1 = parse_strict_int(s1, "--ctx");
+      const int c2 = parse_strict_int(s2, "--max-context");
+      if (c1 != c2) fail("conflicting --ctx {} and --max-context {}", c1, c2);
+      in.ctx = c1;
+    }
   } else if (a.has("max-context")) {
-    in.ctx = parse_strict_int(a.get("max-context"), "--max-context");
+    const std::string s = a.get("max-context");
+    if (is_auto_str(s)) {
+      plan_ctx_auto = true;
+      in.ctx = 32768;
+    } else {
+      in.ctx = parse_strict_int(s, "--max-context");
+    }
+  } else if (a.has("ctx")) {
+    const std::string s = a.get("ctx");
+    if (is_auto_str(s)) {
+      plan_ctx_auto = true;
+      in.ctx = 32768;
+    } else {
+      in.ctx = parse_strict_int(s, "--ctx");
+    }
   } else {
-    in.ctx = parse_strict_int(a.get("ctx", "32768"), "--ctx");
+    in.ctx = 32768;
   }
   in.requests = parse_strict_int(a.get("requests", a.get("slots", "1")), "--requests");
   if (in.ctx < 0) fail("--ctx must be >= 0, got {}", in.ctx);
@@ -758,6 +791,11 @@ int cmd_plan(const Args& a) {
     if (in.bw_cpu <= 0.0) fail("--bw-cpu must be > 0, got {}", in.bw_cpu);
   }
   if (in.cards.empty()) fail("no cards: give --cards (what-if) or --probe on a machine with CUDA GPUs");
+  if (plan_ctx_auto) {
+    uint64_t total_vram = 0;
+    for (const auto& c : in.cards) total_vram += c.vram;
+    in.ctx = total_vram > 0 ? plan::recommended_serve_context(total_vram) : 8192;
+  }
   {
     const std::string track_off_s = a.get("track-off", "none");
     const std::string pf_ws_s = a.get("prefill-ws-mb", "");

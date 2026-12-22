@@ -618,9 +618,18 @@ class Ds41Backend final : public Backend {
       }
     }
     // Only load VisionEngine (~1.2 GB on GPU 0, ~85 hot routed experts) when explicitly requested via
-    // --vision / VX_DS41_VISION=1 / VXDS_VISION=1.
+    // --vision / VX_DS41_VISION=1 / VXDS_VISION=1, unless disabled via --no-vision / mmproj=off / VX_MMPROJ=off.
     bool want_vision = false;
-    if (has_opt(eff_opt, "vision")) {
+    std::string mm_opt = get_opt(eff_opt, "mmproj", "");
+    if (mm_opt.empty()) {
+      if (const auto env_mm = platform::env_utf8("VX_MMPROJ"); env_mm && !env_mm->empty()) mm_opt = *env_mm;
+    }
+    const std::string mm_lo = to_lower_ascii(mm_opt);
+    const bool vis_force_off =
+        has_opt(eff_opt, "no-vision") || mm_lo == "0" || mm_lo == "off" || mm_lo == "none" || mm_lo == "false";
+    if (vis_force_off) {
+      want_vision = false;
+    } else if (has_opt(eff_opt, "vision")) {
       want_vision = (get_opt(eff_opt, "vision", "0") != "0");
     } else if (const auto b = ds41::parse_env_bool("VX_DS41_VISION"); b.has_value()) {
       want_vision = *b;
@@ -654,7 +663,9 @@ class Ds41Backend final : public Backend {
     const std::string raw_ctx = has_opt(eff_opt, "ctx")
                                     ? get_opt(eff_opt, "ctx")
                                     : (has_opt(eff_opt, "max-context") ? get_opt(eff_opt, "max-context") : std::string());
-    const bool ctx_is_auto = raw_ctx.empty() || raw_ctx == "auto" || raw_ctx == "AUTO" || get_opt(eff_opt, "ctx-auto", "0") == "1";
+    const std::string raw_ctx_lo = to_lower_ascii(raw_ctx);
+    const bool has_numeric_ctx = !raw_ctx.empty() && raw_ctx_lo != "auto";
+    const bool ctx_is_auto = !has_numeric_ctx && (raw_ctx.empty() || raw_ctx_lo == "auto" || get_opt(eff_opt, "ctx-auto", "0") == "1");
     const int req_ctx = ctx_is_auto ? 8192 : cli::parse_strict_int(raw_ctx, "--ctx");
     if (req_ctx < 64 || req_ctx > ds41::Config::kMaxPosEmbed) {
       fail("deepseek_v41: --ctx {} outside [64, {}]", req_ctx, ds41::Config::kMaxPosEmbed);

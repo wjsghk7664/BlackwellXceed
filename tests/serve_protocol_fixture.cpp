@@ -6561,21 +6561,26 @@ void test_v040_usability_suite() {
     check(vx::serve::list_cached_serve_models({}, tmp).size() == 1,
           "v040: 1 cached model remains after remove");
 
-    // TOML + JSON config loading + parse_serve_argv integration (`--config`, `--ctx auto`, `--cors-origin`, `--alias`, `--tensor-split`, typo hint)
+    // TOML + JSON config loading + parse_serve_argv integration (`--config`, `--ctx auto`, `--cors-origin`, `--alias`, `--models-dir` array, typo hint)
     const fs::path cfg_toml = tmp / "vx.toml";
     const fs::path cfg_json = tmp / "vx.json";
+    const fs::path cfg_tsplit = tmp / "vx_tsplit.toml";
     {
       std::ofstream(cfg_toml, std::ios::binary)
-          << "[serve]\nport = 8123\ncors_origin = \"https://ui.local\"\nctx = \"auto\"\nalias = \"cfg-model\"\ntensor_split = \"70:30\"\n";
+          << "[serve]\nport = 8123\ncors_origin = \"https://ui.local\"\nctx = \"auto\"\nalias = \"cfg-model\"\nmodels_dir = [\"dirA\", \"dirB\"]\n";
       std::ofstream(cfg_json, std::ios::binary)
-          << R"({"host":"127.0.0.1","port":8124,"no_vision":true,"models_dir":"./m"})";
+          << R"({"host":"127.0.0.1","port":8124,"no_vision":true,"models_dir":["./m1","./m2"]})";
+      std::ofstream(cfg_tsplit, std::ios::binary)
+          << "[serve]\ntensor_split = \"70:30\"\n";
     }
     std::map<std::string, std::string> kv;
     std::string cerr;
-    check(vx::serve::load_serve_config_file(cfg_toml, kv, cerr) && kv["port"] == "8123" && kv["cors-origin"] == "https://ui.local",
-          "v040: load_serve_config_file parses TOML");
-    check(vx::serve::load_serve_config_file(cfg_json, kv, cerr) && kv["port"] == "8124" && kv["no-vision"] == "true",
-          "v040: load_serve_config_file parses JSON");
+    check(vx::serve::load_serve_config_file(cfg_toml, kv, cerr) && kv["port"] == "8123" &&
+              kv["cors-origin"] == "https://ui.local" && kv["models-dir"] == "dirA\ndirB",
+          "v040: load_serve_config_file parses TOML including newline-delimited models_dir array");
+    check(vx::serve::load_serve_config_file(cfg_json, kv, cerr) && kv["port"] == "8124" &&
+              kv["no-vision"] == "true" && kv["models-dir"] == "./m1\n./m2",
+          "v040: load_serve_config_file parses JSON including newline-delimited models_dir array");
 
     auto run_parse = [](std::vector<std::string> args) {
       std::vector<char*> ptrs;
@@ -6584,9 +6589,42 @@ void test_v040_usability_suite() {
     };
     const auto parsed = run_parse({"--config", cfg_toml.string(), "--port", "9001"});
     check(parsed.at("port") == "9001" && parsed.at("cors-allow-origin") == "https://ui.local" &&
-              parsed.at("model-id") == "cfg-model" && parsed.at("gpu-share") == "70:30" &&
+              parsed.at("model-id") == "cfg-model" && parsed.at("models-dir") == "dirA\ndirB" &&
               parsed.at("ctx-auto") == "1" && !parsed.count("ctx"),
-          "v040: parse_serve_argv loads --config, CLI overrides config, normalizes --ctx auto / --cors-origin / --alias / --tensor-split");
+          "v040: parse_serve_argv loads --config, CLI overrides config, normalizes --ctx auto / --cors-origin / --alias");
+
+    // P1-10 & P1-11: CLI alias flags override config-file defaults cleanly without false conflict, and numeric --ctx clears ctx-auto
+    const auto parsed_override = run_parse(
+        {"--config", cfg_toml.string(), "--alias", "cli-model", "--cors-origin", "https://cli.local", "--ctx", "4096"});
+    check(parsed_override.at("model-id") == "cli-model" &&
+              parsed_override.at("cors-allow-origin") == "https://cli.local" &&
+              parsed_override.at("ctx") == "4096" && !parsed_override.count("ctx-auto"),
+          "p1-10/p1-11: CLI --alias / --cors-origin / numeric --ctx cleanly override --config defaults");
+
+    // P1-10: Conflicting explicit CLI flags (--ctx 1 --max-context auto) must be rejected
+    bool saw_ctx_conflict = false;
+    try {
+      (void)run_parse({"--ctx", "1", "--max-context", "auto"});
+    } catch (const std::exception& e) {
+      saw_ctx_conflict = std::string(e.what()).find("conflicting") != std::string::npos;
+    }
+    check(saw_ctx_conflict, "p1-10: conflicting CLI --ctx and --max-context rejected");
+
+    // P1-13: Unimplemented --tensor-split must be explicitly rejected (both CLI and --config)
+    bool saw_tsplit_cli_err = false;
+    try {
+      (void)run_parse({"--tensor-split", "70:30"});
+    } catch (const std::exception& e) {
+      saw_tsplit_cli_err = std::string(e.what()).find("not supported") != std::string::npos;
+    }
+    check(saw_tsplit_cli_err, "p1-13: CLI --tensor-split explicitly rejected as unsupported");
+    bool saw_tsplit_cfg_err = false;
+    try {
+      (void)run_parse({"--config", cfg_tsplit.string()});
+    } catch (const std::exception& e) {
+      saw_tsplit_cfg_err = std::string(e.what()).find("not supported") != std::string::npos;
+    }
+    check(saw_tsplit_cfg_err, "p1-13: --config tensor_split explicitly rejected as unsupported");
 
     bool saw_typo_hint = false;
     try {
@@ -6676,7 +6714,7 @@ void test_v040_usability_suite() {
       check(r && r->status == 503, "v040: /health returns 503 while loading");
       const json hj = json::parse(r->body);
       check(hj["status"] == "loading" && hj["model"] == "qwen4-usability", "v040: /health loading payload matches");
-      check(r->get_header_value("Access-Control-Allow-Origin") == "*", "v040: default CORS header is '*'");
+      check(r->get_header_value("Access-Control-Allow-Origin") == "*", "v040: explicit CORS '*' header emitted");
       check(r->get_header_value("Access-Control-Allow-Methods").find("DELETE") != std::string::npos,
             "v040: CORS allows DELETE method");
     }
@@ -6702,19 +6740,24 @@ void test_v040_usability_suite() {
                 r_ui->body.find("Browser storage is full") != std::string::npos &&
                 r_ui->body.find("chats.slice(0, 40)") == std::string::npos &&
                 r_ui->body.find("ensureModelLoaded") != std::string::npos &&
-                r_ui->body.find("loadedModels") != std::string::npos &&
-                r_ui->body.find("mergeChatStates") != std::string::npos &&
+                r_ui->body.find("modelLoadState") != std::string::npos &&
+                r_ui->body.find("makeMsgId") != std::string::npos &&
+                r_ui->body.find("mergeChatPair") != std::string::npos &&
+                r_ui->body.find("editEpoch") != std::string::npos &&
+                r_ui->body.find("isChatDeleted") != std::string::npos &&
+                r_ui->body.find("ev && ev.error") != std::string::npos &&
                 r_ui->body.find("bx_deleted") != std::string::npos &&
                 r_ui->body.find("window.addEventListener(\"storage\"") != std::string::npos,
-            "v040: GET /ui serves hardened BlackwellXceed WebUI with editingState + auto-load + multi-tab merge-on-write");
+            "v040: GET /ui serves hardened BlackwellXceed WebUI with message-ID multi-tab merge + SSE error + auto-load");
     }
 
-    // 2c. Publish active API -> /health becomes 200 ok; /v1/models & /api/tags list full multi-model catalog
+    // 2c. Publish active API -> /health becomes 200 ok with loaded:true & model; /v1/models & /api/tags list full catalog
     svr.publish_api(&api);
     {
       auto r_h = cli.Get("/health");
-      check(r_h && r_h->status == 200 && json::parse(r_h->body)["status"] == "ok",
-            "v040: /health flips to 200 ok after publish_api");
+      const json hj = json::parse(r_h->body);
+      check(r_h && r_h->status == 200 && hj["status"] == "ok" && hj["loaded"] == true && hj["model"] == "qwen4-usability",
+            "v040: /health flips to 200 ok with loaded=true and model ID after publish_api");
       auto r_m = cli.Get("/v1/models");
       check(r_m && r_m->status == 200, "v040: GET /v1/models -> 200");
       const json mj = json::parse(r_m->body);
@@ -7475,6 +7518,621 @@ void test_v040_usability_suite() {
 
     sched_a.stop();
     sched_b.stop();
+  }
+
+  // 9) Codex Round 1 Comprehensive P0/P1 Regression Suite:
+  //    9a. P0-1 & P1-16: Dup-ext stem collision (m.gguf + m.fitq + org/m.gguf), external ./models collision, DS41 discovery & safe delete
+  //    9b. P0-2: 4-digit uppercase split GGUF + atomic rollback on locked shard (Windows)
+  //    9c. P1-15, P1-18, P1-19: Arch-incompatible vision refusal, multi-root collision disambiguation, nested org/a + org/repo/b
+  //    9d. P0-4 & P1-1 & P1-3: Default CORS disabled (no ACAO header, same-origin allowed, cross-origin 403) + /v1/models active prepend object check
+  //    9e. P1-4..8 & AX P1-5/7: TRUE two-distinct-Api dynamic destroy/recreate swap + active stream protection + all endpoints + shared ResponseStore
+  //                             + cancel -> response.incomplete (not stored) + sequence_number/content_part + instructions isolation
+  {
+    // 9a. P0-1 & P1-16
+    const fs::path r1a = fs::temp_directory_path() / "vx_codex_r1_p01_ds41";
+    std::error_code ec;
+    fs::remove_all(r1a, ec);
+    const fs::path cache_a = r1a / "cache";
+    const fs::path ext_models = r1a / "models";
+    fs::create_directories(cache_a / "org", ec);
+    fs::create_directories(cache_a / "ds41_bundle" / "other", ec);
+    fs::create_directories(ext_models, ec);
+    {
+      std::ofstream(cache_a / "m.gguf", std::ios::binary) << "M_GGUF";
+      std::ofstream(cache_a / "m.fitq", std::ios::binary) << "M_FITQ";
+      std::ofstream(cache_a / "org" / "m.gguf", std::ios::binary) << "ORG_M";
+      std::ofstream(ext_models / "extonly.gguf", std::ios::binary) << "EXT_M";
+      std::ofstream(cache_a / "org" / "extonly.gguf", std::ios::binary) << "CACHE_M";
+      // DS41 bundle with manifest.json + core.vxds + aux GGUFs + unrelated user files
+      std::ofstream(cache_a / "ds41_bundle" / "manifest.json", std::ios::binary)
+          << R"({"model_type":"deepseek_v41","version":1})";
+      std::ofstream(cache_a / "ds41_bundle" / "core-00001-of-00001.vxds", std::ios::binary) << "VXDS_CORE";
+      std::ofstream(cache_a / "ds41_bundle" / "DSpark-3L.gguf", std::ios::binary) << "AUX_DSPARK";
+      std::ofstream(cache_a / "ds41_bundle" / "Engram-Hash.gguf", std::ios::binary) << "AUX_ENGRAM";
+      std::ofstream(cache_a / "ds41_bundle" / "Vision-Proj.gguf", std::ios::binary) << "AUX_VIS";
+      std::ofstream(cache_a / "ds41_bundle" / "notes.txt", std::ios::binary) << "KEEP_NOTES";
+      std::ofstream(cache_a / "ds41_bundle" / "other" / "B.gguf", std::ios::binary) << "KEEP_B";
+    }
+    std::string rem_id, rem_err;
+    check(!vx::serve::remove_cached_serve_model("m", rem_id, rem_err, cache_a) &&
+              rem_err.find("ambiguous") != std::string::npos &&
+              fs::exists(cache_a / "m.gguf", ec) && fs::exists(cache_a / "m.fitq", ec) &&
+              fs::exists(cache_a / "org" / "m.gguf", ec),
+          "r1-p0-1: bare 'm' refused as ambiguous when m.gguf + m.fitq + org/m.gguf coexist");
+
+    check(!vx::serve::remove_cached_serve_model("extonly", rem_id, rem_err, cache_a, {ext_models}) &&
+              rem_err.find("ambiguous") != std::string::npos &&
+              fs::exists(cache_a / "org" / "extonly.gguf", ec) && fs::exists(ext_models / "extonly.gguf", ec),
+          "r1-p0-1: bare 'extonly' refused when colliding with external ./models entry shown by vx list");
+
+    const auto sc_ds41 = vx::serve::scan_serve_models_dir(cache_a);
+    const auto ds_it = std::find_if(sc_ds41.begin(), sc_ds41.end(),
+                                    [](const auto& b) { return b.model_id == "ds41_bundle" && b.is_ds41_dir; });
+    const bool leaked_aux = std::any_of(sc_ds41.begin(), sc_ds41.end(), [](const auto& b) {
+      return b.display_name.find("DSpark") != std::string::npos ||
+             b.display_name.find("Engram") != std::string::npos ||
+             b.display_name.find("Vision") != std::string::npos;
+    });
+    check(ds_it != sc_ds41.end() && !leaked_aux,
+          "r1-p1-16: DS41 bundle with manifest.json + .vxds discovered and auxiliary GGUFs excluded");
+
+    check(vx::serve::remove_cached_serve_model("ds41_bundle", rem_id, rem_err, cache_a) &&
+              !fs::exists(cache_a / "ds41_bundle" / "core-00001-of-00001.vxds", ec) &&
+              !fs::exists(cache_a / "ds41_bundle" / "manifest.json", ec) &&
+              fs::exists(cache_a / "ds41_bundle" / "notes.txt", ec) &&
+              fs::exists(cache_a / "ds41_bundle" / "other" / "B.gguf", ec),
+          "r1-p0-1: deleting DS41 bundle removes only owned checkpoint files and preserves unrelated user files");
+    fs::remove_all(r1a, ec);
+
+    // 9b. P0-2: 4-digit uppercase split GGUF + atomic rollback on locked shard
+    const fs::path r1b = fs::temp_directory_path() / "vx_codex_r1_p02_atomic";
+    fs::remove_all(r1b, ec);
+    fs::create_directories(r1b, ec);
+    {
+      std::ofstream(r1b / "demo-0001-OF-0002.GGUF", std::ios::binary) << "SHARD1";
+      std::ofstream(r1b / "demo-0002-OF-0002.GGUF", std::ios::binary) << "SHARD2";
+    }
+    const auto b4 = vx::serve::discover_serve_bundle(r1b / "demo-0001-OF-0002.GGUF");
+    const auto sc4 = vx::serve::scan_serve_models_dir(r1b);
+    check(b4.shard_count == 2 && b4.display_name == "demo" && b4.shard_paths.size() == 2 &&
+              sc4.size() == 1 && sc4[0].model_id == "demo-0001-OF-0002",
+          "r1-p0-2: 4-digit uppercase split GGUF discovered cleanly");
+#if defined(_WIN32)
+    {
+      const std::wstring lock_w = (r1b / "demo-0002-OF-0002.GGUF").wstring();
+      HANDLE hLock = CreateFileW(lock_w.c_str(), GENERIC_READ, 0 /*exclusive lock*/, nullptr, OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr);
+      check(hLock != INVALID_HANDLE_VALUE, "r1-p0-2: locked shard 2 exclusively on Windows");
+      if (hLock != INVALID_HANDLE_VALUE) {
+        std::string r_id, r_err;
+        const bool ok_del = vx::serve::remove_cached_serve_model("demo-0001-OF-0002", r_id, r_err, r1b);
+        check(!ok_del && fs::exists(r1b / "demo-0001-OF-0002.GGUF", ec) &&
+                  fs::exists(r1b / "demo-0002-OF-0002.GGUF", ec),
+              "r1-p0-2: locked shard 2 causes rm to fail AND roll back shard 1 intact");
+        CloseHandle(hLock);
+      }
+    }
+#endif
+    {
+      std::string r_id, r_err;
+      check(vx::serve::remove_cached_serve_model("demo-0001-OF-0002", r_id, r_err, r1b) &&
+                !fs::exists(r1b / "demo-0001-OF-0002.GGUF", ec) &&
+                !fs::exists(r1b / "demo-0002-OF-0002.GGUF", ec),
+            "r1-p0-2: unlocked 4-digit uppercase split GGUF deletes all shards cleanly");
+    }
+    fs::remove_all(r1b, ec);
+
+    // 9c. P1-15, P1-18, P1-19
+    const fs::path r1c = fs::temp_directory_path() / "vx_codex_r1_p15_18_19";
+    fs::remove_all(r1c, ec);
+    const fs::path d_m5 = r1c / "m5";
+    const fs::path rootA = r1c / "rootA";
+    const fs::path rootB = r1c / "rootB";
+    const fs::path nest = r1c / "nested";
+    fs::create_directories(d_m5, ec);
+    fs::create_directories(rootA, ec);
+    fs::create_directories(rootB, ec);
+    fs::create_directories(nest / "org" / "repo", ec);
+    {
+      std::ofstream(d_m5 / "mistral5-nano-Q4_K_M.gguf", std::ios::binary) << "M5_MODEL";
+      std::ofstream(d_m5 / "vision-proj-qwen.gguf", std::ios::binary) << "WRONG_VIS";
+      std::ofstream(rootA / "m.gguf", std::ios::binary) << "ROOT_A_M";
+      std::ofstream(rootB / "m.gguf", std::ios::binary) << "ROOT_B_M";
+      std::ofstream(nest / "org" / "a.gguf", std::ios::binary) << "NEST_A";
+      std::ofstream(nest / "org" / "repo" / "b.gguf", std::ios::binary) << "NEST_B";
+    }
+    const auto bm5 = vx::serve::discover_serve_bundle(d_m5 / "mistral5-nano-Q4_K_M.gguf");
+    check(bm5.vision_path.empty(),
+          "r1-p1-15: incompatible vision-proj-qwen.gguf is NOT auto-attached to Mistral 5 model");
+
+    const auto multi_roots = vx::serve::scan_serve_models_dirs({rootA, rootB});
+    check(multi_roots.size() == 2 &&
+              std::any_of(multi_roots.begin(), multi_roots.end(), [](const auto& b) { return b.model_id == "rootA/m"; }) &&
+              std::any_of(multi_roots.begin(), multi_roots.end(), [](const auto& b) { return b.model_id == "rootB/m"; }),
+          "r1-p1-18: multi-root scan disambiguates colliding IDs into rootA/m and rootB/m without silent shadowing");
+
+    const auto nested_sc = vx::serve::scan_serve_models_dir(nest);
+    check(nested_sc.size() == 2 &&
+              std::any_of(nested_sc.begin(), nested_sc.end(), [](const auto& b) { return b.model_id == "org/a"; }) &&
+              std::any_of(nested_sc.begin(), nested_sc.end(), [](const auto& b) { return b.model_id == "org/repo/b"; }),
+          "r1-p1-19: nested org/a.gguf and org/repo/b.gguf are both discovered");
+    fs::remove_all(r1c, ec);
+
+    // 9d & 9e: Default CORS (P0-4), /v1/models object integrity (P1-3), and TRUE two-distinct-Api dynamic swap +
+    // active stream protection (P1-4..8, AX P1-5 & P1-7)
+    const std::string tmpl_src =
+        "{%- for m in messages -%}"
+        "<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n"
+        "{%- endfor -%}"
+        "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+    auto vd = make_test_vocab(tmpl_src);
+    vx::serve::Tokenizer tok(vd);
+    vx::serve::ChatTemplate tmpl(tmpl_src, "", "<|im_end|>");
+    auto trie = make_trie(tok);
+
+    struct GatedEmbedBackend final : ScriptedBackend {
+      using ScriptedBackend::ScriptedBackend;
+      std::mutex gate_mu;
+      std::condition_variable gate_cv;
+      int pause_at_step = 0;  // 1-based decode call to pause on
+      int decode_calls = 0;
+      bool paused_reached = false;
+      bool gate_released = false;
+
+      void arm_pause(int at_step) {
+        std::lock_guard lk(gate_mu);
+        pause_at_step = at_step;
+        decode_calls = 0;
+        paused_reached = false;
+        gate_released = false;
+      }
+      bool wait_paused(int ms = 3000) {
+        std::unique_lock lk(gate_mu);
+        return gate_cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return paused_reached; });
+      }
+      void release_pause() {
+        {
+          std::lock_guard lk(gate_mu);
+          gate_released = true;
+        }
+        gate_cv.notify_all();
+      }
+      void decode(std::vector<vx::serve::DecodeItem>& items) override {
+        {
+          std::unique_lock lk(gate_mu);
+          if (pause_at_step > 0 && ++decode_calls == pause_at_step) {
+            paused_reached = true;
+            gate_cv.notify_all();
+            gate_cv.wait_for(lk, std::chrono::seconds(5), [&] { return gate_released; });
+          }
+        }
+        ScriptedBackend::decode(items);
+      }
+      bool embed(const std::vector<int32_t>& tokens, std::vector<float>& out) override {
+        out.assign(4, 0.25f);
+        if (!tokens.empty()) out[0] = static_cast<float>(tokens[0]);
+        return true;
+      }
+    };
+
+    // 9d: Default HttpConfig{} CORS check + /v1/models active prepend object integrity
+    {
+      vx::serve::HttpConfig hc_def;
+      check(hc_def.cors_allow_origin.empty(), "r1-p0-4: HttpConfig defaults cors_allow_origin to empty (disabled)");
+      hc_def.host = "127.0.0.1";
+      hc_def.port = 0;
+      hc_def.threads = 4;
+
+      GatedEmbedBackend be_def(tok.n_vocab(), tok.data().eos);
+      vx::serve::SchedConfig sc_d;
+      sc_d.max_active = 2;
+      sc_d.park_slots = 0;
+      vx::serve::Scheduler sched_d(be_def, sc_d);
+      vx::serve::ApiConfig ac_d;
+      ac_d.model_id = "custom-alias";
+      ac_d.thinking_default = false;
+      ac_d.reuse = false;
+      vx::serve::Api api_d(sched_d, tok, &tmpl, trie, ac_d);
+
+      vx::serve::HttpServer svr_d(&api_d, hc_def);
+      svr_d.set_model_catalog({vx::serve::HttpModelEntry{"cat-b", vx::serve::ModelMeta{}, false}});
+      svr_d.start();
+
+      httplib::Client cli_d("127.0.0.1", svr_d.port());
+      cli_d.set_read_timeout(10);
+
+      // Default CORS: NO Access-Control-Allow-Origin header
+      auto rh0 = cli_d.Get("/health");
+      check(rh0 && rh0->status == 200 && rh0->get_header_value("Access-Control-Allow-Origin").empty(),
+            "r1-p0-4: default server emits NO Access-Control-Allow-Origin header");
+
+      // Same-origin browser request (embedded WebUI) allowed without ACAO header
+      const std::string same_orig = "http://127.0.0.1:" + std::to_string(svr_d.port());
+      auto rh_same = cli_d.Get("/v1/models", httplib::Headers{{"Origin", same_orig}});
+      check(rh_same && rh_same->status == 200 && rh_same->get_header_value("Access-Control-Allow-Origin").empty(),
+            "r1-p0-4: same-origin Origin header allowed cleanly for embedded WebUI");
+
+      // Cross-origin request blocked with 403
+      auto rh_evil = cli_d.Get("/v1/models", httplib::Headers{{"Origin", "https://evil.example"}});
+      check(rh_evil && rh_evil->status == 403 && rh_evil->get_header_value("Access-Control-Allow-Origin").empty(),
+            "r1-p0-4: cross-origin request rejected with 403 when CORS disabled");
+
+      // Single-model /v1/models active prepend NOT in catalog -> EVERY element is an object!
+      auto rm_d = cli_d.Get("/v1/models");
+      check(rm_d && rm_d->status == 200, "r1-p1-3: GET /v1/models -> 200");
+      const json mj_d = json::parse(rm_d->body);
+      check(mj_d["data"].is_array() && mj_d["data"].size() == 2 &&
+                mj_d["data"][0].is_object() && mj_d["data"][1].is_object() &&
+                mj_d["data"][0]["id"] == "custom-alias" && mj_d["data"][0]["loaded"] == true &&
+                mj_d["data"][1]["id"] == "cat-b" && mj_d["data"][1]["loaded"] == false,
+            "r1-p1-3: /v1/models prepends non-catalog active model as a proper JSON object");
+
+      sched_d.stop();
+      svr_d.stop();
+    }
+
+    // 9e: TRUE two-distinct-Api dynamic destroy/recreate swap + active stream protection + all endpoints +
+    // shared ResponseStore across swaps + cancel -> response.incomplete + sequence_number + instructions isolation!
+    {
+      struct DynRuntime {
+        std::unique_ptr<GatedEmbedBackend> be;
+        std::unique_ptr<vx::serve::Scheduler> sched;
+        std::unique_ptr<vx::serve::Api> api;
+      };
+
+      vx::serve::HttpConfig hc;
+      hc.host = "127.0.0.1";
+      hc.port = 0;
+      hc.threads = 8;
+      vx::serve::HttpServer svr(static_cast<vx::serve::Api*>(nullptr), hc);
+      svr.set_model_catalog({
+          vx::serve::HttpModelEntry{"model-a", vx::serve::ModelMeta{}, false},
+          vx::serve::HttpModelEntry{"model-b", vx::serve::ModelMeta{}, false},
+      });
+
+      std::mutex script_mu;
+      std::map<std::string, std::vector<int32_t>> scripts_by_model;
+      std::string last_captured_prompt_a;
+      std::atomic<int> swap_count{0};
+      std::unique_ptr<DynRuntime> active_rt;
+      std::mutex rt_ptr_mu;
+      GatedEmbedBackend* live_be_ptr = nullptr;
+
+      auto make_dyn_rt = [&](const std::string& model_id) -> std::unique_ptr<DynRuntime> {
+        auto r = std::make_unique<DynRuntime>();
+        r->be = std::make_unique<GatedEmbedBackend>(tok.n_vocab(), tok.data().eos);
+        {
+          std::lock_guard lk(script_mu);
+          if (auto it = scripts_by_model.find(model_id); it != scripts_by_model.end()) {
+            r->be->set_script(it->second);
+          }
+        }
+        vx::serve::SchedConfig sc;
+        sc.max_active = 4;
+        sc.park_slots = 0;
+        r->sched = std::make_unique<vx::serve::Scheduler>(*r->be, sc);
+        vx::serve::ApiConfig ac;
+        ac.model_id = model_id;
+        ac.thinking_default = false;
+        ac.reuse = false;
+        ac.response_store = svr.response_store();
+        r->api = std::make_unique<vx::serve::Api>(*r->sched, tok, &tmpl, trie, ac);
+        return r;
+      };
+
+      auto set_model_script = [&](const std::string& mid, const std::string& text) {
+        auto toks = tok.encode(text, true);
+        toks.push_back(tok.data().eos);
+        {
+          std::lock_guard lk(script_mu);
+          scripts_by_model[mid] = toks;
+        }
+        std::lock_guard lk(rt_ptr_mu);
+        if (active_rt && active_rt->api && active_rt->api->model_id() == mid) {
+          active_rt->be->set_script(toks);
+        }
+      };
+
+      svr.set_swap_handler([&](const std::string& body, std::function<void(vx::serve::Api*)> publish) -> vx::serve::HttpReply {
+        const std::string tgt = json::parse(body).value("model", "");
+        if (tgt != "model-a" && tgt != "model-b") {
+          return vx::serve::HttpReply{404, "application/json", R"({"error":{"message":"not found","code":"model_not_found"}})"};
+        }
+        publish(nullptr);  // blocks in HttpServer until all active streams release their ApiLease!
+        ++swap_count;
+        {
+          std::lock_guard lk(rt_ptr_mu);
+          live_be_ptr = nullptr;
+        }
+        if (active_rt) {
+          if (active_rt->sched) active_rt->sched->stop();
+          active_rt.reset();  // TRUE destruction of old Api & Scheduler!
+        }
+        active_rt = make_dyn_rt(tgt);
+        {
+          std::lock_guard lk(rt_ptr_mu);
+          live_be_ptr = active_rt->be.get();
+        }
+        publish(active_rt->api.get());
+        return vx::serve::HttpReply{200, "application/json",
+                                    json{{"status", "swapped"}, {"loaded", true}, {"model", tgt}}.dump()};
+      });
+      svr.set_unload_handler([&](std::function<void(vx::serve::Api*)> publish) -> vx::serve::HttpReply {
+        publish(nullptr);
+        {
+          std::lock_guard lk(rt_ptr_mu);
+          live_be_ptr = nullptr;
+        }
+        if (active_rt) {
+          if (active_rt->sched) active_rt->sched->stop();
+          active_rt.reset();
+        }
+        return vx::serve::HttpReply{200, "application/json", R"({"status":"unloaded","loaded":false})"};
+      });
+
+      set_model_script("model-a", "StreamFromA");
+      set_model_script("model-b", "ReplyFromB");
+      active_rt = make_dyn_rt("model-a");
+      live_be_ptr = active_rt->be.get();
+      svr.publish_api(active_rt->api.get());
+      svr.start();
+
+      httplib::Client cli("127.0.0.1", svr.port());
+      cli.set_read_timeout(10);
+
+      // (1) P1-6: Active stream on model-a MUST NOT be cancelled when concurrent request for model-b arrives!
+      {
+        live_be_ptr->arm_pause(2);
+        std::string stream_a_body;
+        int stream_a_status = 0;
+        std::thread th_a([&]() {
+          httplib::Client ca("127.0.0.1", svr.port());
+          ca.set_read_timeout(10);
+          auto ra = ca.Post("/v1/chat/completions",
+                            R"({"model":"model-a","messages":[{"role":"user","content":"slow"}],"stream":true,"temperature":0})",
+                            "application/json");
+          if (ra) {
+            stream_a_status = ra->status;
+            stream_a_body = ra->body;
+          }
+        });
+        check(live_be_ptr->wait_paused(3000), "r1-p1-6: stream A reached mid-generation pause");
+
+        std::string resp_b_body;
+        int resp_b_status = 0;
+        std::thread th_b([&]() {
+          httplib::Client cb("127.0.0.1", svr.port());
+          cb.set_read_timeout(10);
+          auto rb = cb.Post("/v1/chat/completions",
+                            R"({"model":"model-b","messages":[{"role":"user","content":"swap now"}],"temperature":0})",
+                            "application/json");
+          if (rb) {
+            resp_b_status = rb->status;
+            resp_b_body = rb->body;
+          }
+        });
+        // Wait 80ms: swap MUST still be blocked inside publish(nullptr) waiting on stream A's ApiLease!
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        const int swaps_while_streaming = swap_count.load();
+        live_be_ptr->release_pause();
+        th_a.join();
+        th_b.join();
+        check(swaps_while_streaming == 0, "r1-p1-6: concurrent model-b swap waits while stream A holds ApiLease");
+
+        std::string stream_a_text;
+        {
+          std::istringstream ss(stream_a_body);
+          std::string ln;
+          while (std::getline(ss, ln)) {
+            if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+            if (ln.rfind("data: ", 0) == 0 && ln != "data: [DONE]") {
+              const json cj = json::parse(ln.substr(6));
+              if (cj.contains("choices") && cj["choices"].is_array() && !cj["choices"].empty() &&
+                  cj["choices"][0].contains("delta") && cj["choices"][0]["delta"].contains("content") &&
+                  cj["choices"][0]["delta"]["content"].is_string()) {
+                stream_a_text += cj["choices"][0]["delta"]["content"].get<std::string>();
+              }
+            }
+          }
+        }
+        check(stream_a_status == 200 && stream_a_text == "StreamFromA" &&
+                  stream_a_body.find("[DONE]") != std::string::npos,
+              "r1-p1-6: stream A completes intact without being cancelled by model-b swap");
+        check(resp_b_status == 200 && json::parse(resp_b_body)["model"] == "model-b" &&
+                  json::parse(resp_b_body)["choices"][0]["message"]["content"] == "ReplyFromB" &&
+                  swap_count.load() == 1,
+              "r1-p1-6: model-b auto-swaps and serves cleanly right after stream A finishes");
+      }
+
+      // (2) P1-4: Ollama (/api/chat, /api/generate, /api/embed) + Anthropic (/v1/messages) + /v1/embeddings route & auto-swap!
+      {
+        set_model_script("model-a", "OllamaFromA");
+        auto ro_chat = cli.Post("/api/chat",
+                                R"({"model":"model-a:latest","messages":[{"role":"user","content":"hi"}],"stream":false})",
+                                "application/json");
+        check(ro_chat && ro_chat->status == 200 &&
+                  json::parse(ro_chat->body)["message"]["content"] == "OllamaFromA",
+              "r1-p1-4: /api/chat auto-swaps to model-a (with :latest tag) and runs on model-a");
+
+        set_model_script("model-b", "GenFromB");
+        auto ro_gen = cli.Post("/api/generate", R"({"model":"model-b","prompt":"hi","stream":false})", "application/json");
+        check(ro_gen && ro_gen->status == 200 && json::parse(ro_gen->body)["response"] == "GenFromB",
+              "r1-p1-4: /api/generate auto-swaps to model-b");
+
+        auto ro_emb = cli.Post("/api/embed", R"({"model":"model-a","input":"hi"})", "application/json");
+        check(ro_emb && ro_emb->status == 200 && json::parse(ro_emb->body)["model"] == "model-a",
+              "r1-p1-4: /api/embed auto-swaps to model-a");
+
+        set_model_script("model-b", "AnthFromB");
+        auto r_anth = cli.Post("/v1/messages",
+                               R"({"model":"model-b","max_tokens":32,"messages":[{"role":"user","content":"hi"}]})",
+                               "application/json");
+        check(r_anth && r_anth->status == 200 && json::parse(r_anth->body)["model"] == "model-b" &&
+                  json::parse(r_anth->body)["content"][0]["text"] == "AnthFromB",
+              "r1-p1-4: /v1/messages auto-swaps to model-b");
+
+        auto r_emb = cli.Post("/v1/embeddings", R"({"model":"model-a","input":"hi"})", "application/json");
+        check(r_emb && r_emb->status == 200 && json::parse(r_emb->body)["model"] == "model-a",
+              "r1-p1-4: /v1/embeddings auto-swaps to model-a");
+
+        auto r_unk_ol = cli.Post("/api/chat",
+                                 R"({"model":"no-such-model","messages":[{"role":"user","content":"hi"}],"stream":false})",
+                                 "application/json");
+        check(r_unk_ol && r_unk_ol->status == 404, "r1-p1-4: /api/chat rejects unknown model with 404");
+        auto r_unk_an = cli.Post("/v1/messages",
+                                 R"({"model":"no-such-model","max_tokens":16,"messages":[{"role":"user","content":"hi"}]})",
+                                 "application/json");
+        check(r_unk_an && r_unk_an->status == 404, "r1-p1-4: /v1/messages rejects unknown model with 404");
+      }
+
+      // (3) P1-8 & AX P1-7: Shared ResponseStore survives dynamic destroy/recreate A -> B -> A swap,
+      //     rejects cross-model previous_response_id, and isolates Turn-1 `instructions` without stripping real `system`!
+      {
+        set_model_script("model-a", "TurnOneA");
+        const json t1_req = {
+            {"model", "model-a"},
+            {"instructions", "TURN1_SECRET_INST"},
+            {"input", json::array({{{"role", "system"}, {"content", "REAL_PERSISTENT_SYS"}},
+                                   {{"role", "user"}, {"content", "Hello A"}}})},
+            {"temperature", 0}};
+        auto r1 = cli.Post("/v1/responses", t1_req.dump(), "application/json");
+        check(r1 && r1->status == 200, "r1-p1-8: Turn 1 on model-a -> 200");
+        const std::string resp_a_id = json::parse(r1->body)["id"].get<std::string>();
+
+        // Swap to model-b (completely destroys Api A & Scheduler A!)
+        set_model_script("model-b", "B_Ok");
+        auto r_sw_b = cli.Post("/v1/models/load", R"({"model":"model-b"})", "application/json");
+        check(r_sw_b && r_sw_b->status == 200, "r1-p1-8: swapped to model-b (Api A destroyed)");
+
+        // GET /v1/responses/{resp_a_id} MUST STILL succeed while model-b is active!
+        auto r_get_b = cli.Get(("/v1/responses/" + resp_a_id).c_str());
+        check(r_get_b && r_get_b->status == 200 && json::parse(r_get_b->body)["model"] == "model-a",
+              "r1-p1-8: GET /v1/responses/{id} survives dynamic A -> B swap");
+
+        // Cross-model previous_response_id on model-b MUST return 400!
+        auto r_cross = cli.Post("/v1/responses",
+                                json{{"model", "model-b"}, {"previous_response_id", resp_a_id}, {"input", "cross"}}.dump(),
+                                "application/json");
+        check(r_cross && r_cross->status == 400,
+              "r1-p1-8: cross-model previous_response_id on model-b rejected with 400");
+
+        // Swap BACK to model-a (brand-new Api A2!) and continue via previous_response_id WITHOUT instructions
+        set_model_script("model-a", "TurnTwoA");
+        auto r2 = cli.Post("/v1/responses",
+                           json{{"model", "model-a"}, {"previous_response_id", resp_a_id}, {"input", "Next"}, {"temperature", 0}}.dump(),
+                           "application/json");
+        check(r2 && r2->status == 200 && json::parse(r2->body)["output_text"] == "TurnTwoA",
+              "r1-p1-8: previous_response_id succeeds after dynamic A -> B -> A swap");
+        {
+          std::lock_guard lk(rt_ptr_mu);
+          if (live_be_ptr) {
+            std::lock_guard blk(live_be_ptr->mu);
+            last_captured_prompt_a = tok.decode(live_be_ptr->last_prompt);
+          }
+        }
+        check(last_captured_prompt_a.find("REAL_PERSISTENT_SYS") != std::string::npos &&
+                  last_captured_prompt_a.find("TURN1_SECRET_INST") == std::string::npos,
+              "r1-ax-p1-7: Turn-1 instructions isolated from ResponseStore history while real system message preserved");
+      }
+
+      // (4) AX P1-5 & P1-7: Responses SSE sequence_number (0..N-1), content_part.added/done, AND cancelled stream -> response.incomplete (NOT stored!)
+      {
+        set_model_script("model-a", "SeqHello");
+        auto r_seq = cli.Post("/v1/responses",
+                              R"({"model":"model-a","input":"say hi","stream":true,"temperature":0})",
+                              "application/json");
+        check(r_seq && r_seq->status == 200, "r1-ax-p1-5: streaming /v1/responses -> 200");
+        std::vector<json> evs;
+        std::istringstream iss(r_seq->body);
+        std::string ln;
+        while (std::getline(iss, ln)) {
+          if (ln.rfind("data: ", 0) == 0) evs.push_back(json::parse(ln.substr(6)));
+        }
+        bool seq_ok = !evs.empty();
+        int idx_cp_add = -1, idx_txt_delta = -1, idx_txt_done = -1, idx_cp_done = -1;
+        for (int i = 0; i < static_cast<int>(evs.size()); ++i) {
+          if (!evs[static_cast<size_t>(i)].contains("sequence_number") ||
+              evs[static_cast<size_t>(i)]["sequence_number"].get<int>() != i) {
+            seq_ok = false;
+          }
+          const std::string tp = evs[static_cast<size_t>(i)].value("type", "");
+          if (tp == "response.content_part.added" && idx_cp_add < 0) idx_cp_add = i;
+          if (tp == "response.output_text.delta" && idx_txt_delta < 0) idx_txt_delta = i;
+          if (tp == "response.output_text.done" && idx_txt_done < 0) idx_txt_done = i;
+          if (tp == "response.content_part.done" && idx_cp_done < 0) idx_cp_done = i;
+        }
+        check(seq_ok, "r1-ax-p1-5: every Responses SSE frame carries strictly consecutive sequence_number 0..N-1");
+        check(idx_cp_add >= 0 && idx_txt_delta > idx_cp_add && idx_txt_done > idx_txt_delta && idx_cp_done > idx_txt_done,
+              "r1-ax-p1-5: Responses SSE emits content_part.added before text delta and content_part.done after text done");
+
+        // Cancel a live streaming /v1/responses mid-generation -> MUST emit response.incomplete (cancelled) & NOT store!
+        set_model_script("model-a", "WillBeCancelledMidway");
+        live_be_ptr->arm_pause(2);
+        std::string cancel_sse;
+        int cancel_status = 0;
+        std::thread th_c([&]() {
+          httplib::Client cc("127.0.0.1", svr.port());
+          cc.set_read_timeout(10);
+          auto rc = cc.Post("/v1/responses",
+                            R"({"model":"model-a","input":"cancel me","stream":true,"store":true,"temperature":0})",
+                            "application/json");
+          if (rc) {
+            cancel_status = rc->status;
+            cancel_sse = rc->body;
+          }
+        });
+        const bool paused_ok = live_be_ptr->wait_paused(3000);
+        // Cancel active request id via /slots (array with id_task) + POST /v1/cancel ({"request": id})
+        int64_t active_req_id = 0;
+        if (paused_ok) {
+          auto r_sl = cli.Get("/slots");
+          if (r_sl && r_sl->status == 200) {
+            const json sj = json::parse(r_sl->body);
+            if (sj.is_array()) {
+              for (const auto& sl : sj) {
+                if (sl.value("is_processing", false) && sl.value("id_task", int64_t{-1}) >= 0) {
+                  active_req_id = sl["id_task"].get<int64_t>();
+                  break;
+                }
+              }
+            }
+          }
+        }
+        int cancel_post_status = 0;
+        if (active_req_id > 0) {
+          auto r_can = cli.Post("/v1/cancel", json{{"request", active_req_id}}.dump(), "application/json");
+          cancel_post_status = r_can ? r_can->status : -1;
+        }
+        live_be_ptr->release_pause();
+        th_c.join();
+        check(paused_ok, "r1-p1-7: streaming /v1/responses paused mid-generation");
+        check(active_req_id > 0, "r1-p1-7: discovered active request ID from /slots");
+        check(cancel_post_status == 200, "r1-p1-7: POST /v1/cancel -> 200");
+
+        check(cancel_status == 200 &&
+                  cancel_sse.find("event: response.incomplete\n") != std::string::npos &&
+                  cancel_sse.find("event: response.completed\n") == std::string::npos,
+              "r1-p1-7: cancelled Responses SSE emits response.incomplete and NEVER response.completed");
+        const size_t inc_pos = cancel_sse.find("event: response.incomplete\ndata: ");
+        check(inc_pos != std::string::npos, "r1-p1-7: found response.incomplete payload");
+        if (inc_pos != std::string::npos) {
+          const size_t ls = inc_pos + std::strlen("event: response.incomplete\ndata: ");
+          const size_t le = cancel_sse.find('\n', ls);
+          const json inc_ev = json::parse(cancel_sse.substr(ls, le - ls));
+          const std::string can_resp_id = inc_ev["response"]["id"].get<std::string>();
+          check(inc_ev["response"]["status"] == "incomplete" &&
+                    inc_ev["response"]["incomplete_details"]["reason"] == "cancelled",
+                "r1-p1-7: cancelled response carries status=incomplete and reason=cancelled");
+          auto r_not_stored = cli.Get(("/v1/responses/" + can_resp_id).c_str());
+          check(r_not_stored && r_not_stored->status == 404,
+                "r1-p1-7: cancelled Responses SSE is NOT persisted in ResponseStore");
+        }
+      }
+
+      if (active_rt && active_rt->sched) active_rt->sched->stop();
+      svr.stop();
+      active_rt.reset();
+    }
   }
 }
 

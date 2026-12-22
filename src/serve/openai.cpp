@@ -132,39 +132,23 @@ bool EventQueue::pop(std::string& ev, int timeout_ms, bool& timed_out) {
   return true;
 }
 
-namespace {
-
-struct ApiError : std::runtime_error {
-  int status;
-  std::string type, param, code;
-  ApiError(int s, const std::string& m, std::string t = "invalid_request_error",
-           std::string p = {}, std::string c = {})
-      : std::runtime_error(m), status(s), type(std::move(t)), param(std::move(p)), code(std::move(c)) {}
-};
-
-json parse_json_bounded(std::string_view s, int max_depth = 64) {
-  check_json_nesting_depth(s, max_depth);
-  return json::parse(s.begin(), s.end());
-}
-
-std::string dumps_json(const json& j) {
-  return j.dump(-1, ' ', false, json::error_handler_t::replace);
-}
-
+// ---- Shared bounded LRU ResponseStore (OpenAI Responses API, hosted at HttpServer lifetime) ----
 struct StoredResponseEntry {
   std::string id;
+  std::string model_id;
   json response_obj;
-  json history_messages;  // OpenAI Chat messages array including assistant turn
+  json history_messages;  // OpenAI Chat messages array (excluding per-request `instructions`) including assistant turn
 };
 
 class ResponseStore {
  public:
   static constexpr size_t kMaxEntries = 256;
 
-  void put(const std::string& id, json response_obj, json history_messages) {
+  void put(const std::string& id, std::string model_id, json response_obj, json history_messages) {
     std::lock_guard lk(mu_);
     auto it = map_.find(id);
     if (it != map_.end()) {
+      it->second.model_id = std::move(model_id);
       it->second.response_obj = std::move(response_obj);
       it->second.history_messages = std::move(history_messages);
       auto oit = std::find(order_.begin(), order_.end(), id);
@@ -177,7 +161,7 @@ class ResponseStore {
       order_.pop_front();
       map_.erase(oldest);
     }
-    map_.emplace(id, StoredResponseEntry{id, std::move(response_obj), std::move(history_messages)});
+    map_.emplace(id, StoredResponseEntry{id, std::move(model_id), std::move(response_obj), std::move(history_messages)});
     order_.push_back(id);
   }
 
@@ -203,6 +187,55 @@ class ResponseStore {
   std::unordered_map<std::string, StoredResponseEntry> map_;
   std::deque<std::string> order_;
 };
+
+std::shared_ptr<ResponseStore> make_response_store() {
+  return std::make_shared<ResponseStore>();
+}
+
+HttpReply response_store_get(const ResponseStore& store, const std::string& id) {
+  auto entry = store.get(id);
+  if (!entry.has_value()) {
+    json e = {{"error",
+               {{"message", std::format("Response '{}' not found", id)},
+                {"type", "invalid_request_error"},
+                {"param", "response_id"},
+                {"code", nullptr}}}};
+    return HttpReply{404, "application/json", e.dump(-1, ' ', false, json::error_handler_t::replace)};
+  }
+  return HttpReply{200, "application/json", entry->response_obj.dump(-1, ' ', false, json::error_handler_t::replace)};
+}
+
+HttpReply response_store_delete(ResponseStore& store, const std::string& id) {
+  if (!store.erase(id)) {
+    json e = {{"error",
+               {{"message", std::format("Response '{}' not found", id)},
+                {"type", "invalid_request_error"},
+                {"param", "response_id"},
+                {"code", nullptr}}}};
+    return HttpReply{404, "application/json", e.dump(-1, ' ', false, json::error_handler_t::replace)};
+  }
+  json out = {{"id", id}, {"object", "response.deleted"}, {"deleted", true}};
+  return HttpReply{200, "application/json", out.dump(-1, ' ', false, json::error_handler_t::replace)};
+}
+
+namespace {
+
+struct ApiError : std::runtime_error {
+  int status;
+  std::string type, param, code;
+  ApiError(int s, const std::string& m, std::string t = "invalid_request_error",
+           std::string p = {}, std::string c = {})
+      : std::runtime_error(m), status(s), type(std::move(t)), param(std::move(p)), code(std::move(c)) {}
+};
+
+json parse_json_bounded(std::string_view s, int max_depth = 64) {
+  check_json_nesting_depth(s, max_depth);
+  return json::parse(s.begin(), s.end());
+}
+
+std::string dumps_json(const json& j) {
+  return j.dump(-1, ' ', false, json::error_handler_t::replace);
+}
 
 // Every reply body is dumped with error_handler_t::replace: invalid UTF-8 in generated text (a byte-level token
 // sequence the model left unfinished) becomes U+FFFD instead of failing the request.
@@ -1895,6 +1928,7 @@ struct ApiSink final : Sink {
                         {"decode_tok_s", multi->sum_completion > 1 && gen_s > 0 ? (multi->sum_completion - 1) / gen_s : 0.0}}}};
             q->push(c.dump(-1, ' ', false, json::error_handler_t::replace));
           }
+          if (multi->any_cancelled) q->mark_cancelled();
           q->push("[DONE]");
           q->close();
         }
@@ -1908,7 +1942,9 @@ struct ApiSink final : Sink {
             pub_err = "internal server error";
           }
           q->push(json{{"error", {{"message", pub_err}, {"type", etype}, {"param", nullptr}, {"code", nullptr}}}}.dump(-1, ' ', false, json::error_handler_t::replace));
-        } else if (f != Finish::Cancel) {
+        } else if (f == Finish::Cancel) {
+          q->mark_cancelled();
+        } else {
           push_delta(chat ? json::object() : json(""), finish_reason(), drain_stream_lp());
           if (include_usage) {
             json c = chunk_base();
@@ -2307,7 +2343,7 @@ struct Api::Impl {
   bool mistral_dialect = false;
   bool gemma4_dialect = false;
   std::shared_ptr<const std::vector<uint8_t>> ws_tokens;
-  std::shared_ptr<ResponseStore> resp_store = std::make_shared<ResponseStore>();
+  std::shared_ptr<ResponseStore> resp_store;
 
   int32_t active_vocab() const {
     const int32_t bv = s.backend().info().n_vocab;
@@ -2325,7 +2361,8 @@ struct Api::Impl {
   }
 
   Impl(Scheduler& sc, const Tokenizer& t, const ChatTemplate* tp, std::shared_ptr<const VocabTrie> tr, const ApiConfig& cfg)
-      : s(sc), tok(t), tmpl(tp), trie(std::move(tr)), c(cfg) {
+      : s(sc), tok(t), tmpl(tp), trie(std::move(tr)), c(cfg),
+        resp_store(cfg.response_store ? cfg.response_store : make_response_store()) {
     const int32_t nv = active_vocab();
     auto find_active = [&](std::string_view sv) -> int32_t {
       const int32_t tid = tok.find(sv);
@@ -4063,24 +4100,26 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
         if (!prev_entry.has_value()) {
           throw ApiError(400, "previous_response_id '" + prev_id + "' not found", "invalid_request_error", "previous_response_id");
         }
+        if (!prev_entry->model_id.empty() && prev_entry->model_id != runtime_model) {
+          throw ApiError(400,
+                         "previous_response_id '" + prev_id + "' belongs to model '" + prev_entry->model_id +
+                             "', not active model '" + runtime_model + "'",
+                         "invalid_request_error", "previous_response_id");
+        }
       }
     }
 
-    json msgs = json::array();
+    // Keep per-request top-level `instructions` strictly isolated from persisted `ResponseStore` history so
+    // turn-1 instructions never leak across `previous_response_id` and real input `role:"system"` messages are preserved.
     std::string new_inst;
     if (j.contains("instructions") && !j["instructions"].is_null()) {
       if (!j["instructions"].is_string())
         throw ApiError(400, "instructions must be a string", "invalid_request_error", "instructions");
       new_inst = j["instructions"].get<std::string>();
-      if (!new_inst.empty()) msgs.push_back({{"role", "system"}, {"content", new_inst}});
     }
+    json msgs = json::array();
     if (prev_entry.has_value() && prev_entry->history_messages.is_array()) {
-      bool skipped_prev_sys = false;
       for (const auto& pm : prev_entry->history_messages) {
-        if (!new_inst.empty() && !skipped_prev_sys && pm.is_object() && pm.value("role", "") == "system") {
-          skipped_prev_sys = true;
-          continue;
-        }
         msgs.push_back(pm);
       }
     }
@@ -4233,7 +4272,10 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     }
 
     json history_base = msgs;
-    json cb = {{"model", runtime_model}, {"messages", std::move(msgs)}, {"stream", stream}};
+    json chat_msgs = json::array();
+    if (!new_inst.empty()) chat_msgs.push_back({{"role", "system"}, {"content", new_inst}});
+    for (auto& m : msgs) chat_msgs.push_back(std::move(m));
+    json cb = {{"model", runtime_model}, {"messages", std::move(chat_msgs)}, {"stream", stream}};
     if (stream) cb["stream_options"] = {{"include_usage", true}};
     if (j.contains("max_output_tokens") && !j["max_output_tokens"].is_null()) cb["max_tokens"] = j["max_output_tokens"];
     for (const char* k : {"temperature", "top_p", "parallel_tool_calls", "seed", "stop"}) {
@@ -4396,13 +4438,13 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
         if (!reasoning_text.empty()) amsg["reasoning_content"] = reasoning_text;
         if (!assistant_tcs.empty()) amsg["tool_calls"] = std::move(assistant_tcs);
         history_base.push_back(std::move(amsg));
-        resp_store->put(resp_id, resp, std::move(history_base));
+        resp_store->put(resp_id, runtime_model, resp, std::move(history_base));
       }
       return ResponsesResult{HttpReply{200, "application/json", dumps_json(resp)}, nullptr, nullptr, cr.request};
     }
 
-    // Streaming Responses API SSE state machine (strict monotonic output_index ordering across
-    // Reasoning -> Text A -> Tool call(s) -> Text B -> ... transitions).
+    // Streaming Responses API SSE state machine (strict monotonic output_index & sequence_number ordering
+    // across Reasoning -> Text A -> Tool call(s) -> Text B -> ... transitions, plus explicit cancel handling).
     struct RespStreamState {
       enum class ItemKind : uint8_t { Reasoning, Message, FunctionCall };
       struct OutputItem {
@@ -4424,8 +4466,10 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       bool store_resp = true;
       json history_base;
       std::shared_ptr<ResponseStore> store;
+      std::weak_ptr<EventQueue> queue;
       bool started = false;
       bool finished = false;
+      int seq = 0;
       int last_active_output_idx = -1;
       int open_reasoning_idx = -1;
       int open_message_idx = -1;
@@ -4434,9 +4478,11 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       std::string full_reasoning_text;
       std::string full_output_text;
       std::string status = "completed";
+      std::string incomplete_reason = "max_output_tokens";
       int64_t in_tok = 0, out_tok = 0, cached_tok = 0, reason_tok = 0;
 
-      static std::string frame(const char* ev_name, const json& payload) {
+      std::string frame(const char* ev_name, json payload) {
+        payload["sequence_number"] = seq++;
         return std::string("event: ") + ev_name + "\ndata: " + dumps_json(payload) + "\n\n";
       }
 
@@ -4446,7 +4492,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
                     {"object", "response"},
                     {"created_at", created_at},
                     {"status", st},
-                    {"incomplete_details", is_inc ? json{{"reason", "max_output_tokens"}} : json(nullptr)},
+                    {"incomplete_details", is_inc ? json{{"reason", incomplete_reason}} : json(nullptr)},
                     {"previous_response_id", prev_id.empty() ? json(nullptr) : json(prev_id)},
                     {"model", model},
                     {"output", output_arr},
@@ -4497,6 +4543,12 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
                         {"output_index", it.output_index},
                         {"content_index", 0},
                         {"text", it.text}});
+          out += frame("response.content_part.done",
+                       {{"type", "response.content_part.done"},
+                        {"item_id", it.item_id},
+                        {"output_index", it.output_index},
+                        {"content_index", 0},
+                        {"part", {{"type", "output_text"}, {"text", it.text}, {"annotations", json::array()}}}});
         } else if (it.kind == ItemKind::FunctionCall) {
           out += frame("response.function_call_arguments.done",
                        {{"type", "response.function_call_arguments.done"},
@@ -4537,15 +4589,19 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
         open_fc_slot_to_item.clear();
       }
 
-      void finalize(std::string& out) {
+      void finalize(std::string& out, bool cancelled = false) {
         if (finished) return;
         finished = true;
         ensure_started(out);
+        if (cancelled) {
+          status = "incomplete";
+          incomplete_reason = "cancelled";
+        }
         const bool is_incomplete = (status == "incomplete");
         int truncated_idx = last_active_output_idx;
         if (truncated_idx < 0 && !items.empty()) truncated_idx = static_cast<int>(items.size()) - 1;
         auto item_status = [&](int out_idx) -> const char* {
-          return (is_incomplete && out_idx == truncated_idx) ? "incomplete" : "completed";
+          return (is_incomplete && (cancelled || out_idx == truncated_idx)) ? "incomplete" : "completed";
         };
         json final_output = json::array();
         json assistant_tcs = json::array();
@@ -4570,12 +4626,12 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
                               {"output_tokens", out_tok},
                               {"output_tokens_details", {{"reasoning_tokens", reason_tok}}},
                               {"total_tokens", in_tok + out_tok}};
-        if (store_resp && store) {
+        if (!cancelled && store_resp && store) {
           json amsg = {{"role", "assistant"}, {"content", full_output_text}};
           if (!full_reasoning_text.empty()) amsg["reasoning_content"] = full_reasoning_text;
           if (!assistant_tcs.empty()) amsg["tool_calls"] = std::move(assistant_tcs);
           history_base.push_back(std::move(amsg));
-          store->put(resp_id, done_resp, std::move(history_base));
+          store->put(resp_id, model, done_resp, std::move(history_base));
         }
         const char* term_ev = is_incomplete ? "response.incomplete" : "response.completed";
         out += frame(term_ev, {{"type", term_ev}, {"response", std::move(done_resp)}});
@@ -4591,12 +4647,19 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     st->store_resp = store_resp;
     st->history_base = std::move(history_base);
     st->store = resp_store;
+    st->queue = cr.stream;
     st->in_tok = cr.prompt_tokens;
 
     auto mapper = [st](const std::string& ev) -> std::string {
       std::string out;
+      if (ev == "[CANCELLED]") {
+        st->finalize(out, /*cancelled=*/true);
+        return out;
+      }
       if (ev == "[DONE]") {
-        st->finalize(out);
+        auto qsp = st->queue.lock();
+        const bool was_cancelled = qsp && (qsp->cancelled() || qsp->gone());
+        st->finalize(out, was_cancelled);
         return out;
       }
       json chunk;
@@ -4608,7 +4671,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       if (chunk.contains("error") && chunk["error"].is_object()) {
         st->ensure_started(out);
         st->finished = true;
-        out += RespStreamState::frame("error", {{"type", "error"}, {"error", chunk["error"]}});
+        out += st->frame("error", {{"type", "error"}, {"error", chunk["error"]}});
         return out;
       }
       if (chunk.contains("usage") && chunk["usage"].is_object()) {
@@ -4640,22 +4703,22 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
             rit.output_index = static_cast<int>(st->items.size());
             rit.item_id = "rs_" + random_hex(12);
             st->open_reasoning_idx = rit.output_index;
-            out += RespStreamState::frame("response.output_item.added",
-                                          {{"type", "response.output_item.added"},
-                                           {"output_index", rit.output_index},
-                                           {"item", {{"id", rit.item_id}, {"type", "reasoning"}, {"status", "in_progress"}, {"summary", json::array()}}}});
+            out += st->frame("response.output_item.added",
+                             {{"type", "response.output_item.added"},
+                              {"output_index", rit.output_index},
+                              {"item", {{"id", rit.item_id}, {"type", "reasoning"}, {"status", "in_progress"}, {"summary", json::array()}}}});
             st->items.push_back(std::move(rit));
           }
           auto& rit = st->items[static_cast<size_t>(st->open_reasoning_idx)];
           rit.text += rtxt;
           st->full_reasoning_text += rtxt;
           st->last_active_output_idx = rit.output_index;
-          out += RespStreamState::frame("response.reasoning_summary_text.delta",
-                                        {{"type", "response.reasoning_summary_text.delta"},
-                                         {"item_id", rit.item_id},
-                                         {"output_index", rit.output_index},
-                                         {"summary_index", 0},
-                                         {"delta", rtxt}});
+          out += st->frame("response.reasoning_summary_text.delta",
+                           {{"type", "response.reasoning_summary_text.delta"},
+                            {"item_id", rit.item_id},
+                            {"output_index", rit.output_index},
+                            {"summary_index", 0},
+                            {"delta", rtxt}});
         }
       }
       if (dl.contains("content") && dl["content"].is_string()) {
@@ -4669,22 +4732,28 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
             mit.output_index = static_cast<int>(st->items.size());
             mit.item_id = "msg_" + random_hex(12);
             st->open_message_idx = mit.output_index;
-            out += RespStreamState::frame("response.output_item.added",
-                                          {{"type", "response.output_item.added"},
-                                           {"output_index", mit.output_index},
-                                           {"item", {{"id", mit.item_id}, {"type", "message"}, {"status", "in_progress"}, {"role", "assistant"}, {"content", json::array()}}}});
+            out += st->frame("response.output_item.added",
+                             {{"type", "response.output_item.added"},
+                              {"output_index", mit.output_index},
+                              {"item", {{"id", mit.item_id}, {"type", "message"}, {"status", "in_progress"}, {"role", "assistant"}, {"content", json::array()}}}});
+            out += st->frame("response.content_part.added",
+                             {{"type", "response.content_part.added"},
+                              {"item_id", mit.item_id},
+                              {"output_index", mit.output_index},
+                              {"content_index", 0},
+                              {"part", {{"type", "output_text"}, {"text", ""}, {"annotations", json::array()}}}});
             st->items.push_back(std::move(mit));
           }
           auto& mit = st->items[static_cast<size_t>(st->open_message_idx)];
           mit.text += txt;
           st->full_output_text += txt;
           st->last_active_output_idx = mit.output_index;
-          out += RespStreamState::frame("response.output_text.delta",
-                                        {{"type", "response.output_text.delta"},
-                                         {"item_id", mit.item_id},
-                                         {"output_index", mit.output_index},
-                                         {"content_index", 0},
-                                         {"delta", txt}});
+          out += st->frame("response.output_text.delta",
+                           {{"type", "response.output_text.delta"},
+                            {"item_id", mit.item_id},
+                            {"output_index", mit.output_index},
+                            {"content_index", 0},
+                            {"delta", txt}});
         }
       }
       if (dl.contains("tool_calls") && dl["tool_calls"].is_array()) {
@@ -4703,16 +4772,16 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
             if (tc.contains("function") && tc["function"].is_object()) {
               fc.name = tc["function"].value("name", "");
             }
-            out += RespStreamState::frame("response.output_item.added",
-                                          {{"type", "response.output_item.added"},
-                                           {"output_index", fc.output_index},
-                                           {"item",
-                                            {{"id", fc.item_id},
-                                             {"type", "function_call"},
-                                             {"status", "in_progress"},
-                                             {"call_id", fc.call_id},
-                                             {"name", fc.name},
-                                             {"arguments", ""}}}});
+            out += st->frame("response.output_item.added",
+                             {{"type", "response.output_item.added"},
+                              {"output_index", fc.output_index},
+                              {"item",
+                               {{"id", fc.item_id},
+                                {"type", "function_call"},
+                                {"status", "in_progress"},
+                                {"call_id", fc.call_id},
+                                {"name", fc.name},
+                                {"arguments", ""}}}});
             const int item_idx = fc.output_index;
             st->items.push_back(std::move(fc));
             it = st->open_fc_slot_to_item.emplace(slot, item_idx).first;
@@ -4725,11 +4794,11 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
               auto& fc = st->items[static_cast<size_t>(it->second)];
               fc.args += part;
               st->last_active_output_idx = fc.output_index;
-              out += RespStreamState::frame("response.function_call_arguments.delta",
-                                            {{"type", "response.function_call_arguments.delta"},
-                                             {"item_id", fc.item_id},
-                                             {"output_index", fc.output_index},
-                                             {"delta", part}});
+              out += st->frame("response.function_call_arguments.delta",
+                               {{"type", "response.function_call_arguments.delta"},
+                                {"item_id", fc.item_id},
+                                {"output_index", fc.output_index},
+                                {"delta", part}});
             }
           }
         }
@@ -4810,9 +4879,18 @@ HttpReply Api::response_delete(const std::string& id) {
 
 HttpReply Api::health() const {
   if (impl_->s.backend_faulted()) {
-    return HttpReply{503, "application/json", R"({"status":"faulted"})"};
+    return HttpReply{503, "application/json", R"({"status":"faulted","loaded":false})"};
   }
-  return HttpReply{200, "application/json", R"({"status":"ok"})"};
+  const BackendInfo& bi = impl_->s.backend().info();
+  json h = {{"status", "ok"},
+            {"loaded", true},
+            {"model", impl_->c.model_id},
+            {"vision", bi.has_vision},
+            {"drafter", bi.drafter},
+            {"max_context", bi.max_context},
+            {"default_max_tokens", impl_->c.default_max_tokens}};
+  if (bi.kv_mode.has_value()) h["kv_mode"] = kv_mode_name(*bi.kv_mode);
+  return HttpReply{200, "application/json", dumps_json(h)};
 }
 
 std::string Api::render_chat(const std::string& body) const {
@@ -4849,7 +4927,7 @@ bool Api::sleeping() const { return impl_->s.all_sleeping(); }
 #endif
 HttpReply Api::models() const {
   json m = {{"object", "list"},
-            {"data", json::array({json{{"id", impl_->c.model_id}, {"object", "model"}, {"created", unix_now()}, {"owned_by", CX_BRAND_SLUG}}})}};
+            {"data", json::array({json{{"id", impl_->c.model_id}, {"object", "model"}, {"created", unix_now()}, {"owned_by", CX_BRAND_SLUG}, {"loaded", true}}})}};
   return HttpReply{200, "application/json", m.dump(-1, ' ', false, json::error_handler_t::replace)};
 }
 
@@ -4862,7 +4940,7 @@ HttpReply Api::model_by_id(const std::string& id) const {
                 {"code", "model_not_found"}}}};
     return HttpReply{404, "application/json", e.dump(-1, ' ', false, json::error_handler_t::replace)};
   }
-  json m = {{"id", impl_->c.model_id}, {"object", "model"}, {"created", unix_now()}, {"owned_by", CX_BRAND_SLUG}};
+  json m = {{"id", impl_->c.model_id}, {"object", "model"}, {"created", unix_now()}, {"owned_by", CX_BRAND_SLUG}, {"loaded", true}};
   return HttpReply{200, "application/json", m.dump(-1, ' ', false, json::error_handler_t::replace)};
 }
 

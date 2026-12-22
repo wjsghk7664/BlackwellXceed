@@ -52,6 +52,12 @@ std::vector<DiscoveredServeBundle> scan_serve_models_dir(const std::filesystem::
                                                          bool no_drafter = false,
                                                          bool no_vision = false);
 
+// Scan multiple `--models-dir` roots with deterministic root-qualified ID disambiguation
+// whenever two distinct roots expose models with the same canonical ID (never silently shadows).
+std::vector<DiscoveredServeBundle> scan_serve_models_dirs(const std::vector<std::filesystem::path>& dirs,
+                                                          bool no_drafter = false,
+                                                          bool no_vision = false);
+
 // List cached bundles from cache dir (+ optional extra directories).
 std::vector<CachedServeModelInfo> list_cached_serve_models(
     const std::vector<std::filesystem::path>& extra_dirs = {},
@@ -59,11 +65,13 @@ std::vector<CachedServeModelInfo> list_cached_serve_models(
 
 // Remove a cached model bundle strictly within canonical cache root by exact listed ID,
 // unambiguous qualified alias, or explicit `hf:org/repo`.
-// Refuses ambiguous queries or repository/model-ID collisions rather than deleting the wrong model.
+// Checks ambiguity across all bundles (single, dup-ext, split, DS41, and optional `extra_list_dirs`
+// such as `./models` displayed by `vx list`) and uses atomic staged removal for split GGUFs.
 bool remove_cached_serve_model(std::string_view query,
                                std::string& removed_id_out,
                                std::string& err_out,
-                               const std::filesystem::path& cache_dir_override = {});
+                               const std::filesystem::path& cache_dir_override = {},
+                               const std::vector<std::filesystem::path>& extra_list_dirs = {});
 
 // Load `.toml` or `.json` configuration into flat `kebab-case -> string` pairs.
 bool load_serve_config_file(const std::filesystem::path& path,
