@@ -1726,6 +1726,7 @@ inline bool bw_fp4_hc3_active() {
 inline bool gu_supported(int type, int rows = 2) {  // an L4 type (layout mark) is served as its base format
   if (vx::kern::lane::is_nl3(type) || vx::kern::lane::is_nl4(type)) return true;  // NL3 51-53 / NL4 56-57
   if (vx::quant::fitq::is_fitq(type)) return true;  // FITQ 58-63
+  if (vx::quant::vtq::is_vtq(type)) return bw_fp4_hc3_active();  // Blackwell sm_120a/121a native VTQ 1.0 (64-69)
   type = vx::kern::lane::base(type);
   if (type == T_Q8_0) return q8_on();
   if (type == T_GGML_NVFP4) return bw_fp4_hc3_active();
@@ -1739,10 +1740,11 @@ inline bool early(int layer) { return layer >= 0 && layer < knobs().lmin; }
 bool serves(int gu_type, const Dims& d, int cells, int layer) {
   const int rows = (d.n_used > 0) ? (cells / d.n_used) : 1;
   const bool is_fitq = vx::quant::fitq::is_fitq(gu_type);
+  const bool is_vtq = vx::quant::vtq::is_vtq(gu_type);
   const bool is_nl_or_lane = vx::kern::lane::is_nl3(gu_type) || vx::kern::lane::is_nl4(gu_type) ||
                              vx::kern::lane::is_lane(gu_type);
-  const bool h_ok = is_fitq ? (d.H > 0 && (d.H % 128) == 0)
-                            : (is_nl_or_lane ? (d.H == 2560) : (d.H == 2560 || d.H == 2048));
+  const bool h_ok = (is_fitq || is_vtq) ? (d.H > 0 && (d.H % 128) == 0)
+                                        : (is_nl_or_lane ? (d.H == 2560) : (d.H == 2560 || d.H == 2048));
   const bool on = g_expert_hc3 && env_on() && gu_supported(gu_type, rows) && h_ok &&
                   (d.ff == 640 || (d.ff > 0 && d.ff <= 640 && (d.ff % 32) == 0)) && cells > 0 && cells <= kMaxCells &&
                   cells % d.n_used == 0 && !(early(layer) && knobs().early_gu < 0);
@@ -2367,6 +2369,11 @@ int fused_rp_gum(int gu_type, int down_type, const Dims& d, int cells, int layer
   const bool k_ok = (d.n_used == 10 || d.n_used == 8);
   if (!all_vram || !av_q8 || !e_ok || !k_ok || cells <= 0 || cells > 160) return 0;
   if (!serves(gu_type, d, cells, layer)) return 0;
+  // Blackwell native VTQ (ids 64..69 >= 64 -> must bypass uint64_t gu_mask shift!) & FP4 use fused route+prep for G->groups!
+  if (bw_fp4_hc3_active() && (vx::quant::vtq::is_vtq(gu_type) || gu_type == T_GGML_NVFP4 ||
+                              gu_type == T_MXFP4 || gu_type == T_NVFP4)) {
+    return 1;
+  }
   const int rows = cells / d.n_used;
   const Knobs& K = knobs();
   const int base_gu = vx::kern::lane::base(gu_type);

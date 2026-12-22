@@ -343,8 +343,9 @@ __global__ void __launch_bounds__(256, 2) k_bw_vtq_mxfp8_moe_sm120(const vx::ker
   static constexpr int kMmaM = 2;
   static constexpr int kMmaN = 2;
 
-  // Total SMEM: BM=64, BN=64 -> 16 KiB + 1 KiB -> 17 KiB (4+ CTAs/SM, 0 spills!)
+  // Total SMEM: BM=64, BN=64 -> 17 KiB + VtqSmemLut (<= 4 KiB) <= 21 KiB (4 CTAs/SM, 0 spills, 0 const-cache stalls!)
   __shared__ BwVtqMxSmem<BM, BN> sm;
+  __shared__ VtqSmemLut<VTYPE> sm_lut;
 
   const int tid = static_cast<int>(threadIdx.x);
   const int N = a.M;
@@ -367,6 +368,7 @@ __global__ void __launch_bounds__(256, 2) k_bw_vtq_mxfp8_moe_sm120(const vx::ker
     row_begin = static_cast<int>(blockIdx.x) * BN;
     if (row_begin >= N) return;
     wbase = reinterpret_cast<const uint8_t*>(tl.w) + a.w_off;
+    init_vtq_smem_lut<VTYPE>(sm_lut, tid, 256);
     if (tid < BM) {
       if (tid < ntok) {
         const int pos = tl.first + tid;
@@ -385,6 +387,7 @@ __global__ void __launch_bounds__(256, 2) k_bw_vtq_mxfp8_moe_sm120(const vx::ker
     token_begin = static_cast<int>(blockIdx.y) * BM;
     ntok = min(BM, a.n_tok - token_begin);
     if (ntok <= 0 || row_begin >= N) return;
+    init_vtq_smem_lut<VTYPE>(sm_lut, tid, 256);
     if (tid < BM) {
       const int xr = (tid < ntok) ? (token_begin + tid) : -1;
       sm.s_x[tid] = xr;
@@ -471,7 +474,7 @@ __global__ void __launch_bounds__(256, 2) k_bw_vtq_mxfp8_moe_sm120(const vx::ker
         const uint8_t* blk = wbase + static_cast<int64_t>(gr) * a.row_bytes + static_cast<int64_t>(kt) * kBB;
         const float d_row = f16_to_f32(rd_u16_le(blk));
         uint32_t mw[8];
-        decode_slice_canonical<VTYPE>(blk + 2, q, mw);
+        decode_slice_canonical_smem<VTYPE>(blk + 2, q, lane, sm_lut, mw);
 
         uint32_t max4 = 0u;
 #pragma unroll
@@ -844,6 +847,72 @@ __device__ __forceinline__ void bw_vtq_decode_slice_canon_lut(
   }
 }
 
+// Exact 0-ULP 0x4C00 half2 decode: 2 bytes of mw -> (1/64)*(m - 128) in [-2.0, +1.984375].
+__device__ __forceinline__ __half2 bw_vtq_m2_to_h2_scaled64(uint32_t m4, uint32_t sel) {
+  constexpr uint32_t kExp4C00Mask = 0x4C004C00u;  // FP16(16.0): ULP = 16/1024 = 1/64
+  constexpr uint32_t kBias18H2    = 0x4C804C80u;  // FP16(18.0 = 16.0 + 128/64)
+  const uint32_t raw = __byte_perm(m4, kExp4C00Mask, sel);
+  return __hsub2(*reinterpret_cast<const __half2*>(&raw), *reinterpret_cast<const __half2*>(&kBias18H2));
+}
+
+// One-shot decode of 32 VTQ slice weights -> 16 exact scaled64 __half2 (reused across cnt <= 8 tokens!).
+__device__ __forceinline__ void bw_vtq_mw8_to_h2x16(const uint32_t (&mw)[8], __half2 (&hw)[16]) {
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    hw[2 * i + 0] = bw_vtq_m2_to_h2_scaled64(mw[i], 0x5150u);
+    hw[2 * i + 1] = bw_vtq_m2_to_h2_scaled64(mw[i], 0x5352u);
+  }
+}
+
+// 16x dual-accumulator __hfma2 dot product with 4x 128-bit LDS.128 loads from block-scaled __half SMEM.
+__device__ __forceinline__ float bw_vtq_dot32_h2_smem(
+    const __half2 (&hw)[16], const __half* __restrict__ x_lo, const __half* __restrict__ x_hi) {
+  const uint4 a0 = *reinterpret_cast<const uint4*>(x_lo + 0);
+  const uint4 a1 = *reinterpret_cast<const uint4*>(x_lo + 8);
+  const uint4 b0 = *reinterpret_cast<const uint4*>(x_hi + 0);
+  const uint4 b1 = *reinterpret_cast<const uint4*>(x_hi + 8);
+  __half2 acc0 = __hmul2(hw[0], *reinterpret_cast<const __half2*>(&a0.x));
+  __half2 acc1 = __hmul2(hw[1], *reinterpret_cast<const __half2*>(&a0.y));
+  acc0 = __hfma2(hw[2],  *reinterpret_cast<const __half2*>(&a0.z), acc0);
+  acc1 = __hfma2(hw[3],  *reinterpret_cast<const __half2*>(&a0.w), acc1);
+  acc0 = __hfma2(hw[4],  *reinterpret_cast<const __half2*>(&a1.x), acc0);
+  acc1 = __hfma2(hw[5],  *reinterpret_cast<const __half2*>(&a1.y), acc1);
+  acc0 = __hfma2(hw[6],  *reinterpret_cast<const __half2*>(&a1.z), acc0);
+  acc1 = __hfma2(hw[7],  *reinterpret_cast<const __half2*>(&a1.w), acc1);
+  acc0 = __hfma2(hw[8],  *reinterpret_cast<const __half2*>(&b0.x), acc0);
+  acc1 = __hfma2(hw[9],  *reinterpret_cast<const __half2*>(&b0.y), acc1);
+  acc0 = __hfma2(hw[10], *reinterpret_cast<const __half2*>(&b0.z), acc0);
+  acc1 = __hfma2(hw[11], *reinterpret_cast<const __half2*>(&b0.w), acc1);
+  acc0 = __hfma2(hw[12], *reinterpret_cast<const __half2*>(&b1.x), acc0);
+  acc1 = __hfma2(hw[13], *reinterpret_cast<const __half2*>(&b1.y), acc1);
+  acc0 = __hfma2(hw[14], *reinterpret_cast<const __half2*>(&b1.z), acc0);
+  acc1 = __hfma2(hw[15], *reinterpret_cast<const __half2*>(&b1.w), acc1);
+  const float2 f = __half22float2(__hadd2(acc0, acc1));
+  return f.x + f.y;
+}
+
+// Warp-cooperative R_64 rotation + exact power-of-2 block scaling into __half SMEM (0 overflow, 0.5x SMEM BW!).
+__device__ __forceinline__ void bw_vtq_stage_xrot_h16(
+    const float* __restrict__ src128, int lane, __half* __restrict__ dst128, float* __restrict__ dst_inv32) {
+  const float4 xv = __ldg(reinterpret_cast<const float4*>(src128 + lane * 4));
+  float v0 = xv.x, v1 = xv.y, v2 = xv.z, v3 = xv.w;
+  vx::quant::vtq::rot128_2x64_in_reg(v0, v1, v2, v3, lane);
+  float mx = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, o));
+  float sc = 0.0f, inv32 = 0.0f;
+  if (mx > 0.0f && isfinite(mx)) {
+    const int e = max(-100, min(100, 3 - ilogbf(mx)));
+    sc = ldexpf(1.0f, e);
+    inv32 = ldexpf(32.0f, -e);
+  }
+  if (lane == 0) *dst_inv32 = inv32;
+  const __half2 h0 = __floats2half2_rn(v0 * sc, v1 * sc);
+  const __half2 h1 = __floats2half2_rn(v2 * sc, v3 * sc);
+  *reinterpret_cast<uint2*>(dst128 + lane * 4) =
+      make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+}
+
 // 0-ULP FP16 `0x6000|m - 576.0` exact half-integer decode + FP32 dot product over 32 slice weights.
 __device__ __forceinline__ float bw_vtq_dot32_mw_f32(
     const uint32_t (&mw)[8], const float* __restrict__ x_lo, const float* __restrict__ x_hi) {
@@ -918,9 +987,9 @@ __device__ __forceinline__ float bw_vtq_clamped_swiglu(float g, float u, float l
 #if defined(BW_DEFINE_HC3_KERNELS)
 // Blackwell Native Canonical-VTQ Grouped MoE Gate+Up+SwiGLU Decode/SpecTree Kernel (`hc3::Groups`, 0 Q8 loss!):
 //   - 128 threads = 4 warps = 32 output rows/CTA (`16 CTAs/expert` for ff=512, `20` for ff=640).
-//   - All 4 warps rotate up to 4 tokens in parallel via `rot128_2x64_in_reg` into SMEM,
-//     then each lane `(j = lane>>2, q = lane&3)` decodes 1 VTQ slice via zero-conflict `VtqSmemLut<VTYPE>`
-//     and reuses the decoded weights across all `cnt <= 4` tokens!
+//   - Processes up to `8` tokens per GDDR7 weight read (`eb += 8`), staging exact power-of-2 block-scaled
+//     `__half sm_xrot[8][128]` (2 KiB), decoding each VTQ slice ONCE into `0x4C00` `__half2 hw[16]`,
+//     and evaluating `16x __hfma2` with full FP32 cross-block accumulation!
 template <int VTYPE>
 __global__ void __launch_bounds__(128, 4) k_bw_vtq_hc3_gu_swiglu_sm120(
     const unsigned long long* __restrict__ grp_ptr,
@@ -936,7 +1005,8 @@ __global__ void __launch_bounds__(128, 4) k_bw_vtq_hc3_gu_swiglu_sm120(
   static constexpr int kBB = Traits<VTYPE>::kBlockBytes;
 
   __shared__ VtqSmemLut<VTYPE> sm_lut;
-  __shared__ alignas(16) float sm_xrot[4][128];
+  __shared__ alignas(16) __half sm_xrot[8][128];
+  __shared__ float sm_xinv[8];
 
   const int tid = static_cast<int>(threadIdx.x);
   init_vtq_smem_lut<VTYPE>(sm_lut, tid, 128);
@@ -952,6 +1022,8 @@ __global__ void __launch_bounds__(128, 4) k_bw_vtq_hc3_gu_swiglu_sm120(
   const int row = static_cast<int>(blockIdx.x) * 32 + warp * 8 + j;
   const bool valid_row = (row < n_ff);
   const int nb = K >> 7;
+  const int lo_off = 16 * q;
+  const int hi_off = 64 + 16 * q;
 
   for (int g = static_cast<int>(blockIdx.y); g < n_groups; g += static_cast<int>(gridDim.y)) {
     const uint64_t base_addr = grp_ptr[g];
@@ -962,53 +1034,103 @@ __global__ void __launch_bounds__(128, 4) k_bw_vtq_hc3_gu_swiglu_sm120(
     const int e0 = grp_start[g];
     const int e1 = grp_start[g + 1];
 
-    for (int eb = e0; eb < e1; eb += 4) {
-      const int cnt = min(4, e1 - eb);
-      float ag[4] = {}, au[4] = {};
-
-      for (int b = 0; b < nb; ++b) {
-        if (warp < cnt) {
-          const int tok = ent_tok[eb + warp];
-          const float4 xv = __ldg(reinterpret_cast<const float4*>(
-              x + static_cast<int64_t>(tok) * K + static_cast<int64_t>(b) * 128 + lane * 4));
-          float v0 = xv.x, v1 = xv.y, v2 = xv.z, v3 = xv.w;
-          rot128_2x64_in_reg(v0, v1, v2, v3, lane);
-          *reinterpret_cast<float4*>(&sm_xrot[warp][lane * 4]) = make_float4(v0, v1, v2, v3);
-        }
-        __syncthreads();
-
-        if (valid_row) {
-          const uint8_t* bg = w_gate + static_cast<int64_t>(b) * kBB;
-          const float dg = f16_to_f32(rd_u16_le(bg));
-          uint32_t mwg[8];
-          bw_vtq_decode_slice_canon_lut<VTYPE>(bg + 2, q, lane, sm_lut, mwg);
-          const uint8_t* bu = w_up + static_cast<int64_t>(b) * kBB;
-          const float du = f16_to_f32(rd_u16_le(bu));
-          uint32_t mwu[8];
-          bw_vtq_decode_slice_canon_lut<VTYPE>(bu + 2, q, lane, sm_lut, mwu);
-          const int lo_off = 16 * q;
-          const int hi_off = 64 + 16 * q;
-#pragma unroll
-          for (int t = 0; t < 4; ++t) {
-            if (t < cnt) {
-              ag[t] = fmaf(dg, bw_vtq_dot32_mw_f32(mwg, &sm_xrot[t][lo_off], &sm_xrot[t][hi_off]), ag[t]);
-              au[t] = fmaf(du, bw_vtq_dot32_mw_f32(mwu, &sm_xrot[t][lo_off], &sm_xrot[t][hi_off]), au[t]);
+    for (int eb = e0; eb < e1; eb += 8) {
+      const int cnt = min(8, e1 - eb);
+      if (cnt == 1) {
+        const int tok0 = ent_tok[eb];
+        float ag0 = 0.0f, au0 = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+          if (warp == 0) {
+            bw_vtq_stage_xrot_h16(x + static_cast<int64_t>(tok0) * K + static_cast<int64_t>(b) * 128,
+                                  lane, sm_xrot[0], &sm_xinv[0]);
+          }
+          __syncthreads();
+          if (valid_row) {
+            const float xinv0 = sm_xinv[0];
+            const __half* xlo = &sm_xrot[0][lo_off];
+            const __half* xhi = &sm_xrot[0][hi_off];
+            {
+              const uint8_t* bg = w_gate + static_cast<int64_t>(b) * kBB;
+              const float dg = f16_to_f32(rd_u16_le(bg)) * xinv0;
+              uint32_t mw[8];
+              __half2 hw[16];
+              decode_slice_canonical_smem<VTYPE>(bg + 2, q, lane, sm_lut, mw);
+              bw_vtq_mw8_to_h2x16(mw, hw);
+              ag0 = fmaf(dg, bw_vtq_dot32_h2_smem(hw, xlo, xhi), ag0);
+            }
+            {
+              const uint8_t* bu = w_up + static_cast<int64_t>(b) * kBB;
+              const float du = f16_to_f32(rd_u16_le(bu)) * xinv0;
+              uint32_t mw[8];
+              __half2 hw[16];
+              decode_slice_canonical_smem<VTYPE>(bu + 2, q, lane, sm_lut, mw);
+              bw_vtq_mw8_to_h2x16(mw, hw);
+              au0 = fmaf(du, bw_vtq_dot32_h2_smem(hw, xlo, xhi), au0);
             }
           }
+          __syncthreads();
         }
-        __syncthreads();
-      }
+        ag0 += __shfl_xor_sync(0xFFFFFFFFu, ag0, 1);
+        ag0 += __shfl_xor_sync(0xFFFFFFFFu, ag0, 2);
+        au0 += __shfl_xor_sync(0xFFFFFFFFu, au0, 1);
+        au0 += __shfl_xor_sync(0xFFFFFFFFu, au0, 2);
+        if (q == 0 && valid_row) {
+          hbuf[static_cast<int64_t>(ent_dst[eb]) * n_ff + row] = bw_vtq_clamped_swiglu(ag0, au0, swiglu_limit);
+        }
+      } else {
+        float ag[8] = {}, au[8] = {};
+        for (int b = 0; b < nb; ++b) {
+          for (int t = warp; t < cnt; t += 4) {
+            const int tok = ent_tok[eb + t];
+            bw_vtq_stage_xrot_h16(x + static_cast<int64_t>(tok) * K + static_cast<int64_t>(b) * 128,
+                                  lane, sm_xrot[t], &sm_xinv[t]);
+          }
+          __syncthreads();
+
+          if (valid_row) {
+            {
+              const uint8_t* bg = w_gate + static_cast<int64_t>(b) * kBB;
+              const float dg = f16_to_f32(rd_u16_le(bg));
+              uint32_t mw[8];
+              __half2 hw[16];
+              decode_slice_canonical_smem<VTYPE>(bg + 2, q, lane, sm_lut, mw);
+              bw_vtq_mw8_to_h2x16(mw, hw);
+#pragma unroll
+              for (int t = 0; t < 8; ++t) {
+                if (t < cnt) {
+                  ag[t] = fmaf(dg * sm_xinv[t], bw_vtq_dot32_h2_smem(hw, &sm_xrot[t][lo_off], &sm_xrot[t][hi_off]), ag[t]);
+                }
+              }
+            }
+            {
+              const uint8_t* bu = w_up + static_cast<int64_t>(b) * kBB;
+              const float du = f16_to_f32(rd_u16_le(bu));
+              uint32_t mw[8];
+              __half2 hw[16];
+              decode_slice_canonical_smem<VTYPE>(bu + 2, q, lane, sm_lut, mw);
+              bw_vtq_mw8_to_h2x16(mw, hw);
+#pragma unroll
+              for (int t = 0; t < 8; ++t) {
+                if (t < cnt) {
+                  au[t] = fmaf(du * sm_xinv[t], bw_vtq_dot32_h2_smem(hw, &sm_xrot[t][lo_off], &sm_xrot[t][hi_off]), au[t]);
+                }
+              }
+            }
+          }
+          __syncthreads();
+        }
 
 #pragma unroll
-      for (int t = 0; t < 4; ++t) {
-        if (t >= cnt) break;
-        float vg = ag[t], vu = au[t];
-        vg += __shfl_xor_sync(0xFFFFFFFFu, vg, 1);
-        vg += __shfl_xor_sync(0xFFFFFFFFu, vg, 2);
-        vu += __shfl_xor_sync(0xFFFFFFFFu, vu, 1);
-        vu += __shfl_xor_sync(0xFFFFFFFFu, vu, 2);
-        if (q == 0 && valid_row) {
-          hbuf[static_cast<int64_t>(ent_dst[eb + t]) * n_ff + row] = bw_vtq_clamped_swiglu(vg, vu, swiglu_limit);
+        for (int t = 0; t < 8; ++t) {
+          if (t >= cnt) break;
+          float vg = ag[t], vu = au[t];
+          vg += __shfl_xor_sync(0xFFFFFFFFu, vg, 1);
+          vg += __shfl_xor_sync(0xFFFFFFFFu, vg, 2);
+          vu += __shfl_xor_sync(0xFFFFFFFFu, vu, 1);
+          vu += __shfl_xor_sync(0xFFFFFFFFu, vu, 2);
+          if (q == 0 && valid_row) {
+            hbuf[static_cast<int64_t>(ent_dst[eb + t]) * n_ff + row] = bw_vtq_clamped_swiglu(vg, vu, swiglu_limit);
+          }
         }
       }
     }
@@ -1030,7 +1152,8 @@ __global__ void __launch_bounds__(128, 4) k_bw_vtq_hc3_down_sm120(
   static constexpr int kBB = Traits<VTYPE>::kBlockBytes;
 
   __shared__ VtqSmemLut<VTYPE> sm_lut;
-  __shared__ alignas(16) float sm_xrot[4][128];
+  __shared__ alignas(16) __half sm_xrot[8][128];
+  __shared__ float sm_xinv[8];
 
   const int tid = static_cast<int>(threadIdx.x);
   init_vtq_smem_lut<VTYPE>(sm_lut, tid, 128);
@@ -1046,6 +1169,8 @@ __global__ void __launch_bounds__(128, 4) k_bw_vtq_hc3_down_sm120(
   const int row = static_cast<int>(blockIdx.x) * 32 + warp * 8 + j;
   const bool valid_row = (row < n_embd);
   const int nb = n_ff >> 7;
+  const int lo_off = 16 * q;
+  const int hi_off = 64 + 16 * q;
 
   for (int g = static_cast<int>(blockIdx.y); g < n_groups; g += static_cast<int>(gridDim.y)) {
     const uint64_t base_addr = grp_ptr[g];
@@ -1055,46 +1180,69 @@ __global__ void __launch_bounds__(128, 4) k_bw_vtq_hc3_down_sm120(
     const int e0 = grp_start[g];
     const int e1 = grp_start[g + 1];
 
-    for (int eb = e0; eb < e1; eb += 4) {
-      const int cnt = min(4, e1 - eb);
-      float acc[4] = {};
-
-      for (int b = 0; b < nb; ++b) {
-        if (warp < cnt) {
-          const int dst_c = ent_dst[eb + warp];
-          const float4 hv = __ldg(reinterpret_cast<const float4*>(
-              hbuf + static_cast<int64_t>(dst_c) * n_ff + static_cast<int64_t>(b) * 128 + lane * 4));
-          float v0 = hv.x, v1 = hv.y, v2 = hv.z, v3 = hv.w;
-          rot128_2x64_in_reg(v0, v1, v2, v3, lane);
-          *reinterpret_cast<float4*>(&sm_xrot[warp][lane * 4]) = make_float4(v0, v1, v2, v3);
+    for (int eb = e0; eb < e1; eb += 8) {
+      const int cnt = min(8, e1 - eb);
+      if (cnt == 1) {
+        const int dst0 = ent_dst[eb];
+        float acc0 = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+          if (warp == 0) {
+            bw_vtq_stage_xrot_h16(hbuf + static_cast<int64_t>(dst0) * n_ff + static_cast<int64_t>(b) * 128,
+                                  lane, sm_xrot[0], &sm_xinv[0]);
+          }
+          __syncthreads();
+          if (valid_row) {
+            const uint8_t* bd = w_dn + static_cast<int64_t>(b) * kBB;
+            const float dd = f16_to_f32(rd_u16_le(bd)) * sm_xinv[0];
+            uint32_t mw[8];
+            __half2 hw[16];
+            decode_slice_canonical_smem<VTYPE>(bd + 2, q, lane, sm_lut, mw);
+            bw_vtq_mw8_to_h2x16(mw, hw);
+            acc0 = fmaf(dd, bw_vtq_dot32_h2_smem(hw, &sm_xrot[0][lo_off], &sm_xrot[0][hi_off]), acc0);
+          }
+          __syncthreads();
         }
-        __syncthreads();
+        acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 1);
+        acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 2);
+        if (q == 0 && valid_row) {
+          dbuf[static_cast<int64_t>(dst0) * n_embd + row] = acc0;
+        }
+      } else {
+        float acc[8] = {};
+        for (int b = 0; b < nb; ++b) {
+          for (int t = warp; t < cnt; t += 4) {
+            const int dst_c = ent_dst[eb + t];
+            bw_vtq_stage_xrot_h16(hbuf + static_cast<int64_t>(dst_c) * n_ff + static_cast<int64_t>(b) * 128,
+                                  lane, sm_xrot[t], &sm_xinv[t]);
+          }
+          __syncthreads();
 
-        if (valid_row) {
-          const uint8_t* bd = w_dn + static_cast<int64_t>(b) * kBB;
-          const float dd = f16_to_f32(rd_u16_le(bd));
-          uint32_t mwd[8];
-          bw_vtq_decode_slice_canon_lut<VTYPE>(bd + 2, q, lane, sm_lut, mwd);
-          const int lo_off = 16 * q;
-          const int hi_off = 64 + 16 * q;
+          if (valid_row) {
+            const uint8_t* bd = w_dn + static_cast<int64_t>(b) * kBB;
+            const float dd = f16_to_f32(rd_u16_le(bd));
+            uint32_t mw[8];
+            __half2 hw[16];
+            decode_slice_canonical_smem<VTYPE>(bd + 2, q, lane, sm_lut, mw);
+            bw_vtq_mw8_to_h2x16(mw, hw);
 #pragma unroll
-          for (int t = 0; t < 4; ++t) {
-            if (t < cnt) {
-              acc[t] = fmaf(dd, bw_vtq_dot32_mw_f32(mwd, &sm_xrot[t][lo_off], &sm_xrot[t][hi_off]), acc[t]);
+            for (int t = 0; t < 8; ++t) {
+              if (t < cnt) {
+                acc[t] = fmaf(dd * sm_xinv[t], bw_vtq_dot32_h2_smem(hw, &sm_xrot[t][lo_off], &sm_xrot[t][hi_off]), acc[t]);
+              }
             }
           }
+          __syncthreads();
         }
-        __syncthreads();
-      }
 
 #pragma unroll
-      for (int t = 0; t < 4; ++t) {
-        if (t >= cnt) break;
-        float v = acc[t];
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
-        if (q == 0 && valid_row) {
-          dbuf[static_cast<int64_t>(ent_dst[eb + t]) * n_embd + row] = v;
+        for (int t = 0; t < 8; ++t) {
+          if (t >= cnt) break;
+          float v = acc[t];
+          v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+          v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
+          if (q == 0 && valid_row) {
+            dbuf[static_cast<int64_t>(ent_dst[eb + t]) * n_embd + row] = v;
+          }
         }
       }
     }

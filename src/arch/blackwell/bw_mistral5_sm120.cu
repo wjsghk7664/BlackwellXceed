@@ -457,7 +457,8 @@ __global__ void __launch_bounds__(128, 4) k_bw_m5_vtq_gemv_sm120(
   static constexpr int kBB = Traits<VTYPE>::kBlockBytes;
 
   __shared__ VtqSmemLut<VTYPE> sm_lut;
-  __shared__ alignas(16) float sm_xrot[4][128];
+  __shared__ alignas(16) __half sm_xrot[8][128];
+  __shared__ float sm_xinv[8];
 
   const int tid = static_cast<int>(threadIdx.x);
   init_vtq_smem_lut<VTYPE>(sm_lut, tid, 128);
@@ -470,48 +471,71 @@ __global__ void __launch_bounds__(128, 4) k_bw_m5_vtq_gemv_sm120(
   const int row = static_cast<int>(blockIdx.x) * 32 + warp * 8 + j;
   const bool valid_row = (row < M);
   const int nb = K >> 7;
+  const int lo_off = 16 * q;
+  const int hi_off = 64 + 16 * q;
   const uint8_t* w_row = W + static_cast<int64_t>(valid_row ? row : 0) * rb;
 
-  for (int r0 = 0; r0 < R; r0 += 4) {
-    const int cnt = min(4, R - r0);
-    float acc[4] = {};
-
-    for (int b = 0; b < nb; ++b) {
-      if (warp < cnt) {
-        const float4 xv = __ldg(reinterpret_cast<const float4*>(
-            X + static_cast<int64_t>(r0 + warp) * ld_x + static_cast<int64_t>(b) * 128 + lane * 4));
-        float v0 = xv.x, v1 = xv.y, v2 = xv.z, v3 = xv.w;
-        rot128_2x64_in_reg(v0, v1, v2, v3, lane);
-        *reinterpret_cast<float4*>(&sm_xrot[warp][lane * 4]) = make_float4(v0, v1, v2, v3);
+  for (int r0 = 0; r0 < R; r0 += 8) {
+    const int cnt = min(8, R - r0);
+    if (cnt == 1) {
+      float acc0 = 0.0f;
+      for (int b = 0; b < nb; ++b) {
+        if (warp == 0) {
+          bw_vtq_stage_xrot_h16(X + static_cast<int64_t>(r0) * ld_x + static_cast<int64_t>(b) * 128,
+                                lane, sm_xrot[0], &sm_xinv[0]);
+        }
+        __syncthreads();
+        if (valid_row) {
+          const uint8_t* blk = w_row + static_cast<int64_t>(b) * kBB;
+          const float dw = f16_to_f32(rd_u16_le(blk)) * sm_xinv[0];
+          uint32_t mw[8];
+          __half2 hw[16];
+          decode_slice_canonical_smem<VTYPE>(blk + 2, q, lane, sm_lut, mw);
+          bw_vtq_mw8_to_h2x16(mw, hw);
+          acc0 = fmaf(dw, bw_vtq_dot32_h2_smem(hw, &sm_xrot[0][lo_off], &sm_xrot[0][hi_off]), acc0);
+        }
+        __syncthreads();
       }
-      __syncthreads();
-
-      if (valid_row) {
-        const uint8_t* blk = w_row + static_cast<int64_t>(b) * kBB;
-        const float dw = f16_to_f32(rd_u16_le(blk));
-        uint32_t mw[8];
-        bw_vtq_decode_slice_canon_lut<VTYPE>(blk + 2, q, lane, sm_lut, mw);
-        const int lo_off = 16 * q;
-        const int hi_off = 64 + 16 * q;
+      acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 1);
+      acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 2);
+      if (q == 0 && valid_row) {
+        float* dst = Y + static_cast<int64_t>(r0) * ld_y + row;
+        *dst = add_to_y ? (*dst + acc0) : acc0;
+      }
+    } else {
+      float acc[8] = {};
+      for (int b = 0; b < nb; ++b) {
+        for (int t = warp; t < cnt; t += 4) {
+          bw_vtq_stage_xrot_h16(X + static_cast<int64_t>(r0 + t) * ld_x + static_cast<int64_t>(b) * 128,
+                                lane, sm_xrot[t], &sm_xinv[t]);
+        }
+        __syncthreads();
+        if (valid_row) {
+          const uint8_t* blk = w_row + static_cast<int64_t>(b) * kBB;
+          const float dw = f16_to_f32(rd_u16_le(blk));
+          uint32_t mw[8];
+          __half2 hw[16];
+          decode_slice_canonical_smem<VTYPE>(blk + 2, q, lane, sm_lut, mw);
+          bw_vtq_mw8_to_h2x16(mw, hw);
 #pragma unroll
-        for (int t = 0; t < 4; ++t) {
-          if (t < cnt) {
-            acc[t] = fmaf(dw, bw_vtq_dot32_mw_f32(mw, &sm_xrot[t][lo_off], &sm_xrot[t][hi_off]), acc[t]);
+          for (int t = 0; t < 8; ++t) {
+            if (t < cnt) {
+              acc[t] = fmaf(dw * sm_xinv[t], bw_vtq_dot32_h2_smem(hw, &sm_xrot[t][lo_off], &sm_xrot[t][hi_off]), acc[t]);
+            }
           }
         }
+        __syncthreads();
       }
-      __syncthreads();
-    }
-
 #pragma unroll
-    for (int t = 0; t < 4; ++t) {
-      if (t >= cnt) break;
-      float v = acc[t];
-      v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
-      v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
-      if (q == 0 && valid_row) {
-        float* dst = Y + static_cast<int64_t>(r0 + t) * ld_y + row;
-        *dst = add_to_y ? (*dst + v) : v;
+      for (int t = 0; t < 8; ++t) {
+        if (t >= cnt) break;
+        float v = acc[t];
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
+        if (q == 0 && valid_row) {
+          float* dst = Y + static_cast<int64_t>(r0 + t) * ld_y + row;
+          *dst = add_to_y ? (*dst + v) : v;
+        }
       }
     }
   }
@@ -530,7 +554,8 @@ __global__ void __launch_bounds__(128, 4) k_bw_m5_moe_vtq_decode_sm120(
   static constexpr int kBB = Traits<VTYPE>::kBlockBytes;
 
   __shared__ VtqSmemLut<VTYPE> sm_lut;
-  __shared__ alignas(16) float sm_xrot[4][128];
+  __shared__ alignas(16) __half sm_xrot[8][128];
+  __shared__ float sm_xinv[8];
 
   const int tid = static_cast<int>(threadIdx.x);
   init_vtq_smem_lut<VTYPE>(sm_lut, tid, 128);
@@ -544,6 +569,8 @@ __global__ void __launch_bounds__(128, 4) k_bw_m5_moe_vtq_decode_sm120(
   const int j = lane >> 2;
   const int q = lane & 3;
   const int row = static_cast<int>(blockIdx.x) * 32 + warp * 8 + j;
+  const int lo_off = 16 * q;
+  const int hi_off = 64 + 16 * q;
 
   for (int g = static_cast<int>(blockIdx.y); g < ng; g += static_cast<int>(gridDim.y)) {
     const int eff_k = IS_DOWN ? (exp_ff_opt ? exp_ff_opt[g] : K_max) : K_max;
@@ -560,54 +587,84 @@ __global__ void __launch_bounds__(128, 4) k_bw_m5_moe_vtq_decode_sm120(
     const int e0 = starts[g];
     const int e1 = starts[g + 1];
 
-    for (int eb = e0; eb < e1; eb += 4) {
-      const int cnt = min(4, e1 - eb);
-      float acc[4] = {};
-
-      for (int b = 0; b < nb; ++b) {
-        if (warp < cnt) {
-          const int src_row = IS_DOWN ? (eb + warp) : cell_row[eb + warp];
-          const float4 xv = __ldg(reinterpret_cast<const float4*>(
-              act_f32 + static_cast<int64_t>(src_row) * act_stride + static_cast<int64_t>(b) * 128 + lane * 4));
-          float v0 = xv.x, v1 = xv.y, v2 = xv.z, v3 = xv.w;
-          rot128_2x64_in_reg(v0, v1, v2, v3, lane);
-          *reinterpret_cast<float4*>(&sm_xrot[warp][lane * 4]) = make_float4(v0, v1, v2, v3);
+    for (int eb = e0; eb < e1; eb += 8) {
+      const int cnt = min(8, e1 - eb);
+      if (cnt == 1) {
+        const int src0 = IS_DOWN ? eb : cell_row[eb];
+        float acc0 = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+          if (warp == 0) {
+            bw_vtq_stage_xrot_h16(act_f32 + static_cast<int64_t>(src0) * act_stride + static_cast<int64_t>(b) * 128,
+                                  lane, sm_xrot[0], &sm_xinv[0]);
+          }
+          __syncthreads();
+          if (valid_row) {
+            const uint8_t* blk = w_row + static_cast<int64_t>(b) * kBB;
+            const float dw = f16_to_f32(rd_u16_le(blk)) * sm_xinv[0];
+            uint32_t mw[8];
+            __half2 hw[16];
+            decode_slice_canonical_smem<VTYPE>(blk + 2, q, lane, sm_lut, mw);
+            bw_vtq_mw8_to_h2x16(mw, hw);
+            acc0 = fmaf(dw, bw_vtq_dot32_h2_smem(hw, &sm_xrot[0][lo_off], &sm_xrot[0][hi_off]), acc0);
+          }
+          __syncthreads();
         }
-        __syncthreads();
-
-        if (valid_row) {
-          const uint8_t* blk = w_row + static_cast<int64_t>(b) * kBB;
-          const float dw = f16_to_f32(rd_u16_le(blk));
-          uint32_t mw[8];
-          bw_vtq_decode_slice_canon_lut<VTYPE>(blk + 2, q, lane, sm_lut, mw);
-          const int lo_off = 16 * q;
-          const int hi_off = 64 + 16 * q;
-#pragma unroll
-          for (int t = 0; t < 4; ++t) {
-            if (t < cnt) {
-              acc[t] = fmaf(dw, bw_vtq_dot32_mw_f32(mw, &sm_xrot[t][lo_off], &sm_xrot[t][hi_off]), acc[t]);
+        acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 1);
+        acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 2);
+        if (q == 0 && valid_row) {
+          if constexpr (!IS_DOWN) {
+            out_f32[static_cast<int64_t>(eb) * out_stride + row] = acc0;
+          } else {
+            const float wv = acc0 * (cell_w ? cell_w[eb] : 1.0f);
+            if constexpr (ATOMIC_OUT) {
+              atomicAdd(out_f32 + static_cast<int64_t>(cell_row[eb]) * out_stride + row, wv);
+            } else {
+              out_f32[static_cast<int64_t>(eb) * out_stride + row] = wv;
             }
           }
         }
-        __syncthreads();
-      }
-
+      } else {
+        float acc[8] = {};
+        for (int b = 0; b < nb; ++b) {
+          for (int t = warp; t < cnt; t += 4) {
+            const int src_row = IS_DOWN ? (eb + t) : cell_row[eb + t];
+            bw_vtq_stage_xrot_h16(act_f32 + static_cast<int64_t>(src_row) * act_stride + static_cast<int64_t>(b) * 128,
+                                  lane, sm_xrot[t], &sm_xinv[t]);
+          }
+          __syncthreads();
+          if (valid_row) {
+            const uint8_t* blk = w_row + static_cast<int64_t>(b) * kBB;
+            const float dw = f16_to_f32(rd_u16_le(blk));
+            uint32_t mw[8];
+            __half2 hw[16];
+            decode_slice_canonical_smem<VTYPE>(blk + 2, q, lane, sm_lut, mw);
+            bw_vtq_mw8_to_h2x16(mw, hw);
 #pragma unroll
-      for (int t = 0; t < 4; ++t) {
-        if (t >= cnt) break;
-        float v = acc[t];
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
-        if (q == 0 && valid_row) {
-          const int e = eb + t;
-          if constexpr (!IS_DOWN) {
-            out_f32[static_cast<int64_t>(e) * out_stride + row] = v;
-          } else {
-            const float wv = v * (cell_w ? cell_w[e] : 1.0f);
-            if constexpr (ATOMIC_OUT) {
-              atomicAdd(out_f32 + static_cast<int64_t>(cell_row[e]) * out_stride + row, wv);
+            for (int t = 0; t < 8; ++t) {
+              if (t < cnt) {
+                acc[t] = fmaf(dw * sm_xinv[t], bw_vtq_dot32_h2_smem(hw, &sm_xrot[t][lo_off], &sm_xrot[t][hi_off]), acc[t]);
+              }
+            }
+          }
+          __syncthreads();
+        }
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+          if (t >= cnt) break;
+          float v = acc[t];
+          v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+          v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
+          if (q == 0 && valid_row) {
+            const int e = eb + t;
+            if constexpr (!IS_DOWN) {
+              out_f32[static_cast<int64_t>(e) * out_stride + row] = v;
             } else {
-              out_f32[static_cast<int64_t>(e) * out_stride + row] = wv;
+              const float wv = v * (cell_w ? cell_w[e] : 1.0f);
+              if constexpr (ATOMIC_OUT) {
+                atomicAdd(out_f32 + static_cast<int64_t>(cell_row[e]) * out_stride + row, wv);
+              } else {
+                out_f32[static_cast<int64_t>(e) * out_stride + row] = wv;
+              }
             }
           }
         }
@@ -837,6 +894,8 @@ bool bw_m5_try_linear(uint32_t w_type, const void* W, const float* X, float* Y,
 
   const int wlay_i = m5_fp4_layout_of(w_type);
   if (wlay_i < 0) return false;
+  // Exact mode (`--mode exact` / kcheck exact-vs-CPU) needs FP32 accumulation (default mode uses Blackwell FP4 fast paths).
+  if (exact_mode) return false;
 
   // Prefill (R >= 16, !add_to_y, K % 128 == 0, !det_mode): 5th-gen m16n8k64 Tensor Cores!
   if (R >= 16 && !add_to_y && (K & 127) == 0 && !det_mode && dt.has_fp4_tc) {
@@ -931,6 +990,9 @@ bool bw_m5_try_moe_up(uint32_t w_type, int ng_max, int K, int M_max, bool exact_
     }
   }
 
+  // Exact mode (`--mode exact` / kcheck exact-vs-CPU) needs FP32 accumulation (default mode uses FP16x2 fast path).
+  if (exact_mode) return false;
+
   // Prefill (R_hint >= 32, !exact_mode, K % 128 == 0): 5th-gen mma.m16n8k64 Tensor Core MoE Up!
   if (!exact_mode && R_hint >= 32 && (K & 127) == 0 && dt.has_fp4_tc) {
     const unsigned gy = static_cast<unsigned>(std::min(ng_max, 128));
@@ -1021,6 +1083,9 @@ bool bw_m5_try_moe_down(uint32_t w_type, int ng_max, int K_max, int M, bool exac
       default: return false;
     }
   }
+
+  // Exact mode (`--mode exact` / kcheck exact-vs-CPU) needs FP32 accumulation (default mode uses FP16x2 fast path).
+  if (exact_mode) return false;
 
   // Prefill (R_hint >= 32, !exact_mode, K_max % 128 == 0): 5th-gen mma.m16n8k64 Tensor Core MoE Down!
   if (!exact_mode && R_hint >= 32 && (K_max & 127) == 0 && dt.has_fp4_tc) {

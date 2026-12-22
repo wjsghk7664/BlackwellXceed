@@ -25,6 +25,8 @@ void bw_fp4_invalidate_cache_dev(int dev) {
 bool bw_try_launch_pf_ggml(int type, bool hilo, bool l4,
                            const vx::kern::PfGemmArgs& a, dim3 grid, cudaStream_t s, int cc, bool is_t64) {
   if (l4 || !is_blackwell_sm12x(cc)) return false;
+  // Tiny matrices (M < 64, or dense n_tok < 16) are faster and FP32-exact on standard pf_gemm/GEMV.
+  if (a.M < 64 || (!a.tiles && a.n_tok < 16)) return false;
   if (type == vx::kern::T_GGML_NVFP4) {
     return hilo ? launch_bw_pf_fp4_gguf<Fp4WeightLayout::GgmlNvfp4, true>(a, grid, s, cc, is_t64)
                 : launch_bw_pf_fp4_gguf<Fp4WeightLayout::GgmlNvfp4, false>(a, grid, s, cc, is_t64);

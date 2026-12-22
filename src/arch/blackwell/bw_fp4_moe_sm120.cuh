@@ -499,16 +499,23 @@ __device__ __forceinline__ void bw_stage_fp4_b_tile(
         const uint8_t* bp = w_codes_or_raw + static_cast<int64_t>(gr) * row_bytes +
                             static_cast<int64_t>(kt * 4 + b32) * 18;
         const uint32_t head = ld_unaligned_u32(bp);
-        s01 = static_cast<uint16_t>(sanitize_ue4m3x4(head & 0xFFFFu) & 0xFFFFu);
+        const uint8_t sb0 = static_cast<uint8_t>(head & 0xFFu);
+        const uint8_t sb1 = static_cast<uint8_t>((head >> 8) & 0xFFu);
+        // T_NVFP4 (VX_NVFP4) stores signed FP8 E4M3FN scales; fold sign bit into E2M1 nibble sign bits for unsigned UE4M3 MMA!
+        const uint32_t flip0 = (sb0 & 0x80u) ? 0x88888888u : 0u;
+        const uint32_t flip1 = (sb1 & 0x80u) ? 0x88888888u : 0u;
+        const uint32_t u0 = ((sb0 & 0x7Fu) == 0x7Fu) ? 0u : static_cast<uint32_t>(sb0 & 0x7Fu);
+        const uint32_t u1 = ((sb1 & 0x7Fu) == 0x7Fu) ? 0u : static_cast<uint32_t>(sb1 & 0x7Fu);
+        s01 = static_cast<uint16_t>(u0 | (u1 << 8));
         const uint8_t* qp = bp + 2;
         const uint32_t w0 = ld_unaligned_u32(qp + 0);
         const uint32_t w1 = ld_unaligned_u32(qp + 4);
         const uint32_t w2 = ld_unaligned_u32(qp + 8);
         const uint32_t w3 = ld_unaligned_u32(qp + 12);
-        const uint32_t lo0 = (w0 & 0x0F0F0F0Fu) | ((w2 & 0x0F0F0F0Fu) << 4);
-        const uint32_t lo1 = (w1 & 0x0F0F0F0Fu) | ((w3 & 0x0F0F0F0Fu) << 4);
-        const uint32_t hi0 = ((w0 >> 4) & 0x0F0F0F0Fu) | (w2 & 0xF0F0F0F0u);
-        const uint32_t hi1 = ((w1 >> 4) & 0x0F0F0F0Fu) | (w3 & 0xF0F0F0F0u);
+        const uint32_t lo0 = ((w0 & 0x0F0F0F0Fu) | ((w2 & 0x0F0F0F0Fu) << 4)) ^ flip0;
+        const uint32_t lo1 = ((w1 & 0x0F0F0F0Fu) | ((w3 & 0x0F0F0F0Fu) << 4)) ^ flip0;
+        const uint32_t hi0 = (((w0 >> 4) & 0x0F0F0F0Fu) | (w2 & 0xF0F0F0F0u)) ^ flip1;
+        const uint32_t hi1 = (((w1 >> 4) & 0x0F0F0F0Fu) | (w3 & 0xF0F0F0F0u)) ^ flip1;
         qv = make_uint4(lo0, lo1, hi0, hi1);
       }
       *reinterpret_cast<uint4*>(sm_b_codes + sw64_byte(r, b32 * 16)) = qv;
@@ -521,16 +528,16 @@ __device__ __forceinline__ void bw_stage_fp4_b_tile(
 template <bool IS_MX, bool TWO_TERM, int BM, int BN, int STAGES>
 struct alignas(128) BwFp4Smem {
   static constexpr int kScK = IS_MX ? 1 : 2;
-  uint8_t a1_codes[STAGES][BM * 64];
-  uint32_t a1_scales[STAGES][kScK][BM];
-  uint8_t a2_codes[TWO_TERM ? STAGES : 1][TWO_TERM ? (BM * 64) : 16];
-  uint32_t a2_scales[TWO_TERM ? STAGES : 1][kScK][TWO_TERM ? BM : 1];
-  uint8_t b_codes[STAGES][BN * 64];
-  uint32_t b_scales[STAGES][kScK][BN];
-  int s_x[BM];
-  int s_o[BM];
-  float s_w[BM];
-  float s_s[BM];
+  alignas(128) uint8_t a1_codes[STAGES][BM * 64];
+  alignas(16) uint32_t a1_scales[STAGES][kScK][BM];
+  alignas(128) uint8_t a2_codes[TWO_TERM ? STAGES : 1][TWO_TERM ? (BM * 64) : 16];
+  alignas(16) uint32_t a2_scales[TWO_TERM ? STAGES : 1][kScK][TWO_TERM ? BM : 1];
+  alignas(128) uint8_t b_codes[STAGES][BN * 64];
+  alignas(16) uint32_t b_scales[STAGES][kScK][BN];
+  alignas(16) int s_x[BM];
+  alignas(16) int s_o[BM];
+  alignas(16) float s_w[BM];
+  alignas(16) float s_s[BM];
 };
 
 // =================================================================================================
@@ -1546,7 +1553,8 @@ __device__ __forceinline__ __half2 bw_dot_w8_stream(const __half2 (&w)[4], const
     acc = __hfma2(w[3], __floats2half2_rn(b.z, b.w), acc);
     return acc;
   } else {
-    const uint4 v = __ldg(reinterpret_cast<const uint4*>(xp + off));
+    // Plain 128-bit load (NOT __ldg!) so `xp` can reside in either __shared__ (sm_x_raw) or global memory!
+    const uint4 v = *reinterpret_cast<const uint4*>(xp + off);
     __half2 acc = __hmul2(w[0], *reinterpret_cast<const __half2*>(&v.x));
     acc = __hfma2(w[1], *reinterpret_cast<const __half2*>(&v.y), acc);
     acc = __hfma2(w[2], *reinterpret_cast<const __half2*>(&v.z), acc);
@@ -1645,9 +1653,13 @@ __device__ __forceinline__ void bw_fp4_dot_block64_stream(
 #pragma unroll 1
     for (int h = 0; h < 2; ++h) {
       const uint8_t* bp = w_ptr + static_cast<int64_t>(b64 * 2 + h) * 18;
-      const uint32_t hd = sanitize_ue4m3x4(ld_unaligned_u32(bp) & 0xFFFFu);
-      const float s0 = ue4m3_to_f32_dev(static_cast<uint8_t>(hd & 0xFFu));
-      const float s1 = ue4m3_to_f32_dev(static_cast<uint8_t>((hd >> 8) & 0xFFu));
+      const uint32_t hd = ld_unaligned_u32(bp);
+      const uint8_t sb0 = static_cast<uint8_t>(hd & 0xFFu);
+      const uint8_t sb1 = static_cast<uint8_t>((hd >> 8) & 0xFFu);
+      const float m0 = ((sb0 & 0x7Fu) == 0x7Fu) ? 0.0f : ue4m3_to_f32_dev(static_cast<uint8_t>(sb0 & 0x7Fu));
+      const float m1 = ((sb1 & 0x7Fu) == 0x7Fu) ? 0.0f : ue4m3_to_f32_dev(static_cast<uint8_t>(sb1 & 0x7Fu));
+      const float s0 = (sb0 & 0x80u) ? -m0 : m0;
+      const float s1 = (sb1 & 0x80u) ? -m1 : m1;
       __half2 p0[NT], p1[NT];
 #pragma unroll
       for (int t = 0; t < NT; ++t) { p0[t] = __float2half2_rn(0.0f); p1[t] = __float2half2_rn(0.0f); }
