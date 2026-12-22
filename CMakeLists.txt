@@ -816,6 +816,12 @@ add_executable(vx-solo-fixture tests/solo_fixture.cpp)
 target_include_directories(vx-solo-fixture PRIVATE src)
 add_test(NAME vx-solo-fixture COMMAND vx-solo-fixture)
 
+add_executable(vx-blackwell-profile-fixture tests/blackwell_profile_fixture.cpp)
+target_include_directories(vx-blackwell-profile-fixture PRIVATE src)
+target_link_libraries(vx-blackwell-profile-fixture PRIVATE vxhost)
+add_test(NAME vx-blackwell-profile-fixture COMMAND vx-blackwell-profile-fixture)
+set_tests_properties(vx-blackwell-profile-fixture PROPERTIES TIMEOUT 30)
+
 if(CX_ENABLE_MOE_MODELS AND CX_ENABLE_DS41)
   add_executable(vx-ds41-cpu-moe-fixture tests/ds41_cpu_moe_fixture.cpp)
   target_include_directories(vx-ds41-cpu-moe-fixture PRIVATE src)

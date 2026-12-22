@@ -1,22 +1,23 @@
-# CUDAXceed (한국어)
+# BlackwellXceed (한국어)
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp; <strong>한국어</strong>
 </p>
 
 <p align="center">
-  <a href="#아키텍처별-모델-지원-매트릭스"><img src="https://img.shields.io/badge/Target-NVIDIA%20Pascal..Blackwell%20sm__61..sm__121a-76B900.svg" alt="Target: NVIDIA sm_61..sm_121a" /></a>
+  <a href="#아키텍처별-모델-지원-매트릭스"><img src="https://img.shields.io/badge/Target-NVIDIA%20Blackwell%20sm__120a%20%2B%20sm__121a-76B900.svg" alt="Target: NVIDIA Blackwell sm_120a + sm_121a" /></a>
   <a href="#빠른-시작"><img src="https://img.shields.io/badge/CUDA-12.8%2F12.9%20%7C%2013.x-blue.svg" alt="CUDA 12.8/12.9 | 13.x" /></a>
-  <a href="#hub-and-spoke-특화-포크-프로필"><img src="https://img.shields.io/badge/Scope-Unified%20MoE%20%2B%20Universal%20Dense%2FVLM-0D9488.svg" alt="Unified MoE + Universal Dense/VLM" /></a>
+  <a href="#hub-and-spoke-특화-포크-프로필"><img src="https://img.shields.io/badge/Scope-Blackwell%20MoE%20전용%20(vx%20%2B%20bx)-0D9488.svg" alt="Blackwell MoE 전용" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
 </p>
 
-**CUDAXceed**는 **전 세대 NVIDIA GPU 아키텍처(`sm_61` Pascal ~ `sm_121a` Blackwell)**와 **MoE/하이브리드 및 범용 Dense/VLM 모델 패밀리 전체**를 단일 **`vx`** (`vx`, `vx-serve`, `vx-prefill`, `vx-spec`, `vx-tier`) 바이너리 스위트로 통합한 C++20/CUDA 업스트림 본체 추론 엔진입니다.
+**BlackwellXceed**는 **NVIDIA Blackwell(`sm_120a` RTX 5060–5090 · RTX PRO 6000 Blackwell 96 GB 및 `sm_121a` Grace Blackwell DGX Spark GB10 128 GB ARM64 UMA)**에서 초거대 MoE 추론 성능을 극대화하기 위해 `CUDAXceed`에서 분기한 **MoE 전용** 엔진입니다(`vx` + `bx` 호환 별칭 스위트). 5세대 블록 스케일 **`NVFP4`/`MXFP4`(`m16n8k64.kind::mxf4nvf4`)** 및 풀레이트 **`MXFP8`(`m16n8k32.kind::mxf8f6f4`)** 텐서코어 커널을 탑재합니다. 상세 하드웨어 레시피와 환경 변수는 [`profiles/blackwell/README.md`](profiles/blackwell/README.md)를 참고하세요.
 
-`*Xceed`(전체 MoE + Dense) 및 `*Xceed-Dense`(초경량 Dense 전용) 파생 생태계의 **본체(Upstream Hub)**로 동작합니다:
-- **MoE 및 하이브리드 모델**: **`qwen4exp`**(**Qwen3.8-Flash-Next 125.7B**, **Qwen4-35B-A3B**), **`mistral5`**(**NemoChonk-Nano-95B-A7B-Preview**), **`gemma4`**(**Gemma 4 26B-A4B MoE**), **`ds41`**(**DeepSeek-V4.1-Flash** CED MoE + Engram + DSpark, 무변환 Raw HF SafeTensors · VTQ GGUF v3 · `.vxds` 지원).
-- **범용 Dense 및 VLM 모델**: **Llama 3/3.3**, **Qwen 2.5/3**, **Gemma 2/3/4 Dense(PLE & 비전 포함)**, **Muse-Glimmer**, **Phi-3/4**, **EXAONE**, **Mistral**, **Command-R**을 **FITQ 1.0 (`.fitq`)**, **FITQ-128**, **VTQ 1.0 (`sm_70`)**, **Blackwell 5세대 NVFP4 (`mxf4nvf4`, `sm_120a/121a`)**, 30종+ 표준 GGUF, 32슬롯 Continuous Batching, Paged Radix KV, Batched `DFlash-2`, 런타임 LoRA, `/v1/embeddings`로 통합 구동.
-- **2-Tier 상시 구동 보장 (`Native Specialized` + `Portable Compat`)**: 세대별 전용 아키텍처 팩(`volta`, `ampere`, `blackwell`)과 범용 **`portable`** CUDA 폴백 팩이 동시에 링크되어, 아직 특정 GPU 세대용 특화 커널이 추가되지 않은 모델도 에러 없이 즉시 로드·추론·서빙됩니다. *(참고: 비디오 디퓨전 엔진 `voltaxceed-diffusion` / `Wan 2.1–2.2`는 별도 독립 레포로 유지됩니다.)*
+타깃 MoE 모델 우선순위 (`sm_100a` B200/GB200 및 `gemma4` MoE 비우선):
+1. **P1 — Qwen4-35B-A3B (`qwen4exp`)**: 5세대 `GGML_NVFP4`/`MXFP4`/`VX_NVFP4` 및 풀레이트 `MXFP8` `VTQ 1.0` 프리필, 1-사이클 `cvt.rn.f16x2.e2m1x2` `hc3` 디코드/SpecTree, `DFlash2-B16`/`DMTP-B16`/`@embedded MTP`, 저메모리 HF 변환기(`tools/blackwell/convert_hf_qwen4exp_blackwell.py`).
+2. **P2 — Qwen3.8-Flash-Next 125.7B (`qwen4exp`)**: 512E/10A+1S 3-Tier PCIe Gen5(`pull_ctas=16`) 및 DGX Spark `128 GB` UMA(`227 GB/s`) 특화.
+3. **P3 — Mistral 5 Nano (95B) & Mistral 5 Flash (422B) (`mistral5`)**: 네이티브 `NVFP4`/`MXFP4`/`MXFP8` 리니어·그룹 Latent MoE(`m16n8k64` TC 프리필 + 1-사이클 `e2m1x2` 디코드), **Flash-422B 전문가별 가변 `ffn_exp_ff` ragged MoE** 지원, 기존 `.fitq` FITQ 1.0 / 7 KvModes / `mistral5_mtp` 완벽 유지.
+4. **P4 — DeepSeek-V4.1-Flash-1214 (552B) (`ds41`)**: 무변환 Raw HF `FP8 E4M3 + UE8M0 32×32`(`m16n8k32.mxf8f6f4` + 1-사이클 `e4m3x2`) 및 `MXFP4_BLK32` 384E + 128E DSpark(`m16n8k64.scale_vec::2X.ue8m0` + 1-사이클 `e2m1x2`) 직구동.
 
 **빠른 이동:** [지원 매트릭스](#아키텍처별-모델-지원-매트릭스) · [포크 프로필](#hub-and-spoke-특화-포크-프로필) · [빠른 시작](#빠른-시작) · [v0.7.0 신기능](#v070-주요-변경-사항) · [실기 벤치마크](#실기-하드웨어-벤치마크) · [멀티 GPU 최적 조합](#gpu-구성별-최적-조합-가이드-tpep--dflash2--dmtp) · [상세 문서](#상세-문서-안내)
 
@@ -29,10 +30,10 @@
 | 모델 패밀리 (대표 모델) | Volta (`sm_70`: V100 / Titan V) | Ampere (`sm_80/86`: A100 / CMP 170HX / RTX 30) | Blackwell (`sm_100a/120a/121a`: RTX 50 / DGX Spark) | Turing · Ada · Hopper (`sm_75/89/90a`) |
 | :--- | :--- | :--- | :--- | :--- |
 | **Universal Dense & VLM**<br>*(Llama-3.3, Qwen3-Dense, Gemma 4 12B/31B, Muse-30B, Phi, EXAONE)* | ⭐ **Native Specialized**<br>`VTQ 1.0` `HMMA.884`, `TP=2`, 50L Vision | ⭐ **Native Specialized**<br>`FITQ 1.0` & `FITQ-128` `IMMA`, Batched `DFlash-2` | ⭐ **Native Specialized**<br>5세대 `NVFP4` (`mxf4nvf4`), `W4A4`/`MXFP8`, ARM64 UMA | ✅ **Portable Compat**<br>표준 GGUF & 범용 디퀀트 TC/SIMT |
-| **`qwen4exp` MoE**<br>*(Qwen4-35B-A3B, Qwen3.8-Flash-Next 125.7B)* | ⭐ **Native Specialized**<br>`VTQ 1.0` `HMMA.884`, 3-Tier, `DFlash2`/`MTP` | ⭐ **Native Specialized**<br>`FITQ-128` `IMMA`, PCIe/NVLink `TP+EP`, `1×RAM mmap` | ✅ **Portable Compat**<br>🔜 *`BlackwellXceed` `NVFP4` MoE 순차 특화 예정* | ✅ **Portable Compat**<br>범용 TC / `__dp4a` 폴백 구동 |
-| **`mistral5` Latent MoE**<br>*(NemoChonk-Nano-95B-A7B-Preview)* | ⭐ **Native Specialized**<br>`VTQ 1.0` `HMMA.884`, 비대칭 `TP+EP` | ⭐ **Native Specialized**<br>`FITQ 1.0` `128×128 IMMA`, `LL128-F16` 호스트링 | ✅ **Portable Compat**<br>🔜 *`BlackwellXceed` `NVFP4` 순차 특화 예정* | ✅ **Portable Compat**<br>범용 FP16/디퀀트 폴백 구동 |
-| **`gemma4` MoE**<br>*(Gemma 4 26B-A4B-it + DFlash B=16)* | ✅ **Portable Compat**<br>🔜 *`VoltaXceed` `VTQ` 순차 특화 예정* | ⭐ **Native Specialized**<br>`sm_80/86` SWA+Global `K==V` + `DFlash B=16` | ✅ **Portable Compat**<br>🔜 *`BlackwellXceed` `NVFP4` 순차 특화 예정* | ✅ **Portable Compat**<br>범용 FP16/디퀀트 폴백 구동 |
-| **`ds41` CED MoE + Engram**<br>*(DeepSeek-V4.1-Flash + DSpark)* | ⭐ **Native Specialized**<br>`HMMA.884` Reg-FP8/MXFP4, Zero-Serial 멀티 GPU | ✅ **Portable Compat**<br>🔜 *`AmpereXceed` `IMMA`/FP4 순차 특화 예정* | ✅ **Portable Compat**<br>🔜 *`BlackwellXceed` Native `MXFP4` 순차 특화 예정* | ✅ **Portable Compat**<br>범용 CUDA 폴백 구동 |
+| **`qwen4exp` MoE**<br>*(Qwen4-35B-A3B, Qwen3.8-Flash-Next 125.7B)* | ⭐ **Native Specialized**<br>`VTQ 1.0` `HMMA.884`, 3-Tier, `DFlash2`/`MTP` | ⭐ **Native Specialized**<br>`FITQ-128` `IMMA`, PCIe/NVLink `TP+EP`, `1×RAM mmap` | ⭐ **Native Specialized**<br>`sm_120a/121a` 5세대 `NVFP4`/`MXFP4` + `MXFP8` `VTQ` | ✅ **Portable Compat**<br>범용 TC / `__dp4a` 폴백 구동 |
+| **`mistral5` Latent MoE**<br>*(Mistral 5 Nano 95B & Flash 422B)* | ⭐ **Native Specialized**<br>`VTQ 1.0` `HMMA.884`, 비대칭 `TP+EP` | ⭐ **Native Specialized**<br>`FITQ 1.0` `128×128 IMMA`, `LL128-F16` 호스트링 | ⭐ **Native Specialized**<br>`sm_120a/121a` `NVFP4`/`MXFP4`/`MXFP8` + Flash-422B 가변 `ffn_exp_ff` | ✅ **Portable Compat**<br>범용 FP16/디퀀트 폴백 구동 |
+| **`gemma4` MoE**<br>*(Gemma 4 26B-A4B-it + DFlash B=16)* | ✅ **Portable Compat**<br>🔜 *`VoltaXceed` `VTQ` 순차 특화 예정* | ⭐ **Native Specialized**<br>`sm_80/86` SWA+Global `K==V` + `DFlash B=16` | ✅ **Portable Compat**<br>*BlackwellXceed 비우선 대상* | ✅ **Portable Compat**<br>범용 FP16/디퀀트 폴백 구동 |
+| **`ds41` CED MoE + Engram**<br>*(DeepSeek-V4.1-Flash-1214 + DSpark)* | ⭐ **Native Specialized**<br>`HMMA.884` Reg-FP8/MXFP4, Zero-Serial 멀티 GPU | ✅ **Portable Compat**<br>🔜 *`AmpereXceed` `IMMA`/FP4 순차 특화 예정* | ⭐ **Native Specialized**<br>`sm_120a/121a` `MXFP8` 32×32 FP8 + `MXFP4` `scale_vec::2X` | ✅ **Portable Compat**<br>범용 CUDA 폴백 구동 |
 
 - **⭐ `Native Specialized` (`native_specialized`)**: 세대별 전용 Tensor Core 명령어(`HMMA.884` / `IMMA` / `kind::mxf4nvf4`) 및 특화 가중치 포맷(`VTQ` / `FITQ` / `NVFP4`)으로 극한 최적화된 등급입니다.
 - **✅ `Portable Compat` (`portable_compat`)**: 아직 해당 GPU 세대 전용 커널이 구현되지 않았으나 `src/arch/portable` 범용 CUDA 경로를 통해 **`vx inspect` / `vx plan` / `vx chat` / `vx serve` / `vx bench` 정상 구동이 보장되는 호환 등급**입니다. 각 특화 포크에서 순차 최적화가 완료되면 무충돌 역머지를 통해 `⭐ Native Specialized`로 승격됩니다.

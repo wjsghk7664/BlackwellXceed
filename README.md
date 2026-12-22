@@ -1,22 +1,23 @@
-# CUDAXceed
+# BlackwellXceed
 
 <p align="center">
   <strong>English</strong> &nbsp;|&nbsp; <a href="README.ko.md">한국어</a>
 </p>
 
 <p align="center">
-  <a href="#architecture--model-support-matrix"><img src="https://img.shields.io/badge/Target-NVIDIA%20Pascal..Blackwell%20sm__61..sm__121a-76B900.svg" alt="Target: NVIDIA sm_61..sm_121a" /></a>
+  <a href="#architecture--model-support-matrix"><img src="https://img.shields.io/badge/Target-NVIDIA%20Blackwell%20sm__120a%20%2B%20sm__121a-76B900.svg" alt="Target: NVIDIA Blackwell sm_120a + sm_121a" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/CUDA-12.8%2F12.9%20%7C%2013.x-blue.svg" alt="CUDA 12.8/12.9 | 13.x" /></a>
-  <a href="#hub-and-spoke-fork-profiles"><img src="https://img.shields.io/badge/Scope-Unified%20MoE%20%2B%20Universal%20Dense%2FVLM-0D9488.svg" alt="Unified MoE + Universal Dense/VLM" /></a>
+  <a href="#hub-and-spoke-fork-profiles"><img src="https://img.shields.io/badge/Scope-Blackwell%20MoE%20Only%20(vx%20%2B%20bx)-0D9488.svg" alt="Blackwell MoE Only" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
 </p>
 
-**CUDAXceed** is the unified C++20/CUDA upstream inference engine spanning **all NVIDIA GPU architectures (`sm_61` Pascal through `sm_121a` Blackwell)** and **both MoE/Hybrid and Universal Dense/VLM model families** under the canonical **`vx`** (`vx`, `vx-serve`, `vx-prefill`, `vx-spec`, `vx-tier`) binary suite.
+**BlackwellXceed** is a dedicated **MoE-only** fork of `CUDAXceed` engineered for peak throughput on **NVIDIA Blackwell (`sm_120a` RTX 5060–5090 & RTX PRO 6000 Blackwell 96 GB; `sm_121a` Grace Blackwell DGX Spark GB10 128 GB ARM64 UMA)** via 5th-generation block-scaled **`NVFP4`/`MXFP4` (`m16n8k64.kind::mxf4nvf4`)** and full-rate **`MXFP8` (`m16n8k32.kind::mxf8f6f4`)** Tensor Core kernels under **`vx` / `bx`** (`vx`, `bx`, `vx-serve`, `vx-prefill`, `vx-spec`, `vx-tier`). See [`profiles/blackwell/README.md`](profiles/blackwell/README.md) for SKU recipes and env toggles.
 
-It serves as the **canonical upstream hub** for the entire `*Xceed` (full MoE + Dense) and `*Xceed-Dense` (lightweight Dense-only) ecosystem:
-- **MoE & Hybrid Models**: **`qwen4exp`** (**Qwen3.8-Flash-Next 125.7B**, **Qwen4-35B-A3B**), **`mistral5`** (**NemoChonk-Nano-95B-A7B-Preview**), **`gemma4`** (**Gemma 4 26B-A4B MoE**), and **`ds41`** (**DeepSeek-V4.1-Flash** CED MoE + Engram + DSpark, including 0-conversion raw HF SafeTensors, VTQ GGUF v3, and `.vxds`).
-- **Universal Dense & VLM Models**: **Llama 3/3.3**, **Qwen 2.5/3**, **Gemma 2/3/4 Dense (incl. PLE & Vision)**, **Muse-Glimmer**, **Phi-3/4**, **EXAONE**, **Mistral/Mixtral-Dense**, and **Command-R** with **FITQ 1.0 (`.fitq`)**, **FITQ-128**, **VTQ 1.0 (`sm_70`)**, **Blackwell 5th-gen NVFP4 (`mxf4nvf4`, `sm_120a/121a`)**, 30+ standard GGUF formats, 32-slot Continuous Batching, Paged Radix KV, Batched `DFlash-2`, Runtime LoRA, and `/v1/embeddings`.
-- **Always-Runnable 2-Tier Guarantee**: Hardware-generation-specific packs (`volta`, `ampere`, `blackwell`) coexist in a single multi-pack build alongside a universal **`portable`** CUDA fallback pack — any model not yet specialized for a given GPU SM still compiles and runs out-of-the-box (`Portable Compat`). *(Note: Video diffusion `voltaxceed-diffusion` / `Wan 2.1–2.2` is maintained separately and excluded from LLM/VLM unification.)*
+Target MoE families (strict priority order; `sm_100a` B200/GB200 and `gemma4` MoE are non-priority):
+1. **P1 — Qwen4-35B-A3B (`qwen4exp`)**: 5th-gen `GGML_NVFP4`/`MXFP4`/`VX_NVFP4` & full-rate `MXFP8` `VTQ 1.0` prefill, 1-cycle `cvt.rn.f16x2.e2m1x2` `hc3` decode/SpecTree, `DFlash2-B16`/`DMTP-B16`/`@embedded MTP`, low-RAM HF converter (`tools/blackwell/convert_hf_qwen4exp_blackwell.py`).
+2. **P2 — Qwen3.8-Flash-Next 125.7B (`qwen4exp`)**: 512E/10A+1S 3-tier VRAM/RAM/SSD PCIe Gen5 (`pull_ctas=16`) & DGX Spark `128 GB` UMA (`227 GB/s`) specialization.
+3. **P3 — Mistral 5 Nano (95B) & Mistral 5 Flash (422B) (`mistral5`)**: Native `NVFP4`/`MXFP4`/`MXFP8` linear & grouped Latent MoE (`m16n8k64` TC prefill + 1-cycle `e2m1x2` decode), **Flash-422B per-expert ragged `ffn_exp_ff`** support, plus full `.fitq` FITQ 1.0 / 7 KvModes / `mistral5_mtp` compatibility.
+4. **P4 — DeepSeek-V4.1-Flash-1214 (552B) (`ds41`)**: Direct zero-conversion raw HF `FP8 E4M3 + UE8M0 32×32` (`m16n8k32.mxf8f6f4` + 1-cycle `e4m3x2`) and `MXFP4_BLK32` 384E + 128E DSpark (`m16n8k64.scale_vec::2X.ue8m0` + 1-cycle `e2m1x2`).
 
 **Jump to:** [Support Matrix](#architecture--model-support-matrix) · [Fork Profiles](#hub-and-spoke-fork-profiles) · [Quick Start](#quick-start) · [What's New](#whats-new-in-v070) · [Benchmarks](#verified-hardware-benchmarks) · [Optimal Multi-GPU Setup](#optimal-setup-guide-multi-gpu-tpep--dflash2--dmtp) · [Docs](#documentation-map)
 
@@ -29,10 +30,10 @@ Inspect the live compiled support matrix at any time with **`vx arch-matrix`** (
 | Model Family (Representative Models) | Volta (`sm_70`: V100 / Titan V) | Ampere (`sm_80/86`: A100 / CMP 170HX / RTX 30) | Blackwell (`sm_100a/120a/121a`: RTX 50 / DGX Spark) | Turing · Ada · Hopper (`sm_75/89/90a`) |
 | :--- | :--- | :--- | :--- | :--- |
 | **Universal Dense & VLM**<br>*(Llama-3.3, Qwen3-Dense, Gemma 4 12B/31B, Muse-30B, Phi, EXAONE)* | ⭐ **Native Specialized**<br>`VTQ 1.0` `HMMA.884`, `TP=2`, 50L Vision | ⭐ **Native Specialized**<br>`FITQ 1.0` & `FITQ-128` `IMMA`, Batched `DFlash-2` | ⭐ **Native Specialized**<br>5th-gen `NVFP4` (`mxf4nvf4`), `W4A4`/`MXFP8`, ARM64 UMA | ✅ **Portable Compat**<br>Universal GGUF & dequant TC/SIMT |
-| **`qwen4exp` MoE**<br>*(Qwen4-35B-A3B, Qwen3.8-Flash-Next 125.7B)* | ⭐ **Native Specialized**<br>`VTQ 1.0` `HMMA.884`, 3-Tier, `DFlash2`/`MTP` | ⭐ **Native Specialized**<br>`FITQ-128` `IMMA`, PCIe/NVLink `TP+EP`, `1×RAM mmap` | ✅ **Portable Compat**<br>🔜 *Sequential `BlackwellXceed` `NVFP4` MoE rollout* | ✅ **Portable Compat**<br>Universal TC / `__dp4a` fallback |
-| **`mistral5` Latent MoE**<br>*(NemoChonk-Nano-95B-A7B-Preview)* | ⭐ **Native Specialized**<br>`VTQ 1.0` `HMMA.884`, Asymmetric `TP+EP` | ⭐ **Native Specialized**<br>`FITQ 1.0` `128×128 IMMA`, `LL128-F16` Host-Ring | ✅ **Portable Compat**<br>🔜 *Sequential `BlackwellXceed` `NVFP4` rollout* | ✅ **Portable Compat**<br>Universal FP16/dequant fallback |
-| **`gemma4` MoE**<br>*(Gemma 4 26B-A4B-it + DFlash B=16)* | ✅ **Portable Compat**<br>🔜 *Sequential `VoltaXceed` `VTQ` rollout* | ⭐ **Native Specialized**<br>Native `sm_80/86` SWA+Global `K==V` + `DFlash B=16` | ✅ **Portable Compat**<br>🔜 *Sequential `BlackwellXceed` `NVFP4` rollout* | ✅ **Portable Compat**<br>Universal FP16/dequant fallback |
-| **`ds41` CED MoE + Engram**<br>*(DeepSeek-V4.1-Flash + DSpark)* | ⭐ **Native Specialized**<br>`HMMA.884` Reg-FP8/MXFP4, Zero-Serial Multi-GPU | ✅ **Portable Compat**<br>🔜 *Sequential `AmpereXceed` `IMMA`/FP4 rollout* | ✅ **Portable Compat**<br>🔜 *Sequential `BlackwellXceed` Native `MXFP4` rollout* | ✅ **Portable Compat**<br>Universal CUDA fallback |
+| **`qwen4exp` MoE**<br>*(Qwen4-35B-A3B, Qwen3.8-Flash-Next 125.7B)* | ⭐ **Native Specialized**<br>`VTQ 1.0` `HMMA.884`, 3-Tier, `DFlash2`/`MTP` | ⭐ **Native Specialized**<br>`FITQ-128` `IMMA`, PCIe/NVLink `TP+EP`, `1×RAM mmap` | ⭐ **Native Specialized**<br>`sm_120a/121a` 5th-gen `NVFP4`/`MXFP4` + `MXFP8` `VTQ` | ✅ **Portable Compat**<br>Universal TC / `__dp4a` fallback |
+| **`mistral5` Latent MoE**<br>*(Mistral 5 Nano 95B & Flash 422B)* | ⭐ **Native Specialized**<br>`VTQ 1.0` `HMMA.884`, Asymmetric `TP+EP` | ⭐ **Native Specialized**<br>`FITQ 1.0` `128×128 IMMA`, `LL128-F16` Host-Ring | ⭐ **Native Specialized**<br>`sm_120a/121a` `NVFP4`/`MXFP4`/`MXFP8` + Flash-422B ragged `ffn_exp_ff` | ✅ **Portable Compat**<br>Universal FP16/dequant fallback |
+| **`gemma4` MoE**<br>*(Gemma 4 26B-A4B-it + DFlash B=16)* | ✅ **Portable Compat**<br>🔜 *Sequential `VoltaXceed` `VTQ` rollout* | ⭐ **Native Specialized**<br>Native `sm_80/86` SWA+Global `K==V` + `DFlash B=16` | ✅ **Portable Compat**<br>*Non-priority on BlackwellXceed* | ✅ **Portable Compat**<br>Universal FP16/dequant fallback |
+| **`ds41` CED MoE + Engram**<br>*(DeepSeek-V4.1-Flash-1214 + DSpark)* | ⭐ **Native Specialized**<br>`HMMA.884` Reg-FP8/MXFP4, Zero-Serial Multi-GPU | ✅ **Portable Compat**<br>🔜 *Sequential `AmpereXceed` `IMMA`/FP4 rollout* | ⭐ **Native Specialized**<br>`sm_120a/121a` `MXFP8` 32×32 FP8 + `MXFP4` `scale_vec::2X` | ✅ **Portable Compat**<br>Universal CUDA fallback |
 
 - **⭐ `Native Specialized` (`native_specialized`)**: Microarchitecture-dedicated Tensor Core PTX/SASS kernels (`HMMA.884` on Volta, `m16n8k16`/`m16n8k32` `IMMA` + `cp.async` on Ampere, 5th-gen `kind::mxf4nvf4` `NVFP4` on Blackwell) and dedicated weight layouts (`VTQ` / `FITQ` / `NVFP4`).
 - **✅ `Portable Compat` (`portable_compat`)**: Runs out-of-the-box (`vx inspect`, `vx plan`, `vx chat`, `vx serve`, `vx bench`) via `src/arch/portable` universal CUDA kernels while dedicated SM specialization is developed in the corresponding fork and merged back upstream. Startup logs and `vx plan --notice` report the active execution tier transparently.
