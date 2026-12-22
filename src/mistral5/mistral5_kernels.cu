@@ -26,6 +26,9 @@
 #include "mistral5/mistral5_fitq.cuh"
 #include "quant/fitq.h"
 #include "quant/nvfp4.h"
+#if defined(CX_ARCH_PACK_BLACKWELL)
+#include "arch/blackwell/bw_mistral5_sm120.h"
+#endif
 
 namespace vx::mistral5::kern {
 
@@ -792,8 +795,15 @@ __global__ void __launch_bounds__(128) m5_std_moe_ggml_kernel(
       case vx::kern::T_TQ2_0:      FN<vx::kern::T_TQ2_0>(__VA_ARGS__); break;     \
       case vx::kern::T_MXFP4:      FN<vx::kern::T_MXFP4>(__VA_ARGS__); break;     \
       case vx::kern::T_GGML_NVFP4: FN<vx::kern::T_GGML_NVFP4>(__VA_ARGS__); break;\
+      case vx::kern::T_NVFP4:      FN<vx::kern::T_NVFP4>(__VA_ARGS__); break;     \
       case vx::kern::T_Q1_0:       FN<vx::kern::T_Q1_0>(__VA_ARGS__); break;      \
       case vx::kern::T_Q2_0:       FN<vx::kern::T_Q2_0>(__VA_ARGS__); break;      \
+      case vx::kern::T_VTQ_T2:     FN<vx::kern::T_VTQ_T2>(__VA_ARGS__); break;    \
+      case vx::kern::T_VTQ_T2P5:   FN<vx::kern::T_VTQ_T2P5>(__VA_ARGS__); break;  \
+      case vx::kern::T_VTQ_T3:     FN<vx::kern::T_VTQ_T3>(__VA_ARGS__); break;    \
+      case vx::kern::T_VTQ_T3P5:   FN<vx::kern::T_VTQ_T3P5>(__VA_ARGS__); break;  \
+      case vx::kern::T_VTQ_T4:     FN<vx::kern::T_VTQ_T4>(__VA_ARGS__); break;    \
+      case vx::kern::T_VTQ_T5:     FN<vx::kern::T_VTQ_T5>(__VA_ARGS__); break;    \
       default:                                                                    \
         fail("mistral5: unsupported GGML weight type {} ({})",                    \
              ggml_type_name(static_cast<uint32_t>(WTYPE)), static_cast<uint32_t>(WTYPE)); \
@@ -4380,12 +4390,17 @@ __global__ void __launch_bounds__(256) m5_moe_bucket_resident_kernel(
     uint64_t down_slab_addr, size_t down_exp_bytes,
     uint64_t* __restrict__ ptrs_up, uint64_t* __restrict__ ptrs_down,
     int32_t* __restrict__ starts, int32_t* __restrict__ cell_row, float* __restrict__ cell_w,
-    int32_t* __restrict__ d_counts) {
+    int32_t* __restrict__ d_counts,
+    const uint64_t* __restrict__ up_off_loc, const uint64_t* __restrict__ dn_off_loc,
+    const int32_t* __restrict__ exp_ff_loc, int32_t* __restrict__ exp_ff_active) {
   __shared__ int32_t cnt[512];
   __shared__ int32_t cur[512];
 
   const int tid = static_cast<int>(threadIdx.x);
-  for (int e = tid; e < E_l; e += 256) cnt[e] = 0;
+  for (int e = tid; e < E_l; e += 256) {
+    cnt[e] = 0;
+    cur[e] = -1;
+  }
   __syncthreads();
 
   const int n_tot = R * K_top;
@@ -4400,9 +4415,13 @@ __global__ void __launch_bounds__(256) m5_moe_bucket_resident_kernel(
     int tot = 0;
     for (int le = 0; le < E_l; ++le) {
       const int c = cnt[le];
-      if (c > 0) {
-        ptrs_up[ng] = up_slab_addr + static_cast<uint64_t>(le) * static_cast<uint64_t>(up_exp_bytes);
-        ptrs_down[ng] = down_slab_addr + static_cast<uint64_t>(le) * static_cast<uint64_t>(down_exp_bytes);
+      const int ffe = exp_ff_loc ? exp_ff_loc[le] : 1;
+      if (c > 0 && ffe > 0) {
+        ptrs_up[ng] = up_slab_addr + (up_off_loc ? up_off_loc[le]
+                                                 : static_cast<uint64_t>(le) * static_cast<uint64_t>(up_exp_bytes));
+        ptrs_down[ng] = down_slab_addr + (dn_off_loc ? dn_off_loc[le]
+                                                     : static_cast<uint64_t>(le) * static_cast<uint64_t>(down_exp_bytes));
+        if (exp_ff_active) exp_ff_active[ng] = ffe;
         starts[ng] = tot;
         cur[le] = tot;
         tot += c;
@@ -4420,7 +4439,7 @@ __global__ void __launch_bounds__(256) m5_moe_bucket_resident_kernel(
     if (tid == 0) {
       for (int i = 0; i < n_tot; ++i) {
         const int le = top_ids[i] - e0;
-        if (le >= 0 && le < E_l) {
+        if (le >= 0 && le < E_l && cur[le] >= 0) {
           const int pos = cur[le]++;
           cell_row[pos] = i / K_top;
           cell_w[pos] = top_w[i];
@@ -4430,7 +4449,7 @@ __global__ void __launch_bounds__(256) m5_moe_bucket_resident_kernel(
   } else {
     for (int i = tid; i < n_tot; i += 256) {
       const int le = top_ids[i] - e0;
-      if (le >= 0 && le < E_l) {
+      if (le >= 0 && le < E_l && cur[le] >= 0) {
         const int pos = atomicAdd(&cur[le], 1);
         cell_row[pos] = i / K_top;
         cell_w[pos] = top_w[i];
@@ -5645,6 +5664,14 @@ bool is_supported_m5_ggml_type(uint32_t w_type) {
     case vx::kern::T_TQ2_0:
     case vx::kern::T_MXFP4:
     case vx::kern::T_GGML_NVFP4:
+    case vx::kern::T_NVFP4:
+    case static_cast<int>(GgmlType::MXFP8):
+    case vx::kern::T_VTQ_T2:
+    case vx::kern::T_VTQ_T2P5:
+    case vx::kern::T_VTQ_T3:
+    case vx::kern::T_VTQ_T3P5:
+    case vx::kern::T_VTQ_T4:
+    case vx::kern::T_VTQ_T5:
     case vx::kern::T_Q1_0:
     case vx::kern::T_Q2_0:
       return true;
@@ -5918,6 +5945,12 @@ void launch_m5_linear(CublasCtx* cb, uint32_t w_type, const void* W, const float
                       bool det_mode, void* q8_x_scratch, cudaStream_t s) {
   require_m5_linear_type(w_type);
   if (R <= 0 || M <= 0 || K <= 0) return;
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  if (vx::arch::blackwell::bw_m5_try_linear(w_type, W, X, Y, R, M, K, ld_x, ld_y,
+                                            add_to_y, exact_mode, det_mode, s)) {
+    return;
+  }
+#endif
   const bool det = exact_mode || det_mode;
   // Ampere native direct Q8_0 x INT8 Tensor Core GEMM (zero FP16 weight dequant, 2x peak TOPS, CUDA-Graph safe!).
   if (!det && R >= 16 && w_type == static_cast<uint32_t>(GgmlType::Q8_0) && (K & 31) == 0 &&
@@ -5989,6 +6022,15 @@ void launch_m5_linear_split2(CublasCtx* cb, uint32_t w_type, const void* W, cons
   if (R <= 0 || M <= 0 || K <= 0) return;
   const bool det = exact_mode || det_mode;
   const int m2 = M - split_m;
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  if (vx::arch::blackwell::bw_m5_fp4_native_active(w_type) ||
+      w_type == static_cast<uint32_t>(GgmlType::MXFP8)) {
+    const uint8_t* W2 = static_cast<const uint8_t*>(W) + static_cast<size_t>(split_m) * m5_row_bytes_for_type(w_type, K);
+    if (split_m > 0) launch_m5_linear(cb, w_type, W, X, Y1, R, split_m, K, ld_x, ld_y1, false, exact_mode, det, q8_x_scratch, s);
+    if (m2 > 0) launch_m5_linear(cb, w_type, W2, X, Y2, R, m2, K, ld_x, ld_y2, false, exact_mode, det, q8_x_scratch, s);
+    return;
+  }
+#endif
   if (!det && R >= 16) {
     const uint8_t* W2 = static_cast<const uint8_t*>(W) + static_cast<size_t>(split_m) * m5_row_bytes_for_type(w_type, K);
     if (w_type == static_cast<uint32_t>(GgmlType::Q8_0) && (K & 31) == 0 &&
@@ -6444,7 +6486,9 @@ void launch_m5_moe_bucket_resident(const int32_t* top_ids, const float* top_w,
                                    const uint8_t* d_down_slab, size_t down_exp_bytes,
                                    uint64_t* d_ptrs_up, uint64_t* d_ptrs_down,
                                    int32_t* d_starts, int32_t* d_cell_row, float* d_cell_w,
-                                   int32_t* d_counts, cudaStream_t s) {
+                                   int32_t* d_counts, cudaStream_t s,
+                                   const uint64_t* d_up_off_loc, const uint64_t* d_dn_off_loc,
+                                   const int32_t* d_exp_ff_loc, int32_t* d_exp_ff_active) {
   if (E_l > 512) {
     fail("mistral5: unsupported local expert count E_l={} (max 512)", E_l);
   }
@@ -6453,7 +6497,8 @@ void launch_m5_moe_bucket_resident(const int32_t* top_ids, const float* top_w,
       top_ids, top_w, R, K_top, e0, E_l,
       static_cast<uint64_t>(reinterpret_cast<uintptr_t>(d_up_slab)), up_exp_bytes,
       static_cast<uint64_t>(reinterpret_cast<uintptr_t>(d_down_slab)), down_exp_bytes,
-      d_ptrs_up, d_ptrs_down, d_starts, d_cell_row, d_cell_w, d_counts);
+      d_ptrs_up, d_ptrs_down, d_starts, d_cell_row, d_cell_w, d_counts,
+      d_up_off_loc, d_dn_off_loc, d_exp_ff_loc, d_exp_ff_active);
 }
 
 void launch_m5_router_topk_bucket_resident(const float* router_logits, const float* exp_bias,
@@ -6465,12 +6510,14 @@ void launch_m5_router_topk_bucket_resident(const float* router_logits, const flo
                                            int32_t* top_ids, float* top_w,
                                            uint64_t* d_ptrs_up, uint64_t* d_ptrs_down,
                                            int32_t* d_starts, int32_t* d_cell_row, float* d_cell_w,
-                                           int32_t* d_counts, float* d_ar_buf_zero, cudaStream_t s) {
+                                           int32_t* d_counts, float* d_ar_buf_zero, cudaStream_t s,
+                                           const uint64_t* d_up_off_loc, const uint64_t* d_dn_off_loc,
+                                           const int32_t* d_exp_ff_loc, int32_t* d_exp_ff_active) {
   if (n_exp < 1 || n_exp > 1024 || K_top < 1 || K_top > n_exp || E_l > 512) {
     fail("mistral5: unsupported MoE resident bucket shape n_exp={} K_top={} E_l={}", n_exp, K_top, E_l);
   }
   if (R <= 0 || E_l <= 0) return;
-  if (R <= 8 && n_exp <= 512 && K_top <= 32 && (D_lat & 3) == 0) {
+  if (!d_up_off_loc && !d_exp_ff_loc && R <= 8 && n_exp <= 512 && K_top <= 32 && (D_lat & 3) == 0) {
     m5_router_topk_bucket_resident_small_kernel<<<1, 256, 0, s>>>(
         router_logits, exp_bias, R, n_exp, K_top, bias_in_logits, weights_norm, routed_scale,
         e0, E_l, D_lat,
@@ -6482,7 +6529,8 @@ void launch_m5_router_topk_bucket_resident(const float* router_logits, const flo
   launch_m5_router_topk(router_logits, exp_bias, R, n_exp, K_top, bias_in_logits, weights_norm, routed_scale,
                         top_ids, top_w, s);
   launch_m5_moe_bucket_resident(top_ids, top_w, R, K_top, e0, E_l, d_up_slab, up_exp_bytes, d_down_slab,
-                                down_exp_bytes, d_ptrs_up, d_ptrs_down, d_starts, d_cell_row, d_cell_w, d_counts, s);
+                                down_exp_bytes, d_ptrs_up, d_ptrs_down, d_starts, d_cell_row, d_cell_w, d_counts, s,
+                                d_up_off_loc, d_dn_off_loc, d_exp_ff_loc, d_exp_ff_active);
   if (d_ar_buf_zero != nullptr) {
     (void)cudaMemsetAsync(d_ar_buf_zero, 0, static_cast<size_t>(R) * static_cast<size_t>(D_lat) * sizeof(float), s);
   }
@@ -6615,7 +6663,20 @@ static void dispatch_m5_std_moe(uint32_t w_type, int ng_max, int K, int M, bool 
 void launch_m5_moe_std_up(uint32_t w_type, int ng_max, int K, int M, bool exact_mode,
                           const uint64_t* ptr_up, const int* starts, const int* cell_row,
                           const float* x_f32, const void* x_q8, float* h_out, cudaStream_t s,
-                          const int* d_counts) {
+                          const int* d_counts,
+                          const int* exp_ff_opt, int h_stride, int R_hint) {
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  if (vx::arch::blackwell::bw_m5_try_moe_up(w_type, ng_max, K, M, exact_mode,
+                                            ptr_up, starts, cell_row, exp_ff_opt,
+                                            x_f32, h_out, h_stride > 0 ? h_stride : M,
+                                            s, d_counts, R_hint)) {
+    return;
+  }
+#endif
+  if (exp_ff_opt != nullptr) {
+    fail("mistral5: ragged ffn_exp_ff MoE Up requires Blackwell sm_120a/121a FP4 or VTQ weights (got {})",
+         ggml_type_name(w_type));
+  }
   dispatch_m5_std_moe<false, false>(w_type, ng_max, K, M, exact_mode, ptr_up, starts, cell_row, nullptr,
                                     x_f32, x_q8, h_out, s, d_counts);
 }
@@ -6624,7 +6685,20 @@ void launch_m5_moe_std_down(uint32_t w_type, int ng_max, int K, int M, bool exac
                             const uint64_t* ptr_down, const int* starts,
                             const int* cell_row, const float* cell_w,
                             const float* h_f32, const void* h_q8, float* z_out, cudaStream_t s,
-                            const int* d_counts) {
+                            const int* d_counts,
+                            const int* exp_ff_opt, int h_stride, int R_hint) {
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  if (vx::arch::blackwell::bw_m5_try_moe_down(w_type, ng_max, K, M, exact_mode, atomic_out,
+                                              ptr_down, starts, cell_row, cell_w, exp_ff_opt,
+                                              h_f32, h_stride > 0 ? h_stride : K, z_out,
+                                              s, d_counts, R_hint)) {
+    return;
+  }
+#endif
+  if (exp_ff_opt != nullptr) {
+    fail("mistral5: ragged ffn_exp_ff MoE Down requires Blackwell sm_120a/121a FP4 weights (got {})",
+         ggml_type_name(w_type));
+  }
   if (atomic_out) {
     dispatch_m5_std_moe<true, true>(w_type, ng_max, K, M, exact_mode, ptr_down, starts, cell_row, cell_w,
                                     h_f32, h_q8, z_out, s, d_counts);

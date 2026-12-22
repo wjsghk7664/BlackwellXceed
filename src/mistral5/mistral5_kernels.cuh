@@ -186,7 +186,11 @@ void launch_m5_moe_bucket_resident(const int32_t* top_ids, const float* top_w,
                                    const uint8_t* d_down_slab, size_t down_exp_bytes,
                                    uint64_t* d_ptrs_up, uint64_t* d_ptrs_down,
                                    int32_t* d_starts, int32_t* d_cell_row, float* d_cell_w,
-                                   int32_t* d_counts, cudaStream_t s);
+                                   int32_t* d_counts, cudaStream_t s,
+                                   const uint64_t* d_up_off_loc = nullptr,
+                                   const uint64_t* d_dn_off_loc = nullptr,
+                                   const int32_t* d_exp_ff_loc = nullptr,
+                                   int32_t* d_exp_ff_active = nullptr);
 
 void launch_m5_router_topk_bucket_resident(const float* router_logits, const float* exp_bias,
                                            int R, int n_exp, int K_top, bool bias_in_logits,
@@ -197,7 +201,11 @@ void launch_m5_router_topk_bucket_resident(const float* router_logits, const flo
                                            int32_t* top_ids, float* top_w,
                                            uint64_t* d_ptrs_up, uint64_t* d_ptrs_down,
                                            int32_t* d_starts, int32_t* d_cell_row, float* d_cell_w,
-                                           int32_t* d_counts, float* d_ar_buf_zero, cudaStream_t s);
+                                           int32_t* d_counts, float* d_ar_buf_zero, cudaStream_t s,
+                                           const uint64_t* d_up_off_loc = nullptr,
+                                           const uint64_t* d_dn_off_loc = nullptr,
+                                           const int32_t* d_exp_ff_loc = nullptr,
+                                           int32_t* d_exp_ff_active = nullptr);
 
 void launch_m5_moe_fitq_quant_act(const float* x, FitqAct128* dst, int n_rows, int K, cudaStream_t s);
 void launch_m5_moe_fitq_relu2_quant_act(const float* h, FitqAct128* dst, int n_cells, int K,
@@ -222,12 +230,14 @@ void launch_m5_moe_q8_quant_act(const float* x, void* dst_q8, int n_rows_max, in
 void launch_m5_moe_std_up(uint32_t w_type, int ng_max, int K, int M, bool exact_mode,
                           const uint64_t* ptr_up, const int* starts, const int* cell_row,
                           const float* x_f32, const void* x_q8, float* h_out, cudaStream_t s,
-                          const int* d_counts = nullptr);
+                          const int* d_counts = nullptr,
+                          const int* exp_ff_opt = nullptr, int h_stride = 0, int R_hint = 1);
 void launch_m5_moe_std_down(uint32_t w_type, int ng_max, int K, int M, bool exact_mode, bool atomic_out,
                             const uint64_t* ptr_down, const int* starts,
                             const int* cell_row, const float* cell_w,
                             const float* h_f32, const void* h_q8, float* z_out, cudaStream_t s,
-                            const int* d_counts = nullptr);
+                            const int* d_counts = nullptr,
+                            const int* exp_ff_opt = nullptr, int h_stride = 0, int R_hint = 1);
 
 void launch_m5_moe_reduce_cells(const float* cell_out, const int* cell_row, int n_cells,
                                 int R, int D_lat, float* z_out, cudaStream_t s,

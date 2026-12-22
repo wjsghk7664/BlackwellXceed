@@ -43,6 +43,9 @@
 #include "platform/platform.h"
 #include "quant/dequant.h"
 #include "quant/fitq.h"
+#if defined(CX_ARCH_PACK_BLACKWELL)
+#include "arch/blackwell/bw_mistral5_sm120.h"
+#endif
 
 namespace vx::mistral5 {
 namespace {
@@ -116,6 +119,9 @@ bool is_supported_routed_expert_type(uint32_t type) {
 }
 
 bool std_moe_uses_q8_act(uint32_t type) {
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  if (vx::arch::blackwell::bw_m5_fp4_native_active(type)) return false;
+#endif
   return type == static_cast<uint32_t>(GgmlType::Q8_0) ||
          type == static_cast<uint32_t>(GgmlType::MXFP4);
 }
@@ -515,6 +521,16 @@ struct MoeLayerWeights {
   uint32_t ftype_down = 0;
   size_t up_exp_bytes = 0;
   size_t down_exp_bytes = 0;
+  bool is_ragged = false;            // Mistral 5 Flash-422B per-expert ragged ffn_exp_ff
+  int layer_max_ff = 0;
+  std::vector<int32_t> exp_ff_all;   // [E]: per-expert intermediate size (0 = pruned dead expert)
+  std::vector<uint64_t> gguf_up_off; // [E+1]: cumulative byte offsets in GGUF ffn_up_exps
+  std::vector<uint64_t> gguf_dn_off; // [E+1]: cumulative byte offsets in GGUF ffn_down_exps
+  std::vector<size_t> v_up_off;      // [E_l]: local VRAM offset for resident ragged experts
+  std::vector<size_t> v_dn_off;      // [E_l]: local VRAM offset for resident ragged experts
+  int32_t* d_exp_ff_loc = nullptr;   // [E_l]: GPU per-local-expert ff for resident ragged bucketing
+  uint64_t* d_up_off_loc = nullptr;  // [E_l]: GPU per-local-expert up slab byte offset
+  uint64_t* d_dn_off_loc = nullptr;  // [E_l]: GPU per-local-expert down slab byte offset
   int e0 = 0;
   int E_l = 0;
   int n_res = 0;          // static prefix [0, n_res) or dynamic LRU slot count when lru_enabled
@@ -536,43 +552,65 @@ struct MoeLayerWeights {
   std::vector<size_t> h_off_up;      // [E_l]: byte offset in h_up_slab, or SIZE_MAX if not stored in h_up_slab
   std::vector<size_t> h_off_dn;      // [E_l]: byte offset in h_down_slab, or SIZE_MAX if not stored in h_down_slab
 
+  size_t exp_up_bytes_loc(int le) const {
+    if (!is_ragged) return up_exp_bytes;
+    const size_t ge = static_cast<size_t>(e0 + le);
+    return static_cast<size_t>(gguf_up_off[ge + 1] - gguf_up_off[ge]);
+  }
+  size_t exp_dn_bytes_loc(int le) const {
+    if (!is_ragged) return down_exp_bytes;
+    const size_t ge = static_cast<size_t>(e0 + le);
+    return static_cast<size_t>(gguf_dn_off[ge + 1] - gguf_dn_off[ge]);
+  }
+  int32_t exp_ff_loc(int le, int fallback_ff) const {
+    if (!is_ragged || static_cast<size_t>(e0 + le) >= exp_ff_all.size()) return fallback_ff;
+    return exp_ff_all[static_cast<size_t>(e0 + le)];
+  }
   const uint8_t* dev_up(int le) const {
     if (!d_up_slab) return nullptr;
+    if (is_ragged && exp_ff_all[static_cast<size_t>(e0 + le)] <= 0) return nullptr;
     if (lru_enabled) {
       const int32_t s = slot_of_exp[static_cast<size_t>(le)];
       return (s >= 0) ? (d_up_slab + static_cast<size_t>(s) * up_exp_bytes) : nullptr;
     }
     if (le >= n_res) return nullptr;
+    if (is_ragged) return d_up_slab + v_up_off[static_cast<size_t>(le)];
     return is_fitq1 ? (d_up_slab + fitq1_up_meta[static_cast<size_t>(le)].slab_off)
                     : (d_up_slab + static_cast<size_t>(le) * up_exp_bytes);
   }
   const uint8_t* dev_down(int le) const {
     if (!d_down_slab) return nullptr;
+    if (is_ragged && exp_ff_all[static_cast<size_t>(e0 + le)] <= 0) return nullptr;
     if (lru_enabled) {
       const int32_t s = slot_of_exp[static_cast<size_t>(le)];
       return (s >= 0) ? (d_down_slab + static_cast<size_t>(s) * down_exp_bytes) : nullptr;
     }
     if (le >= n_res) return nullptr;
+    if (is_ragged) return d_down_slab + v_dn_off[static_cast<size_t>(le)];
     return is_fitq1 ? (d_down_slab + fitq1_dn_meta[static_cast<size_t>(le)].slab_off)
                     : (d_down_slab + static_cast<size_t>(le) * down_exp_bytes);
   }
   const uint8_t* host_up(int le) const {
     if (!h_up_slab) return nullptr;
+    if (is_ragged && exp_ff_all[static_cast<size_t>(e0 + le)] <= 0) return nullptr;
     if (lru_enabled) {
       const size_t off = h_off_up[static_cast<size_t>(le)];
       return (off != std::numeric_limits<size_t>::max()) ? (h_up_slab + off) : nullptr;
     }
     if (le < n_res) return nullptr;
+    if (is_ragged) return h_up_slab + h_off_up[static_cast<size_t>(le)];
     return is_fitq1 ? (h_up_slab + fitq1_up_meta[static_cast<size_t>(le)].slab_off)
                     : (h_up_slab + static_cast<size_t>(le - n_res) * up_exp_bytes);
   }
   const uint8_t* host_down(int le) const {
     if (!h_down_slab) return nullptr;
+    if (is_ragged && exp_ff_all[static_cast<size_t>(e0 + le)] <= 0) return nullptr;
     if (lru_enabled) {
       const size_t off = h_off_dn[static_cast<size_t>(le)];
       return (off != std::numeric_limits<size_t>::max()) ? (h_down_slab + off) : nullptr;
     }
     if (le < n_res) return nullptr;
+    if (is_ragged) return h_down_slab + h_off_dn[static_cast<size_t>(le)];
     return is_fitq1 ? (h_down_slab + fitq1_dn_meta[static_cast<size_t>(le)].slab_off)
                     : (h_down_slab + static_cast<size_t>(le - n_res) * down_exp_bytes);
   }
@@ -879,6 +917,7 @@ struct RankCtx {
   int32_t* d_exp_cell_row = nullptr;
   float* d_exp_cell_w = nullptr;
   int32_t* d_exp_counts = nullptr;    // [2] = {ng, n_cells} (GPU-side resident MoE!)
+  int32_t* d_exp_ff_active = nullptr; // [E]: per-active-expert ff for ragged Flash-422B MoE Up/Down
 
   // Zero-fence LL8 Direct-PUSH AllReduce ring & epoch counter
   uint2* d_ll8_ring = nullptr;        // [4][W][ll8_stride] (VRAM if p2p_all, mapped host ptr if host ring)
@@ -1996,6 +2035,9 @@ struct Mistral5Engine::Impl {
       free_dev_mat(m.sh_down);
       free_dev(reinterpret_cast<void*&>(m.d_fitq1_all_up));
       free_dev(reinterpret_cast<void*&>(m.d_fitq1_all_dn));
+      free_dev(reinterpret_cast<void*&>(m.d_exp_ff_loc));
+      free_dev(reinterpret_cast<void*&>(m.d_up_off_loc));
+      free_dev(reinterpret_cast<void*&>(m.d_dn_off_loc));
       free_dev(reinterpret_cast<void*&>(m.d_up_slab));
       free_dev(reinterpret_cast<void*&>(m.d_down_slab));
       if (m.h_up_slab) {
@@ -2193,6 +2235,7 @@ struct Mistral5Engine::Impl {
     free_dev(reinterpret_cast<void*&>(Rk.d_exp_cell_row));
     free_dev(reinterpret_cast<void*&>(Rk.d_exp_cell_w));
     free_dev(reinterpret_cast<void*&>(Rk.d_exp_counts));
+    free_dev(reinterpret_cast<void*&>(Rk.d_exp_ff_active));
     if (Rk.owns_ll8_ring) free_dev(reinterpret_cast<void*&>(Rk.d_ll8_ring));
     else Rk.d_ll8_ring = nullptr;
     Rk.owns_ll8_ring = false;
@@ -2833,13 +2876,57 @@ struct Mistral5Engine::Impl {
     }
     m.ftype_up = tu->type;
     m.ftype_down = td->type;
-    m.up_exp_bytes = expert_matrix_bytes(m.ftype_up, exp_ff, D_lat, "ffn_up_exps");
-    m.down_exp_bytes = expert_matrix_bytes(m.ftype_down, D_lat, exp_ff, "ffn_down_exps");
-    if (static_cast<uint64_t>(E) * static_cast<uint64_t>(m.up_exp_bytes) > tu->nbytes) {
-      fail("mistral5: routed expert tensor '{}' byte size {} too small for {} experts", tu->name, tu->nbytes, E);
-    }
-    if (static_cast<uint64_t>(E) * static_cast<uint64_t>(m.down_exp_bytes) > td->nbytes) {
-      fail("mistral5: routed expert tensor '{}' byte size {} too small for {} experts", td->name, td->nbytes, E);
+    if (const auto* teff = find_role(src_mf, pfx, "ffn_exp_ff", false)) {
+      if (teff->type != static_cast<uint32_t>(GgmlType::I32) ||
+          teff->n_elems != static_cast<uint64_t>(E) ||
+          teff->nbytes < static_cast<uint64_t>(E) * sizeof(int32_t)) {
+        fail("mistral5: '{}' must be I32[{}] (got {} elems={})",
+             teff->name, E, ggml_type_name(teff->type), teff->n_elems);
+      }
+      m.exp_ff_all.resize(static_cast<size_t>(E));
+      std::memcpy(m.exp_ff_all.data(), src_mf.tensor_data(*teff), static_cast<size_t>(E) * sizeof(int32_t));
+      m.gguf_up_off.assign(static_cast<size_t>(E + 1), 0ULL);
+      m.gguf_dn_off.assign(static_cast<size_t>(E + 1), 0ULL);
+      int min_ff = std::numeric_limits<int>::max();
+      int max_ff = 0;
+      size_t max_ub = 0, max_db = 0;
+      for (int e = 0; e < E; ++e) {
+        const int32_t ffe = m.exp_ff_all[static_cast<size_t>(e)];
+        if (ffe < 0 || ffe > 262144 || (ffe % 128) != 0) {
+          fail("mistral5: '{}'[{}] = {} must be in [0..262144] and divisible by 128", teff->name, e, ffe);
+        }
+        min_ff = std::min(min_ff, static_cast<int>(ffe));
+        max_ff = std::max(max_ff, static_cast<int>(ffe));
+        const size_t ub = (ffe > 0) ? expert_matrix_bytes(m.ftype_up, ffe, D_lat, "ffn_up_exps") : 0ULL;
+        const size_t db = (ffe > 0) ? expert_matrix_bytes(m.ftype_down, D_lat, ffe, "ffn_down_exps") : 0ULL;
+        max_ub = std::max(max_ub, ub);
+        max_db = std::max(max_db, db);
+        m.gguf_up_off[static_cast<size_t>(e + 1)] = m.gguf_up_off[static_cast<size_t>(e)] + ub;
+        m.gguf_dn_off[static_cast<size_t>(e + 1)] = m.gguf_dn_off[static_cast<size_t>(e)] + db;
+      }
+      m.layer_max_ff = max_ff;
+      m.is_ragged = (min_ff != max_ff) || (min_ff == 0);
+      m.up_exp_bytes = max_ub;
+      m.down_exp_bytes = max_db;
+      if (m.gguf_up_off[static_cast<size_t>(E)] > tu->nbytes) {
+        fail("mistral5: ragged routed expert tensor '{}' byte size {} < expected {}",
+             tu->name, tu->nbytes, m.gguf_up_off[static_cast<size_t>(E)]);
+      }
+      if (m.gguf_dn_off[static_cast<size_t>(E)] > td->nbytes) {
+        fail("mistral5: ragged routed expert tensor '{}' byte size {} < expected {}",
+             td->name, td->nbytes, m.gguf_dn_off[static_cast<size_t>(E)]);
+      }
+    } else {
+      m.layer_max_ff = exp_ff;
+      m.is_ragged = false;
+      m.up_exp_bytes = expert_matrix_bytes(m.ftype_up, exp_ff, D_lat, "ffn_up_exps");
+      m.down_exp_bytes = expert_matrix_bytes(m.ftype_down, D_lat, exp_ff, "ffn_down_exps");
+      if (static_cast<uint64_t>(E) * static_cast<uint64_t>(m.up_exp_bytes) > tu->nbytes) {
+        fail("mistral5: routed expert tensor '{}' byte size {} too small for {} experts", tu->name, tu->nbytes, E);
+      }
+      if (static_cast<uint64_t>(E) * static_cast<uint64_t>(m.down_exp_bytes) > td->nbytes) {
+        fail("mistral5: routed expert tensor '{}' byte size {} too small for {} experts", td->name, td->nbytes, E);
+      }
     }
     m.e0 = Rk.e0;
     m.E_l = Rk.E_l;
@@ -3578,6 +3665,7 @@ struct Mistral5Engine::Impl {
     VX_CK_ALLOC(cudaMalloc(&Rk.d_exp_cell_row, static_cast<size_t>(Rk.max_cells_cap) * sizeof(int32_t)));
     VX_CK_ALLOC(cudaMalloc(&Rk.d_exp_cell_w, static_cast<size_t>(Rk.max_cells_cap) * sizeof(float)));
     VX_CK_ALLOC(cudaMalloc(&Rk.d_exp_counts, 2 * sizeof(int32_t)));
+    VX_CK_ALLOC(cudaMalloc(&Rk.d_exp_ff_active, static_cast<size_t>(E) * sizeof(int32_t)));
     VX_CK_ALLOC(cudaMalloc(&Rk.d_ll8_epoch, sizeof(uint32_t)));
     const uint32_t init_ll8_epoch = 1u;
     VX_CK(cudaMemcpy(Rk.d_ll8_epoch, &init_ll8_epoch, sizeof(uint32_t), cudaMemcpyHostToDevice));
@@ -4072,15 +4160,52 @@ struct Mistral5Engine::Impl {
       const uint8_t* src_dn_base = rf.src_mf->tensor_data(*td);
 
       if (m.n_res > 0) {
-        const size_t ub = static_cast<size_t>(m.n_res) * m.up_exp_bytes;
-        const size_t db = static_cast<size_t>(m.n_res) * m.down_exp_bytes;
-        const uint8_t* su = src_up_base + static_cast<size_t>(m.e0) * m.up_exp_bytes;
-        const uint8_t* sd = src_dn_base + static_cast<size_t>(m.e0) * m.down_exp_bytes;
-        VX_CK_ALLOC(cudaMalloc(&m.d_up_slab, ub));
-        VX_CK_ALLOC(cudaMalloc(&m.d_down_slab, db));
-        VX_CK(cudaMemcpy(m.d_up_slab, su, ub, cudaMemcpyHostToDevice));
-        VX_CK(cudaMemcpy(m.d_down_slab, sd, db, cudaMemcpyHostToDevice));
-        out_res_bytes += ub + db;
+        if (m.is_ragged) {
+          const uint64_t base_u = m.gguf_up_off[static_cast<size_t>(m.e0)];
+          const uint64_t base_d = m.gguf_dn_off[static_cast<size_t>(m.e0)];
+          const size_t ub = static_cast<size_t>(m.gguf_up_off[static_cast<size_t>(m.e0 + m.n_res)] - base_u);
+          const size_t db = static_cast<size_t>(m.gguf_dn_off[static_cast<size_t>(m.e0 + m.n_res)] - base_d);
+          m.v_up_off.assign(static_cast<size_t>(m.E_l), 0ULL);
+          m.v_dn_off.assign(static_cast<size_t>(m.E_l), 0ULL);
+          std::vector<uint64_t> up_off_u64(static_cast<size_t>(m.E_l), 0ULL);
+          std::vector<uint64_t> dn_off_u64(static_cast<size_t>(m.E_l), 0ULL);
+          std::vector<int32_t> eff_loc(static_cast<size_t>(m.E_l), 0);
+          for (int le = 0; le < m.n_res; ++le) {
+            const size_t ge = static_cast<size_t>(m.e0 + le);
+            m.v_up_off[static_cast<size_t>(le)] = static_cast<size_t>(m.gguf_up_off[ge] - base_u);
+            m.v_dn_off[static_cast<size_t>(le)] = static_cast<size_t>(m.gguf_dn_off[ge] - base_d);
+            up_off_u64[static_cast<size_t>(le)] = m.gguf_up_off[ge] - base_u;
+            dn_off_u64[static_cast<size_t>(le)] = m.gguf_dn_off[ge] - base_d;
+            eff_loc[static_cast<size_t>(le)] = m.exp_ff_all[ge];
+          }
+          if (ub > 0) {
+            VX_CK_ALLOC(cudaMalloc(&m.d_up_slab, ub));
+            VX_CK(cudaMemcpy(m.d_up_slab, src_up_base + base_u, ub, cudaMemcpyHostToDevice));
+          }
+          if (db > 0) {
+            VX_CK_ALLOC(cudaMalloc(&m.d_down_slab, db));
+            VX_CK(cudaMemcpy(m.d_down_slab, src_dn_base + base_d, db, cudaMemcpyHostToDevice));
+          }
+          if (m.n_res == m.E_l) {
+            VX_CK_ALLOC(cudaMalloc(&m.d_exp_ff_loc, eff_loc.size() * sizeof(int32_t)));
+            VX_CK_ALLOC(cudaMalloc(&m.d_up_off_loc, up_off_u64.size() * sizeof(uint64_t)));
+            VX_CK_ALLOC(cudaMalloc(&m.d_dn_off_loc, dn_off_u64.size() * sizeof(uint64_t)));
+            VX_CK(cudaMemcpy(m.d_exp_ff_loc, eff_loc.data(), eff_loc.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+            VX_CK(cudaMemcpy(m.d_up_off_loc, up_off_u64.data(), up_off_u64.size() * sizeof(uint64_t), cudaMemcpyHostToDevice));
+            VX_CK(cudaMemcpy(m.d_dn_off_loc, dn_off_u64.data(), dn_off_u64.size() * sizeof(uint64_t), cudaMemcpyHostToDevice));
+          }
+          out_res_bytes += ub + db;
+        } else {
+          const size_t ub = static_cast<size_t>(m.n_res) * m.up_exp_bytes;
+          const size_t db = static_cast<size_t>(m.n_res) * m.down_exp_bytes;
+          const uint8_t* su = src_up_base + static_cast<size_t>(m.e0) * m.up_exp_bytes;
+          const uint8_t* sd = src_dn_base + static_cast<size_t>(m.e0) * m.down_exp_bytes;
+          VX_CK_ALLOC(cudaMalloc(&m.d_up_slab, ub));
+          VX_CK_ALLOC(cudaMalloc(&m.d_down_slab, db));
+          VX_CK(cudaMemcpy(m.d_up_slab, su, ub, cudaMemcpyHostToDevice));
+          VX_CK(cudaMemcpy(m.d_down_slab, sd, db, cudaMemcpyHostToDevice));
+          out_res_bytes += ub + db;
+        }
       }
     }
 
@@ -4243,12 +4368,31 @@ struct Mistral5Engine::Impl {
       const uint8_t* src_up_base = rf.src_mf->tensor_data(*tu);
       const uint8_t* src_dn_base = rf.src_mf->tensor_data(*td);
       if (n_off > 0) {
-        const size_t ub = static_cast<size_t>(n_off) * m.up_exp_bytes;
-        const size_t db = static_cast<size_t>(n_off) * m.down_exp_bytes;
-        const uint8_t* su = src_up_base + static_cast<size_t>(m.e0 + m.n_res) * m.up_exp_bytes;
-        const uint8_t* sd = src_dn_base + static_cast<size_t>(m.e0 + m.n_res) * m.down_exp_bytes;
+        size_t ub = 0, db = 0;
+        const uint8_t* su = nullptr;
+        const uint8_t* sd = nullptr;
+        if (m.is_ragged) {
+          const uint64_t base_u = m.gguf_up_off[static_cast<size_t>(m.e0 + m.n_res)];
+          const uint64_t base_d = m.gguf_dn_off[static_cast<size_t>(m.e0 + m.n_res)];
+          ub = static_cast<size_t>(m.gguf_up_off[static_cast<size_t>(m.e0 + m.E_l)] - base_u);
+          db = static_cast<size_t>(m.gguf_dn_off[static_cast<size_t>(m.e0 + m.E_l)] - base_d);
+          su = src_up_base + base_u;
+          sd = src_dn_base + base_d;
+          m.h_off_up.assign(static_cast<size_t>(m.E_l), std::numeric_limits<size_t>::max());
+          m.h_off_dn.assign(static_cast<size_t>(m.E_l), std::numeric_limits<size_t>::max());
+          for (int le = m.n_res; le < m.E_l; ++le) {
+            const size_t ge = static_cast<size_t>(m.e0 + le);
+            m.h_off_up[static_cast<size_t>(le)] = static_cast<size_t>(m.gguf_up_off[ge] - base_u);
+            m.h_off_dn[static_cast<size_t>(le)] = static_cast<size_t>(m.gguf_dn_off[ge] - base_d);
+          }
+        } else {
+          ub = static_cast<size_t>(n_off) * m.up_exp_bytes;
+          db = static_cast<size_t>(n_off) * m.down_exp_bytes;
+          su = src_up_base + static_cast<size_t>(m.e0 + m.n_res) * m.up_exp_bytes;
+          sd = src_dn_base + static_cast<size_t>(m.e0 + m.n_res) * m.down_exp_bytes;
+        }
         bool pinned_ok = false;
-        if (!use_mmap_offload) {
+        if (!use_mmap_offload && ub > 0 && db > 0) {
           const cudaError_t e1 = cudaHostAlloc(&m.h_up_slab, ub, cudaHostAllocPortable);
           const cudaError_t e2 = (e1 == cudaSuccess) ? cudaHostAlloc(&m.h_down_slab, db, cudaHostAllocPortable) : e1;
           if (e1 == cudaSuccess && e2 == cudaSuccess) {
@@ -4771,7 +4915,11 @@ struct Mistral5Engine::Impl {
           m.d_up_slab, m.up_exp_bytes, m.d_down_slab, m.down_exp_bytes,
           Rk.d_top_ids, Rk.d_top_w,
           Rk.d_exp_ptrs_up, Rk.d_exp_ptrs_down, Rk.d_exp_starts,
-          Rk.d_exp_cell_row, Rk.d_exp_cell_w, Rk.d_exp_counts, ar_sub, Rk.stream);
+          Rk.d_exp_cell_row, Rk.d_exp_cell_w, Rk.d_exp_counts, ar_sub, Rk.stream,
+          m.is_ragged ? m.d_up_off_loc : nullptr,
+          m.is_ragged ? m.d_dn_off_loc : nullptr,
+          m.is_ragged ? m.d_exp_ff_loc : nullptr,
+          m.is_ragged ? Rk.d_exp_ff_active : nullptr);
     }
     if (prof_on && r == 0) prof_end(prof.moe_route);
 
@@ -4844,7 +4992,8 @@ struct Mistral5Engine::Impl {
       }
       kern::launch_m5_moe_std_up(m.ftype_up, ng_max, D_lat, exp_ff, cfg.exact_mode,
                                  Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
-                                 Rk.d_z_in, z_q8, Rk.d_exp_h, Rk.stream, Rk.d_exp_counts);
+                                 Rk.d_z_in, z_q8, Rk.d_exp_h, Rk.stream, Rk.d_exp_counts,
+                                 m.is_ragged ? Rk.d_exp_ff_active : nullptr, exp_ff, rb);
     }
 
     if (dn_fitq) {
@@ -4872,7 +5021,8 @@ struct Mistral5Engine::Impl {
       }
       kern::launch_m5_moe_std_down(m.ftype_down, ng_max, exp_ff, D_lat, cfg.exact_mode, atomic_out,
                                    Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
-                                   Rk.d_exp_h, h_q8, down_dst, Rk.stream, Rk.d_exp_counts);
+                                   Rk.d_exp_h, h_q8, down_dst, Rk.stream, Rk.d_exp_counts,
+                                   m.is_ragged ? Rk.d_exp_ff_active : nullptr, exp_ff, rb);
     }
     if (cell_reduce) {
       kern::launch_m5_moe_reduce_cells(Rk.d_exp_cell_out, Rk.d_exp_cell_row, cells_max, rb, D_lat,
@@ -5175,7 +5325,8 @@ struct Mistral5Engine::Impl {
                                : nullptr;
         kern::launch_m5_moe_std_up(m.ftype_up, sub_ng, D_lat, exp_ff, cfg.exact_mode,
                                    Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
-                                   Rk.d_z_in, z_q8, Rk.d_exp_h, Rk.stream);
+                                   Rk.d_z_in, z_q8, Rk.d_exp_h, Rk.stream, nullptr,
+                                   m.is_ragged ? Rk.d_exp_ff_active : nullptr, exp_ff, R);
       }
 
       if (dn_fitq) {
@@ -5200,7 +5351,8 @@ struct Mistral5Engine::Impl {
         }
         kern::launch_m5_moe_std_down(m.ftype_down, sub_ng, exp_ff, D_lat, cfg.exact_mode, atomic_out,
                                      Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
-                                     Rk.d_exp_h, h_q8, down_dst, Rk.stream);
+                                     Rk.d_exp_h, h_q8, down_dst, Rk.stream, nullptr,
+                                     m.is_ragged ? Rk.d_exp_ff_active : nullptr, exp_ff, R);
       }
       if (cell_reduce) {
         kern::launch_m5_moe_reduce_cells(Rk.d_exp_cell_out, Rk.d_exp_cell_row, sub_cells, R, D_lat,
@@ -5212,7 +5364,8 @@ struct Mistral5Engine::Impl {
     auto exec_exp_batch = [&](RankCtx& Rk, const MoeLayerWeights& m,
                               const std::vector<uint64_t>& p_up, const std::vector<uint64_t>& p_dn,
                               const std::vector<int32_t>& starts, const std::vector<int32_t>& crow,
-                              const std::vector<float>& cw, int ng, int n_cells) {
+                              const std::vector<float>& cw, int ng, int n_cells,
+                              const std::vector<int32_t>* eff_opt = nullptr) {
       if (ng <= 0 || n_cells <= 0) return;
       const int batch_cells_cap = cell_reduce_r ? Rk.det_cells_cap : Rk.max_cells_cap;
       int g0 = 0;
@@ -5234,6 +5387,10 @@ struct Mistral5Engine::Impl {
                                   cudaMemcpyHostToDevice, Rk.stream));
             VX_CK(cudaMemcpyAsync(Rk.d_exp_cell_w, cw.data() + cb, static_cast<size_t>(cn) * sizeof(float),
                                   cudaMemcpyHostToDevice, Rk.stream));
+            if (eff_opt && !eff_opt->empty()) {
+              const int32_t ffe = (*eff_opt)[static_cast<size_t>(g0)];
+              VX_CK(cudaMemcpyAsync(Rk.d_exp_ff_active, &ffe, sizeof(int32_t), cudaMemcpyHostToDevice, Rk.stream));
+            }
             launch_moe_sub_batch(Rk, m, 1, cn, decode_fast);
           }
           g0 = g0 + 1;
@@ -5255,6 +5412,10 @@ struct Mistral5Engine::Impl {
                               cudaMemcpyHostToDevice, Rk.stream));
         VX_CK(cudaMemcpyAsync(Rk.d_exp_cell_w, cw.data() + c_base, static_cast<size_t>(sub_cells) * sizeof(float),
                               cudaMemcpyHostToDevice, Rk.stream));
+        if (eff_opt && !eff_opt->empty()) {
+          VX_CK(cudaMemcpyAsync(Rk.d_exp_ff_active, eff_opt->data() + g0,
+                                static_cast<size_t>(sub_ng) * sizeof(int32_t), cudaMemcpyHostToDevice, Rk.stream));
+        }
         launch_moe_sub_batch(Rk, m, sub_ng, sub_cells, decode_fast);
         g0 = g1;
       }
@@ -6598,7 +6759,7 @@ struct Mistral5Engine::Impl {
 
       // Resident experts batch (GGUF)
       std::vector<uint64_t> res_up, res_dn;
-      std::vector<int32_t> res_st{0}, res_row;
+      std::vector<int32_t> res_st{0}, res_row, res_eff;
       std::vector<float> res_w;
       std::vector<int> off_les;
 
@@ -6606,9 +6767,11 @@ struct Mistral5Engine::Impl {
         const int ge = m.e0 + le;
         const int cnt = e_cnt[static_cast<size_t>(ge)];
         if (cnt == 0) continue;
+        if (m.is_ragged && m.exp_ff_loc(le, exp_ff) <= 0) continue;
         if (const uint8_t* du = m.dev_up(le)) {
           res_up.push_back(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(du)));
           res_dn.push_back(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(m.dev_down(le))));
+          if (m.is_ragged) res_eff.push_back(m.exp_ff_loc(le, exp_ff));
           const int b = e_off[static_cast<size_t>(ge)];
           for (int i = 0; i < cnt; ++i) {
             res_row.push_back(all_row[static_cast<size_t>(b + i)]);
@@ -6622,7 +6785,8 @@ struct Mistral5Engine::Impl {
 
       if (!res_up.empty()) {
         exec_exp_batch(Rk, m, res_up, res_dn, res_st, res_row, res_w,
-                       static_cast<int>(res_up.size()), static_cast<int>(res_row.size()));
+                       static_cast<int>(res_up.size()), static_cast<int>(res_row.size()),
+                       m.is_ragged ? &res_eff : nullptr);
       }
 
       // Offloaded S3 experts: double-buffered async H2D pull on copy_stream + overlapped compute on stream!
@@ -6631,26 +6795,29 @@ struct Mistral5Engine::Impl {
         const int n_off = static_cast<int>(off_les.size());
         const int eff_cap = (R <= 2 && n_off > 2) ? std::min(cap, 2) : cap;
         st.expert_misses += static_cast<uint64_t>(n_off);
-        st.expert_miss_bytes += static_cast<uint64_t>(n_off) * (m.up_exp_bytes + m.down_exp_bytes);
 
         int buf_idx = 0;
         for (int o0 = 0; o0 < n_off; o0 += eff_cap) {
           const int ob = std::min(eff_cap, n_off - o0);
           VX_CK(cudaStreamWaitEvent(Rk.copy_stream, Rk.stage_free[buf_idx], 0));
           std::vector<uint64_t> st_up, st_dn;
-          std::vector<int32_t> st_starts{0}, st_row;
+          std::vector<int32_t> st_starts{0}, st_row, st_eff;
           std::vector<float> st_w;
           st_up.reserve(static_cast<size_t>(ob));
           st_dn.reserve(static_cast<size_t>(ob));
 
           for (int k = 0; k < ob; ++k) {
             const int le = off_les[static_cast<size_t>(o0 + k)];
+            const size_t ub = m.exp_up_bytes_loc(le);
+            const size_t db = m.exp_dn_bytes_loc(le);
+            st.expert_miss_bytes += static_cast<uint64_t>(ub + db);
             uint8_t* du = Rk.d_stage_up[buf_idx] + static_cast<size_t>(k) * m.up_exp_bytes;
             uint8_t* dd = Rk.d_stage_down[buf_idx] + static_cast<size_t>(k) * m.down_exp_bytes;
-            VX_CK(cudaMemcpyAsync(du, m.host_up(le), m.up_exp_bytes, cudaMemcpyHostToDevice, Rk.copy_stream));
-            VX_CK(cudaMemcpyAsync(dd, m.host_down(le), m.down_exp_bytes, cudaMemcpyHostToDevice, Rk.copy_stream));
+            VX_CK(cudaMemcpyAsync(du, m.host_up(le), ub, cudaMemcpyHostToDevice, Rk.copy_stream));
+            VX_CK(cudaMemcpyAsync(dd, m.host_down(le), db, cudaMemcpyHostToDevice, Rk.copy_stream));
             st_up.push_back(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(du)));
             st_dn.push_back(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dd)));
+            if (m.is_ragged) st_eff.push_back(m.exp_ff_loc(le, exp_ff));
 
             const int ge = m.e0 + le;
             const int b = e_off[static_cast<size_t>(ge)];
@@ -6663,7 +6830,8 @@ struct Mistral5Engine::Impl {
           }
           VX_CK(cudaEventRecord(Rk.copy_done[buf_idx], Rk.copy_stream));
           VX_CK(cudaStreamWaitEvent(Rk.stream, Rk.copy_done[buf_idx], 0));
-          exec_exp_batch(Rk, m, st_up, st_dn, st_starts, st_row, st_w, ob, static_cast<int>(st_row.size()));
+          exec_exp_batch(Rk, m, st_up, st_dn, st_starts, st_row, st_w, ob, static_cast<int>(st_row.size()),
+                         m.is_ragged ? &st_eff : nullptr);
           VX_CK(cudaEventRecord(Rk.stage_free[buf_idx], Rk.stream));
           buf_idx ^= 1;
         }
