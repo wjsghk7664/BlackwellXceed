@@ -1719,7 +1719,10 @@ struct Engine::Impl {
       if (cfg.pull_ctas <= 0) {
         const char* env_auto_pull = std::getenv("VX_AUTO_PULL_CTAS");
         const bool auto_pull_on = !(env_auto_pull && env_auto_pull[0] == '0');
-        cfg.pull_ctas = auto_pull_on ? recommended_pull_ctas(dev_prop.multiProcessorCount) : 8;
+        cfg.pull_ctas = auto_pull_on
+                            ? recommended_pull_ctas_for_cc(dev_prop.multiProcessorCount,
+                                                           dev_prop.major * 10 + dev_prop.minor)
+                            : 8;
       }
       if (cfg.pull_ctas < 1) cfg.pull_ctas = 1;
       size_t fb = 0, phys_tb = 0;

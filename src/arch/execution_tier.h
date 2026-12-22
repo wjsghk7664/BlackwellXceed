@@ -37,10 +37,12 @@ inline SupportStatus query_model_support(ModelFamily family, int cc_major, int c
   const bool is_volta_sm = (cc == 70);
   const bool is_ampere_sm = (cc == 80 || cc == 86 || cc == 87);
   const bool is_blackwell_sm = (cc == 100 || cc == 120 || cc == 121);
+  const bool is_blackwell_sm12x = (cc == 120 || cc == 121);
 
   const bool has_volta = is_volta_sm && is_pack_compiled("volta");
   const bool has_ampere = is_ampere_sm && is_pack_compiled("ampere");
   const bool has_blackwell = is_blackwell_sm && is_pack_compiled("blackwell");
+  const bool has_blackwell_sm12x = is_blackwell_sm12x && is_pack_compiled("blackwell");
 
   switch (family) {
     case ModelFamily::Dense:
@@ -60,6 +62,10 @@ inline SupportStatus query_model_support(ModelFamily family, int cc_major, int c
               "Portable CUDA Dense execution (SM-specific specialization pending)"};
 
     case ModelFamily::Qwen4Exp:
+      if (has_blackwell_sm12x) {
+        return {ExecutionTier::NativeSpecialized, "native_specialized",
+                "Blackwell sm_120a/121a 5th-gen FP4 (mxf4nvf4) & MXFP8/VTQ MoE specialized"};
+      }
       if (has_volta) {
         return {ExecutionTier::NativeSpecialized, "native_specialized",
                 "Volta sm_70 native VTQ 1.0 HMMA.884 specialized"};
@@ -69,9 +75,13 @@ inline SupportStatus query_model_support(ModelFamily family, int cc_major, int c
                 "Ampere sm_80/86 native m16n8k16 / IMMA FITQ-128 specialized"};
       }
       return {ExecutionTier::PortableCompat, "portable_compat",
-              "Portable CUDA execution (native specialization available on Volta sm_70 & Ampere sm_80/86)"};
+              "Portable CUDA execution (native specialization available on Volta sm_70, Ampere sm_80/86 & Blackwell sm_120a/121a)"};
 
     case ModelFamily::Mistral5:
+      if (has_blackwell_sm12x) {
+        return {ExecutionTier::NativeSpecialized, "native_specialized",
+                "Blackwell sm_120a/121a 5th-gen FP4 (mxf4nvf4) & MXFP8 Latent MoE (Nano-95B + Flash-422B ragged)"};
+      }
       if (has_volta) {
         return {ExecutionTier::NativeSpecialized, "native_specialized",
                 "Volta sm_70 native VTQ 1.0 HMMA.884 & Asymmetric TP+EP specialized"};
@@ -81,7 +91,7 @@ inline SupportStatus query_model_support(ModelFamily family, int cc_major, int c
                 "Ampere sm_80/86 native FITQ 1.0 128x128 IMMA & LL128-F16 specialized"};
       }
       return {ExecutionTier::PortableCompat, "portable_compat",
-              "Portable CUDA fallback execution (native specialization available on Volta sm_70 & Ampere sm_80/86)"};
+              "Portable CUDA fallback execution (native specialization available on Volta sm_70, Ampere sm_80/86 & Blackwell sm_120a/121a)"};
 
     case ModelFamily::Gemma4Moe:
       if (has_ampere) {
@@ -92,12 +102,16 @@ inline SupportStatus query_model_support(ModelFamily family, int cc_major, int c
               "Portable CUDA fallback execution (native specialization available on Ampere sm_80/86)"};
 
     case ModelFamily::DeepSeekV41:
+      if (has_blackwell_sm12x) {
+        return {ExecutionTier::NativeSpecialized, "native_specialized",
+                "Blackwell sm_120a/121a 5th-gen MXFP8 (32x32 FP8) & MXFP4 (mxf4nvf4 2X) CED MoE specialized"};
+      }
       if (is_volta_sm) {
         return {ExecutionTier::NativeSpecialized, "native_specialized",
                 "Volta sm_70 native HMMA.884 Register-FP8/MXFP4 & Zero-Serial specialized"};
       }
       return {ExecutionTier::PortableCompat, "portable_compat",
-              "Portable CUDA fallback execution (native specialization available on Volta sm_70; Ampere/Blackwell sequential rollout)"};
+              "Portable CUDA fallback execution (native specialization available on Volta sm_70 & Blackwell sm_120a/121a)"};
   }
   return {};
 }

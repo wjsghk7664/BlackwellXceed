@@ -34,6 +34,10 @@
 #include "kern/fitq_hc3.cuh"
 #include "kern/expert_lane_layout.h"
 #include "quant/nvfp4.h"
+#if defined(CX_ARCH_PACK_BLACKWELL)
+#include "arch/blackwell/bw_common_sm120.cuh"
+#include "arch/blackwell/bw_moe_kernels_sm120.h"
+#endif
 
 namespace vx::kern::hc3 {
 
@@ -1707,12 +1711,25 @@ inline const Knobs& knobs() {
   }();
   return k;
 }
+inline bool bw_fp4_hc3_active() {
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  static const int env_on = vx::arch::blackwell::bw_env_int("VX_BW_FP4_HC3", 1);
+  if (env_on == 0) return false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+  const int cc = vx::arch::blackwell::query_device_traits(dev).cc;
+  return vx::arch::blackwell::is_blackwell_sm12x(cc);
+#else
+  return false;
+#endif
+}
 inline bool gu_supported(int type, int rows = 2) {  // an L4 type (layout mark) is served as its base format
   if (vx::kern::lane::is_nl3(type) || vx::kern::lane::is_nl4(type)) return true;  // NL3 51-53 / NL4 56-57
   if (vx::quant::fitq::is_fitq(type)) return true;  // FITQ 58-63
   type = vx::kern::lane::base(type);
   if (type == T_Q8_0) return q8_on();
-  if (type == T_MXFP4 || type == T_NVFP4) return nvfp4_on(rows);
+  if (type == T_GGML_NVFP4) return bw_fp4_hc3_active();
+  if (type == T_MXFP4 || type == T_NVFP4) return bw_fp4_hc3_active() || nvfp4_on(rows);
   if (type == T_IQ3_XXS || type == T_IQ3_S || type == T_IQ2_S || type == 16 || type == 17) return true;
   return iq4_q4k_on(rows) && (type == T_IQ4_XS || type == T_Q4_K);
 }
@@ -2488,6 +2505,23 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
   }
   const int sms = dc.sms;
   const int cc = dc.cc;
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  // Blackwell sm_120a / sm_121a native grouped FP4 (GGML_NVFP4=40, MXFP4=39, VX_NVFP4=54) AND
+  // VTQ 1.0 (VTQ_T2..T5, ids 64..69) MoE decode/SpecTree path (including mixed FP4+VTQ pairs, 0 Q8 loss!).
+  if (vx::arch::blackwell::is_blackwell_sm12x(cc) &&
+      vx::arch::blackwell::bw_hc3_is_native_type(gu_type) &&
+      vx::arch::blackwell::bw_hc3_is_native_type(down_type) &&
+      d.H > 0 && (d.H & 63) == 0 && d.ff > 0 && (d.ff & 63) == 0 &&
+      vx::arch::blackwell::bw_hc3_fp4_active()) {
+    if (!skip_prep) {
+      prep_kernel<<<1, 256, 0, s>>>(hdr, cell_ptr, cells, d.n_used, sc.groups, x, 0, sc.xq, nullptr);
+    }
+    if (vx::arch::blackwell::bw_try_launch_hc3_fp4_decode(
+            gu_type, down_type, sc.groups, x, d, slab, down_row, hbuf, dbuf, cells, s, cc)) {
+      return;
+    }
+  }
+#endif
   const int bps1 = dc.bps1;
   const int bps2 = dc.bps2;
   const int bps_g3 = dc.bps_g3;
