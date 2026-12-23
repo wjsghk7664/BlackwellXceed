@@ -763,7 +763,7 @@ function syncRemoteDeleteIfNeeded(targetCid){
   }
   return false;
 }
-function exitEditMode(mode = "discard"){
+function exitEditMode(mode = "discard", maxCancelSeq = Infinity){
   const prevEd = editingState;
   const stashed = savedPlainBeforeEdit;
   editingState = null;
@@ -771,7 +771,7 @@ function exitEditMode(mode = "discard"){
   const eb = $("editBanner");
   if (eb) eb.remove();
   if (prevEd && prevEd.draftId){
-    cancelReadsFor(r => r.draftId === prevEd.draftId);
+    cancelReadsFor(r => r.draftId === prevEd.draftId && r.seq <= maxCancelSeq);
   }
   if (mode === "restore"){
     draftEpoch++;
@@ -1236,34 +1236,74 @@ function renderSidebar(){
     rgBtn.textContent = t("regen");
     rgBtn.onclick = () => {
       if (abortCtrl || sendingPending) return;
-      // P0-4 (R10): Pin rendered target chat & message IDs STRICTLY BEFORE calling `exitEditMode("restore")`
-      // or syncing remote deletion, so a remote delete of X before `storage` event NEVER redirects Regenerate onto Y!
+      // P0-4 (R10) + P0-3 (R11): Pin rendered target chat, epoch, and tail position STRICTLY BEFORE
+      // calling `exitEditMode("restore")` or merging storage! Mirror Edit's concurrency safety so unseen
+      // follow-up turns (like Tab A's Q2) NEVER trigger regeneration on a stale A1!
       if (!renderedChatSnapshot || renderedChatSnapshot.chatId !== activeChatId){
         renderSidebar(); renderChat();
         return;
       }
-      const targetChatId = renderedChatSnapshot.chatId;
+      const snap = renderedChatSnapshot;
+      const targetChatId = snap.chatId;
+      const prevEpoch = snap.editEpoch;
       const targetReplaceMsgId = msg.id;
-      const renderedChatObj = findChatById(targetChatId);
+      const snapIdx = snap.msgIds.indexOf(targetReplaceMsgId);
+      if (snapIdx < 0 || snapIdx !== snap.msgIds.length - 1){
+        renderSidebar(); renderChat();
+        return;
+      }
+      const preMergeChat = findChatById(targetChatId);
       let targetUserMsgId = msg.replyTo || "";
-      if (!targetUserMsgId && renderedChatObj){
-        for (let k = idx - 1; k >= 0; k--){
-          if (renderedChatObj.messages[k] && renderedChatObj.messages[k].role === "user"){
-            targetUserMsgId = renderedChatObj.messages[k].id;
+      if (!targetUserMsgId && preMergeChat){
+        for (let k = snapIdx - 1; k >= 0; k--){
+          const cand = preMergeChat.messages.find(m => m.id === snap.msgIds[k]);
+          if (cand && cand.role === "user"){
+            targetUserMsgId = cand.id;
             break;
           }
         }
       }
       if (editingState) exitEditMode("restore");
-      syncRemoteDeleteIfNeeded(targetChatId);
-      if (activeChatId !== targetChatId || isChatDeleted(targetChatId)) return;
-      const liveTarget = findChatById(targetChatId);
-      if (!liveTarget || !liveTarget.messages.some(m => m.id === targetReplaceMsgId)){
+      const latestRemote = readStoredState();
+      const latestMerged = mergeChatStates(chats, latestRemote.chats, deletedChats, latestRemote.tombs);
+      chats = latestMerged.chats;
+      deletedChats = latestMerged.tombs;
+      syncRemoteTombstones();
+      if (!chats.some(c => c.id === targetChatId) || isChatDeleted(targetChatId)){
+        if (!chats.some(c => c.id === activeChatId)){
+          handleActiveChatRemotelyDeleted(activeChatId);
+        }
         renderSidebar(); renderChat();
         return;
       }
+      if (activeChatId !== targetChatId){
+        renderSidebar(); renderChat();
+        return;
+      }
+      const liveTarget = findChatById(targetChatId);
+      const nonDraft = liveTarget ? liveTarget.messages.filter(m => !m.draft) : [];
+      const liveIdx = nonDraft.findIndex(m => m.id === targetReplaceMsgId);
+      const isStillLast = (liveIdx !== -1 && liveIdx === nonDraft.length - 1);
+      const epochChanged = !liveTarget || (Number(liveTarget.editEpoch) || 0) !== prevEpoch;
+      if (!liveTarget || !isStillLast || epochChanged){
+        activeErrorMsg = lang === "ko"
+          ? "오류: 다른 탭에서 후속 메시지가 추가되거나 대화가 변경되어 재생성을 중단하고 최신 대화를 반영했습니다."
+          : "Error: Chat changed in another tab before regeneration started; refreshed latest messages.";
+        const b = $("loadBanner");
+        if (b){ b.textContent = activeErrorMsg; b.classList.add("show"); }
+        renderSidebar(); renderChat();
+        return;
+      }
+      if (!targetUserMsgId){
+        for (let k = liveIdx - 1; k >= 0; k--){
+          if (nonDraft[k] && nonDraft[k].role === "user"){
+            targetUserMsgId = nonDraft[k].id;
+            break;
+          }
+        }
+      }
       // P0-5: Non-destructive regenerate — keep existing good answer intact until complete replacement!
-      runAssistantTurn(targetChatId, targetUserMsgId, { replaceMsgId: targetReplaceMsgId });
+      runAssistantTurn(targetChatId, targetUserMsgId, { replaceMsgId: targetReplaceMsgId, expectedEditEpoch: prevEpoch });
     };
     acts.appendChild(rgBtn);
   }
@@ -1328,8 +1368,9 @@ function renderSidebar(){
   }
   return { wrap: d, body, thinkDetails, thinkBody, thinkSum };
 }
+)HTML";
 
-function renderChat(){
+    static constexpr std::string_view kPart3c = R"HTML(function renderChat(){
   chatEl.innerHTML = "";
   const c = activeChat();
   const visible = c.messages.filter(m => !m.hiddenForRegen);
@@ -1568,21 +1609,26 @@ async function ensureModelLoaded(modelId){
   await pollStatus();
   return true;
 }
+)HTML";
 
-async function runAssistantTurn(targetChatId, replyToMsgId, opts){
+    static constexpr std::string_view kPart4b = R"HTML(async function runAssistantTurn(targetChatId, replyToMsgId, opts){
   const chatId = targetChatId || activeChat().id;
   const startChat = findChatById(chatId);
   if (!startChat || isChatDeleted(chatId)) return;
   const replaceMsgId = (opts && typeof opts.replaceMsgId === "string") ? opts.replaceMsgId : "";
   const parentMsgId = replyToMsgId || "";
-  const streamEditEpoch = Number(startChat.editEpoch) || 0;
+  const streamEditEpoch = (opts && typeof opts.expectedEditEpoch === "number" && Number.isFinite(opts.expectedEditEpoch))
+    ? opts.expectedEditEpoch
+    : (Number(startChat.editEpoch) || 0);
   activeErrorMsg = "";
   const apiMessages = [];
   const sys = ($("sysPrompt").value || "").trim();
   if (sys) apiMessages.push({ role: "system", content: sys });
+  // P0-3 (R11): When regenerating `replaceMsgId`, truncate request context strictly BEFORE `replaceMsgId`
+  // (up through the target user turn ONLY — NEVER including trailing messages after `replaceMsgId`!).
   for (const m of startChat.messages){
     if (m.draft) continue;
-    if (replaceMsgId && m.id === replaceMsgId) continue;
+    if (replaceMsgId && m.id === replaceMsgId) break;
     if (m.role === "user" && m.images && m.images.length){
       const parts = m.images.map(u => ({ type: "image_url", image_url: { url: u } }));
       if (m.text) parts.push({ type: "text", text: m.text });
@@ -1761,6 +1807,7 @@ async function runAssistantTurn(targetChatId, replyToMsgId, opts){
       if (b){ b.textContent = activeErrorMsg; b.classList.add("show"); }
     }
   } finally {
+    const supersededByRemote = Boolean(activeStream && activeStream.superseded);
     activeStream = null;
     try {
       const hasNonEmptyContent = Boolean(aMsg.text || aMsg.reasoning || (aMsg.tool_calls && aMsg.tool_calls.length));
@@ -1768,11 +1815,15 @@ async function runAssistantTurn(targetChatId, replyToMsgId, opts){
       const badFinishReason = (lastFinishReason === "error" || lastFinishReason === "content_filter");
       const reasoningOnlyNoAnswer = Boolean(aMsg.reasoning) && !hasVisibleAnswer;
       // R4 P0-6: Require visible answer (text or tool_calls) on Regenerate regardless of finish_reason ("stop" or "length").
-      const canCommitRegen = !turnFailed && !wasAborted && sawDone && sawFinishReason && !badFinishReason && hasVisibleAnswer;
+      const canCommitRegen = !turnFailed && !wasAborted && !supersededByRemote && sawDone && sawFinishReason && !badFinishReason && hasVisibleAnswer;
       const shouldDrop = replaceMsgId
         ? !canCommitRegen
         : (turnFailed || !hasNonEmptyContent || (wasAborted && !hasNonEmptyContent));
-      if (replaceMsgId && !canCommitRegen && !turnFailed && !wasAborted){
+      if (replaceMsgId && supersededByRemote){
+        activeErrorMsg = lang === "ko"
+          ? "오류: 재생성 중 다른 탭에서 후속 메시지가 추가되어 기존 답변을 유지했습니다."
+          : "Error: Follow-up messages were added in another tab during regeneration; previous answer preserved.";
+      } else if (replaceMsgId && !canCommitRegen && !turnFailed && !wasAborted){
         activeErrorMsg = reasoningOnlyNoAnswer
           ? (lang === "ko"
               ? "오류: 재생성이 추론만 출력하고 최종 답변을 생성하지 않아 기존 답변을 유지했습니다."
@@ -1792,9 +1843,19 @@ async function runAssistantTurn(targetChatId, replyToMsgId, opts){
         const chatDeleted = isChatDeleted(chatId);
         const epochChanged = (Number(liveChat.editEpoch) || 0) !== streamEditEpoch;
         const parentMissing = Boolean(parentMsgId) && !liveChat.messages.some(m => m.id === parentMsgId);
-        if (shouldDrop || chatDeleted || epochChanged || parentMissing){
-          // P0-4 / P0-5 / P1-3: Discard failed, empty, or stale stream results without touching preserved history.
+        // P0-3 (R11): Re-verify inside the storage lock that `replaceMsgId` is STILL the last non-draft turn!
+        // If another tab appended a follow-up question (`Q2`) mid-stream, discard without overwriting `A1` or bumping `editEpoch`!
+        const nonDraftLive = liveChat.messages.filter(m => !m.draft);
+        const liveReplaceIdx = replaceMsgId ? nonDraftLive.findIndex(m => m.id === replaceMsgId) : -1;
+        const regenNotLast = Boolean(replaceMsgId) && (liveReplaceIdx === -1 || liveReplaceIdx !== nonDraftLive.length - 1);
+        if (shouldDrop || chatDeleted || epochChanged || parentMissing || regenNotLast){
+          // P0-4 / P0-5 / P1-3 / R11 P0-3: Discard failed, empty, or stale stream results without touching preserved history.
           if (mi !== -1) liveChat.messages.splice(mi, 1);
+          if (replaceMsgId && regenNotLast && !shouldDrop && !chatDeleted && !activeErrorMsg){
+            activeErrorMsg = lang === "ko"
+              ? "오류: 재생성 중 다른 탭에서 후속 메시지가 추가되어 기존 답변을 유지했습니다."
+              : "Error: Follow-up messages were added in another tab during regeneration; previous answer preserved.";
+          }
           return;
         }
         delete aMsg.draft;
@@ -1856,6 +1917,7 @@ async function runAssistantTurn(targetChatId, replyToMsgId, opts){
   const imgs = pendingImages.slice();
   const edSnap = editingState ? Object.assign({}, editingState, { tailMsgIds: (editingState.tailMsgIds || []).slice() }) : null;
   const submittedPlainDraftId = edSnap ? "" : getPlainDraftId(cId);
+  const submitReadSeq = readSeq;
   const startDraftEpoch = draftEpoch;
   sendingPending = true;
   activeErrorMsg = "";
@@ -1953,14 +2015,20 @@ async function runAssistantTurn(targetChatId, replyToMsgId, opts){
       return;
     }
     if (edSnap){
-      const stashed = exitEditMode("submitted");
-      if (edSnap.draftId) cancelReadsFor(r => r.draftId === edSnap.draftId);
+      // P1-5 (R11): Cancel ONLY pre-submit edit reads (`seq <= submitReadSeq`); any newer FileReader started
+      // during Web Lock wait (`seq > submitReadSeq`) belongs to the user's follow-up draft and MUST be migrated
+      // onto the chat's next plain `draftId` instead of being cancelled!
+      const stashed = exitEditMode("submitted", submitReadSeq);
+      if (edSnap.draftId) cancelReadsFor(r => r.draftId === edSnap.draftId && r.seq <= submitReadSeq);
+      const hasPostSubmitEditReads = Boolean(
+        edSnap.draftId && activeReads.some(r => !r.cancelled && r.draftId === edSnap.draftId && r.seq > submitReadSeq)
+      );
       const hasStashed = Boolean(
         stashed &&
         ((stashed.text || "").trim() || (stashed.images && stashed.images.length) ||
          hasPendingReadForDraft(stashed.draftId))
       );
-      if (draftEpoch === startDraftEpoch && activeChatId === cId){
+      if (draftEpoch === startDraftEpoch && activeChatId === cId && !hasPostSubmitEditReads){
         if (hasStashed && stashed.chatId === cId){
           if (stashed.draftId) plainDraftIds.set(cId, stashed.draftId);
           promptEl.value = stashed.text || "";
@@ -1974,32 +2042,71 @@ async function runAssistantTurn(targetChatId, replyToMsgId, opts){
         }
         promptEl.style.height = "auto";
         renderImageStrip();
-      } else if (hasStashed){
-        // P0-6 (R10): `draftEpoch` changed (e.g. edit image read completed or user typed new text) or chat
-        // switched during Web Lock wait -> NEVER drop `stashed`! Rescue it into `recoveredDrafts` under its own
-        // `draftId` so BOTH the new input AND the preserved plain draft survive independently!
-        const rescued = stashRecoveredDraft({
-          id: stashed.draftId || nextDraftId(),
-          fromChatId: stashed.chatId || cId,
-          kind: "plain",
-          text: stashed.text,
-          images: stashed.images
-        });
-        if (rescued && stashed.draftId && plainDraftIds.get(stashed.chatId || cId) === stashed.draftId){
-          rotatePlainDraftId(stashed.chatId || cId);
+      } else {
+        if (hasStashed){
+          // P0-6 (R10): `draftEpoch` changed, post-submit image attached, or chat switched during Web Lock wait
+          // -> NEVER drop `stashed`! Rescue it into `recoveredDrafts` under its own `draftId`!
+          const rescued = stashRecoveredDraft({
+            id: stashed.draftId || nextDraftId(),
+            fromChatId: stashed.chatId || cId,
+            kind: "plain",
+            text: stashed.text,
+            images: stashed.images
+          });
+          if (rescued && stashed.draftId && plainDraftIds.get(stashed.chatId || cId) === stashed.draftId){
+            rotatePlainDraftId(stashed.chatId || cId);
+          }
+        }
+        const nextPlainId = getPlainDraftId(cId);
+        if (hasPostSubmitEditReads){
+          for (const rec of activeReads){
+            if (!rec.cancelled && rec.draftId === edSnap.draftId && rec.seq > submitReadSeq){
+              rec.ownerKind = "plain";
+              rec.chatId = cId;
+              rec.draftId = nextPlainId;
+              rec.editMsgId = null;
+            }
+          }
+        }
+        if (draftEpoch === startDraftEpoch && activeChatId === cId && hasPostSubmitEditReads){
+          // User attached a new image during lock wait without editing the already-sent prompt text -> clear sent text!
+          promptEl.value = "";
+          promptEl.style.height = "auto";
+          pendingImages = [];
+          draftChatId = cId;
+          renderImageStrip();
+        } else if (activeChatId === cId && !orphanedDraft){
+          draftChatId = (promptEl.value || pendingImages.length || hasPostSubmitEditReads) ? cId : "";
+          if (promptEl.value || pendingImages.length){
+            chatDrafts.set(cId, { text: promptEl.value, images: pendingImages.slice() });
+          }
         }
       }
     } else {
       chatDrafts.delete(cId);
-      if (submittedPlainDraftId) cancelReadsFor(r => r.draftId === submittedPlainDraftId);
-      rotatePlainDraftId(cId);
+      if (submittedPlainDraftId) cancelReadsFor(r => r.draftId === submittedPlainDraftId && r.seq <= submitReadSeq);
+      const nextPlainId = rotatePlainDraftId(cId);
+      let hasPostSubmitPlainReads = false;
+      if (submittedPlainDraftId){
+        for (const rec of activeReads){
+          if (!rec.cancelled && rec.draftId === submittedPlainDraftId && rec.seq > submitReadSeq){
+            rec.draftId = nextPlainId;
+            hasPostSubmitPlainReads = true;
+          }
+        }
+      }
       // Clear composer ONLY if user did not switch chats or modify the draft while awaiting the storage lock.
       if (draftEpoch === startDraftEpoch && activeChatId === cId){
         promptEl.value = "";
         promptEl.style.height = "auto";
         pendingImages = [];
-        draftChatId = "";
+        draftChatId = hasPostSubmitPlainReads ? cId : "";
         renderImageStrip();
+      } else if (activeChatId === cId && !orphanedDraft){
+        draftChatId = (promptEl.value || pendingImages.length || hasPostSubmitPlainReads) ? cId : "";
+        if (promptEl.value || pendingImages.length){
+          chatDrafts.set(cId, { text: promptEl.value, images: pendingImages.slice() });
+        }
       }
     }
     renderSidebar(); renderChat();
@@ -2011,8 +2118,9 @@ async function runAssistantTurn(targetChatId, replyToMsgId, opts){
     sendingPending = false;
   }
 }
+)HTML";
 
-sendBtn.onclick = sendOrStop;
+    static constexpr std::string_view kPart5b = R"HTML(sendBtn.onclick = sendOrStop;
 promptEl.addEventListener("keydown", e => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229){
     e.preventDefault();
@@ -2128,7 +2236,11 @@ window.addEventListener("storage", e => {
     const deleted = Number(deletedChats[activeStream.chatId]) > 0 || !lc;
     const epochChanged = lc && (Number(lc.editEpoch) || 0) !== activeStream.editEpoch;
     const parentMissing = lc && Boolean(activeStream.replyTo) && !lc.messages.some(m => m.id === activeStream.replyTo);
-    if (deleted || epochChanged || parentMissing) abortCtrl.abort();
+    const nonDraftStream = lc ? lc.messages.filter(m => !m.draft) : [];
+    const regenSuperseded = Boolean(activeStream.replaceMsgId) &&
+      (!lc || !nonDraftStream.length || nonDraftStream[nonDraftStream.length - 1].id !== activeStream.replaceMsgId);
+    if (regenSuperseded) activeStream.superseded = true;
+    if (deleted || epochChanged || parentMissing || regenSuperseded) abortCtrl.abort();
   }
   syncRemoteTombstones();
   if (!chats.some(c => c.id === activeChatId)){
@@ -2149,14 +2261,18 @@ setInterval(pollStatus, 4000);
 )HTML";
 
     std::string combined;
-    combined.reserve(kPart1.size() + kPart2.size() + kPart3.size() + kPart3a.size() + kPart3b.size() + kPart4.size() + kPart5.size());
+    combined.reserve(kPart1.size() + kPart2.size() + kPart3.size() + kPart3a.size() + kPart3b.size() + kPart3c.size() +
+                     kPart4.size() + kPart4b.size() + kPart5.size() + kPart5b.size());
     combined.append(kPart1);
     combined.append(kPart2);
     combined.append(kPart3);
     combined.append(kPart3a);
     combined.append(kPart3b);
+    combined.append(kPart3c);
     combined.append(kPart4);
+    combined.append(kPart4b);
     combined.append(kPart5);
+    combined.append(kPart5b);
     return combined;
   }();
   return html;

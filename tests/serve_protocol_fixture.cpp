@@ -8956,9 +8956,15 @@ void test_v040_usability_suite() {
       const fs::path d2 = r4a / "ds_indexed";
       fs::create_directories(d1, ec);
       fs::create_directories(d2, ec);
+      auto write_st_stub_r4 = [](const fs::path& p) {
+        std::ofstream sf(p, std::ios::binary);
+        const uint64_t hlen = 2;
+        sf.write(reinterpret_cast<const char*>(&hlen), 8);
+        sf.write("{}", 2);
+      };
       std::ofstream(d1 / "core.vxds", std::ios::binary) << "DS41_VXDS";
       std::ofstream(d1 / "config.json", std::ios::binary) << R"({"model_type":"qwen3_5_moe","hidden_size":2048})";
-      std::ofstream(d1 / "model.safetensors", std::ios::binary) << "QWEN_WEIGHTS";
+      write_st_stub_r4(d1 / "model.safetensors");
       std::ofstream(d1 / "tokenizer.json", std::ios::binary) << "{}";
 
       std::ofstream(d2 / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
@@ -8966,7 +8972,7 @@ void test_v040_usability_suite() {
       std::ofstream(d2 / "config.json", std::ios::binary) << R"({"model_type":"qwen3_5_moe","hidden_size":2048})";
       std::ofstream(d2 / "model.safetensors.index.json", std::ios::binary)
           << R"({"weight_map":{"embed.weight":"model-00001-of-00001.safetensors"}})";
-      std::ofstream(d2 / "model-00001-of-00001.safetensors", std::ios::binary) << "QWEN_SHARD";
+      write_st_stub_r4(d2 / "model-00001-of-00001.safetensors");
 
       std::string rid, rerr;
       check(vx::serve::remove_cached_serve_model("ds_single", rid, rerr, r4a) &&
@@ -8987,7 +8993,7 @@ void test_v040_usability_suite() {
       fs::create_directories(d3, ec);
       std::ofstream(d3 / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
       std::ofstream(d3 / "core.vxds", std::ios::binary) << "DS41_VXDS_3";
-      std::ofstream(d3 / "model.safetensors", std::ios::binary) << "STRAY_UNOWNED_ST";
+      write_st_stub_r4(d3 / "model.safetensors");
       check(vx::serve::remove_cached_serve_model("ds_manifest_stray_st", rid, rerr, r4a) &&
                 !fs::exists(d3 / "manifest.json", ec) &&
                 !fs::exists(d3 / "core.vxds", ec) &&
@@ -9239,18 +9245,24 @@ void test_v040_usability_suite() {
       fs::create_directories(d_v3, ec);
       fs::create_directories(d_qw, ec);
 
+      auto write_st_stub_r5 = [](const fs::path& p) {
+        std::ofstream sf(p, std::ios::binary);
+        const uint64_t hlen = 2;
+        sf.write(reinterpret_cast<const char*>(&hlen), 8);
+        sf.write("{}", 2);
+      };
       std::ofstream(d_v3 / "core.vxds", std::ios::binary) << "DS41_VXDS";
       std::ofstream(d_v3 / "config.json", std::ios::binary)
           << R"({"model_type":"deepseek_v3","architectures":["DeepseekV3ForCausalLM"],"hidden_size":7168})";
       std::ofstream(d_v3 / "model.safetensors.index.json", std::ios::binary)
           << R"({"weight_map":{"w":"model-00001-of-00001.safetensors"}})";
-      std::ofstream(d_v3 / "model-00001-of-00001.safetensors", std::ios::binary) << "V3_SHARD";
+      write_st_stub_r5(d_v3 / "model-00001-of-00001.safetensors");
       std::ofstream(d_v3 / "tokenizer.json", std::ios::binary) << "{}";
 
       std::ofstream(d_qw / "core.vxds", std::ios::binary) << "DS41_VXDS_2";
       std::ofstream(d_qw / "config.json", std::ios::binary)
           << R"({"model_type":"qwen3_5_moe","_name_or_path":"D:/models/ds41","hidden_size":2048})";
-      std::ofstream(d_qw / "model.safetensors", std::ios::binary) << "QWEN_ST";
+      write_st_stub_r5(d_qw / "model.safetensors");
       std::ofstream(d_qw / "tokenizer.json", std::ios::binary) << "{}";
 
       std::string rid, rerr;
@@ -9880,12 +9892,16 @@ void test_v040_usability_suite() {
             "r9-p1-3: invalid SafeTensors-index DS41 dir refuses `vx rm ds` and preserves backup/ds.gguf & ds/qwen");
       fs::remove_all(r9c, ec);
 
-      // Helper to write a minimal valid SafeTensors file (8-byte LE header len + JSON header) for R10 P1-2/P1-3 tests.
-      auto write_min_safetensors = [](const fs::path& p, const std::string& hdr_json = "{}") {
+      // Helper to write a SafeTensors file (8-byte LE header len + JSON header + optional data payload).
+      auto write_min_safetensors = [](const fs::path& p, const std::string& hdr_json = "{}", size_t data_bytes = 0) {
         std::ofstream sf(p, std::ios::binary);
         const uint64_t hlen = static_cast<uint64_t>(hdr_json.size());
         sf.write(reinterpret_cast<const char*>(&hlen), 8);
         sf.write(hdr_json.data(), static_cast<std::streamsize>(hdr_json.size()));
+        if (data_bytes > 0) {
+          const std::string payload(data_bytes, '\x11');
+          sf.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        }
       };
 
       // 15h. R10 P0-1: Missing shard #1 (only shard #2 remains) synthesizes & reserves `core-00001-of-00002` + `core`
@@ -10024,8 +10040,10 @@ void test_v040_usability_suite() {
         std::ofstream(d_sub / "config.json", std::ios::binary) << R"({"model_type":"deepseek_v41","engram_layer_ids":[2]})";
         std::ofstream(d_sub / "model.safetensors.index.json", std::ios::binary)
             << R"({"weight_map":{"embed.weight":"weights/model-00001-of-00002.safetensors","lm_head.weight":"weights/model-00002-of-00002.safetensors"}})";
-        write_min_safetensors(d_sub / "weights" / "model-00001-of-00002.safetensors", R"({"embed.weight":{"dtype":"F16"}})");
-        write_min_safetensors(d_sub / "weights" / "model-00002-of-00002.safetensors", R"({"lm_head.weight":{"dtype":"F16"}})");
+        write_min_safetensors(d_sub / "weights" / "model-00001-of-00002.safetensors",
+                              R"({"embed.weight":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})", 4);
+        write_min_safetensors(d_sub / "weights" / "model-00002-of-00002.safetensors",
+                              R"({"lm_head.weight":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})", 4);
         std::ofstream(d_sub / "notes.txt", std::ios::binary) << "KEEP_USER_NOTES";
 
         // Path traversal attempt (`../outside.safetensors`) MUST be rejected!
@@ -10054,6 +10072,179 @@ void test_v040_usability_suite() {
                   fs::exists(r10f / "outside.safetensors", ec),
               "r10-p1-3: `vx rm ds_esc` refuses path traversal and preserves outside.safetensors");
         fs::remove_all(r10f, ec);
+      }
+
+      // 15n. R11 P0-1: Shared SafeTensors shard between `ds/` and nested `ds/weights/` MUST refuse deletion in BOTH directions!
+      {
+        const fs::path r11a = fs::temp_directory_path() / "vx_codex_r11_p01_shared_st_shard";
+        fs::remove_all(r11a, ec);
+        const fs::path ds_top = r11a / "ds";
+        const fs::path ds_sub = ds_top / "weights";
+        fs::create_directories(ds_sub, ec);
+        std::ofstream(ds_top / "config.json", std::ios::binary) << R"({"model_type":"deepseek_v41","engram_layer_ids":[2]})";
+        std::ofstream(ds_top / "model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"w":"weights/shared.safetensors"}})";
+        std::ofstream(ds_sub / "config.json", std::ios::binary) << R"({"model_type":"deepseek_v41","engram_layer_ids":[2]})";
+        std::ofstream(ds_sub / "model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"w":"shared.safetensors"}})";
+        write_min_safetensors(ds_sub / "shared.safetensors",
+                              R"({"w":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}})", 16);
+        const auto l11a = vx::serve::list_cached_serve_models({}, r11a);
+        const bool has_top = std::any_of(l11a.begin(), l11a.end(), [](const auto& m) { return m.id == "ds"; });
+        const bool has_sub = std::any_of(l11a.begin(), l11a.end(), [](const auto& m) { return m.id == "ds/weights"; });
+        check(has_top && has_sub,
+              "r11-p0-1: both parent `ds` and nested `ds/weights` discovered cleanly");
+        check(!vx::serve::remove_cached_serve_model("ds", rid, rerr, r11a) &&
+                  fs::exists(ds_sub / "shared.safetensors", ec) &&
+                  fs::exists(ds_top / "config.json", ec),
+              "r11-p0-1: `vx rm ds` refuses when `ds/weights/shared.safetensors` is shared with `ds/weights`");
+        check(!vx::serve::remove_cached_serve_model("ds/weights", rid, rerr, r11a) &&
+                  fs::exists(ds_sub / "shared.safetensors", ec) &&
+                  fs::exists(ds_sub / "config.json", ec),
+              "r11-p0-1: `vx rm ds/weights` also refuses when `shared.safetensors` is shared with parent `ds`");
+        fs::remove_all(r11a, ec);
+      }
+
+      // 15o. R11 P0-2: Missing manifest-referenced single GGUF (`core.gguf`) reserves `core`/`core.gguf`/`ds/core` (protects `backup/core.gguf`)!
+      {
+        const fs::path r11b = fs::temp_directory_path() / "vx_codex_r11_p02_missing_manifest_gguf";
+        fs::remove_all(r11b, ec);
+        const fs::path ds_miss = r11b / "ds";
+        fs::create_directories(ds_miss, ec);
+        fs::create_directories(r11b / "backup", ec);
+        std::ofstream(ds_miss / "manifest.json", std::ios::binary)
+            << R"({"model_type":"deepseek_v41","core":"core.gguf"})";
+        write_synth_gguf6(ds_miss / "qwen.gguf", {{"general.architecture", "qwen35moe"}});
+        write_synth_gguf6(r11b / "backup" / "core.gguf", {{"general.architecture", "qwen35moe"}});
+        check(!vx::serve::remove_cached_serve_model("core", rid, rerr, r11b) &&
+                  !vx::serve::remove_cached_serve_model("CORE", rid, rerr, r11b) &&
+                  !vx::serve::remove_cached_serve_model("core.gguf", rid, rerr, r11b) &&
+                  !vx::serve::remove_cached_serve_model("ds/core", rid, rerr, r11b) &&
+                  fs::exists(r11b / "backup" / "core.gguf", ec),
+              "r11-p0-2: missing manifest-referenced `ds/core.gguf` blocks `vx rm core`/`core.gguf` and preserves backup/core.gguf");
+        check(vx::serve::remove_cached_serve_model("backup/core", rid, rerr, r11b) &&
+                  rid == "backup/core" && !fs::exists(r11b / "backup" / "core.gguf", ec),
+              "r11-p0-2: explicit `vx rm backup/core` succeeds cleanly");
+        fs::remove_all(r11b, ec);
+      }
+
+      // 15p. R11 P1-1: NO `config.json` + `core.vxds` + incomplete `model.safetensors.index.json` MUST be Invalid!
+      {
+        const fs::path r11c = fs::temp_directory_path() / "vx_codex_r11_p11_nocfg_broken_st";
+        fs::remove_all(r11c, ec);
+        const fs::path d11 = r11c / "ds";
+        fs::create_directories(d11, ec);
+        std::ofstream(d11 / "core.vxds", std::ios::binary) << "VXDS_NOCFG";
+        std::ofstream(d11 / "model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"embed.weight":"missing-00001-of-00001.safetensors"}})";
+        write_synth_gguf6(d11 / "qwen.gguf", {{"general.architecture", "qwen35moe"}});
+        const auto l11c = vx::serve::list_cached_serve_models({}, r11c);
+        const bool has_ds11 = std::any_of(l11c.begin(), l11c.end(), [](const auto& m) { return m.id == "ds"; });
+        const bool has_qw11 = std::any_of(l11c.begin(), l11c.end(), [](const auto& m) { return m.id == "ds/qwen"; });
+        check(!has_ds11 && has_qw11 && !vx::serve::remove_cached_serve_model("ds", rid, rerr, r11c),
+              "r11-p1-1: incomplete SafeTensors index invalidates `ds` even without config.json when core.vxds coexists");
+        fs::remove_all(r11c, ec);
+      }
+
+      // 15q. R11 P1-2: Truncated SafeTensors tensor `data_offsets` out-of-bounds rejected on single & indexed (with valid control)!
+      {
+        const fs::path r11d = fs::temp_directory_path() / "vx_codex_r11_p12_st_offsets";
+        fs::remove_all(r11d, ec);
+        const fs::path d_sgl_bad = r11d / "ds_sgl_bad";
+        const fs::path d_idx_bad = r11d / "ds_idx_bad";
+        const fs::path d_st_ok = r11d / "ds_ok";
+        fs::create_directories(d_sgl_bad, ec);
+        fs::create_directories(d_idx_bad, ec);
+        fs::create_directories(d_st_ok, ec);
+        const std::string kTensorHdr = R"({"t":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}})";
+        std::ofstream(d_sgl_bad / "config.json", std::ios::binary) << R"({"model_type":"deepseek_v41","engram_layer_ids":[2]})";
+        write_min_safetensors(d_sgl_bad / "model.safetensors", kTensorHdr, /*data_bytes=*/2);
+
+        std::ofstream(d_idx_bad / "config.json", std::ios::binary) << R"({"model_type":"deepseek_v41","engram_layer_ids":[2]})";
+        std::ofstream(d_idx_bad / "model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"t":"shard-00001-of-00001.safetensors"}})";
+        write_min_safetensors(d_idx_bad / "shard-00001-of-00001.safetensors", kTensorHdr, /*data_bytes=*/2);
+
+        std::ofstream(d_st_ok / "config.json", std::ios::binary) << R"({"model_type":"deepseek_v41","engram_layer_ids":[2]})";
+        write_min_safetensors(d_st_ok / "model.safetensors", kTensorHdr, /*data_bytes=*/16);
+
+        const auto l11d = vx::serve::list_cached_serve_models({}, r11d);
+        check(l11d.size() == 1 && l11d[0].id == "ds_ok" &&
+                  !vx::serve::remove_cached_serve_model("ds_sgl_bad", rid, rerr, r11d) &&
+                  !vx::serve::remove_cached_serve_model("ds_idx_bad", rid, rerr, r11d),
+              "r11-p1-2: SafeTensors out-of-bounds data_offsets rejected on single & indexed while full 16B shard passes");
+        fs::remove_all(r11d, ec);
+      }
+
+      // 15r. R11 P1-3: External root named `backup` with invalid `backup/ds/` MUST NOT block explicit `vx rm backup/ds` for cached `cache/backup/ds.gguf`!
+      {
+        const fs::path r11e = fs::temp_directory_path() / "vx_codex_r11_p13_ext_root_backup";
+        fs::remove_all(r11e, ec);
+        const fs::path c_dir = r11e / "cache";
+        const fs::path ext_backup = r11e / "backup";
+        fs::create_directories(c_dir / "backup", ec);
+        fs::create_directories(ext_backup / "ds", ec);
+        write_synth_gguf6(c_dir / "backup" / "ds.gguf", {{"general.architecture", "qwen35moe"}});
+        std::ofstream(ext_backup / "ds" / "config.json", std::ios::binary)
+            << R"({"model_type":"deepseek_v41","engram_layer_ids":[2]})";
+        std::ofstream(ext_backup / "ds" / "model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"w":"missing-00001-of-00001.safetensors"}})";
+        const auto l11e = vx::serve::list_cached_serve_models({ext_backup}, c_dir);
+        check(l11e.size() == 1 && l11e[0].id == "backup/ds",
+              "r11-p1-3: cached model listed cleanly as `backup/ds` alongside invalid external backup/ds/");
+        check(!vx::serve::remove_cached_serve_model("ds", rid, rerr, c_dir, {ext_backup}) &&
+                  fs::exists(c_dir / "backup" / "ds.gguf", ec),
+              "r11-p1-3: short `vx rm ds` still blocked by invalid external backup/ds/");
+        check(vx::serve::remove_cached_serve_model("backup/ds", rid, rerr, c_dir, {ext_backup}) &&
+                  rid == "backup/ds" && !fs::exists(c_dir / "backup" / "ds.gguf", ec),
+              "r11-p1-3: explicit `vx rm backup/ds` succeeds (unallocated synthetic external prefix does not shadow runnable final_id)");
+        fs::remove_all(r11e, ec);
+      }
+
+      // 15s. R11 P1-4: Manifest-less truncated single DS41 `ds/core.gguf` AND manifest-referenced Git LFS pointer `ds/core.gguf`
+      //      MUST BOTH be excluded from runnable discovery and reserved as blocked!
+      {
+        const fs::path r11f = fs::temp_directory_path() / "vx_codex_r11_p14_single_gguf_integrity";
+        fs::remove_all(r11f, ec);
+        // (a) Manifest-less truncated single DS41 GGUF
+        const fs::path c_ml = r11f / "manifestless";
+        fs::create_directories(c_ml / "ds", ec);
+        fs::create_directories(c_ml / "backup", ec);
+        write_truncated_tensor_gguf(c_ml / "ds" / "core.gguf", {{"general.architecture", "deepseek_v41"}}, {});
+        write_synth_gguf6(c_ml / "ds" / "qwen.gguf", {{"general.architecture", "qwen35moe"}});
+        write_synth_gguf6(c_ml / "backup" / "core.gguf", {{"general.architecture", "qwen35moe"}});
+        const auto l11f_a = vx::serve::list_cached_serve_models({}, c_ml);
+        const bool ml_has_q = std::any_of(l11f_a.begin(), l11f_a.end(), [](const auto& m) { return m.id == "ds/qwen"; });
+        const bool ml_has_bad = std::any_of(l11f_a.begin(), l11f_a.end(), [](const auto& m) { return m.id == "ds/core" || m.id == "ds"; });
+        check(ml_has_q && !ml_has_bad &&
+                  !vx::serve::remove_cached_serve_model("core", rid, rerr, c_ml) &&
+                  !vx::serve::remove_cached_serve_model("core.gguf", rid, rerr, c_ml) &&
+                  !vx::serve::remove_cached_serve_model("ds/core", rid, rerr, c_ml) &&
+                  fs::exists(c_ml / "backup" / "core.gguf", ec) &&
+                  vx::serve::remove_cached_serve_model("backup/core", rid, rerr, c_ml) && rid == "backup/core",
+              "r11-p1-4a: manifest-less truncated single DS41 `ds/core.gguf` excluded from listing & blocks alias deletion");
+
+        // (b) Manifest-referenced Git LFS pointer `ds/core.gguf`
+        const fs::path c_lfs = r11f / "manifest_lfs";
+        fs::create_directories(c_lfs / "ds", ec);
+        fs::create_directories(c_lfs / "backup", ec);
+        std::ofstream(c_lfs / "ds" / "manifest.json", std::ios::binary)
+            << R"({"model_type":"deepseek_v41","core":"core.gguf"})";
+        std::ofstream(c_lfs / "ds" / "core.gguf", std::ios::binary)
+            << "version https://git-lfs.github.com/spec/v1\noid sha256:abcdef0123456789\nsize 123456789\n";
+        write_synth_gguf6(c_lfs / "ds" / "qwen.gguf", {{"general.architecture", "qwen35moe"}});
+        write_synth_gguf6(c_lfs / "backup" / "core.gguf", {{"general.architecture", "qwen35moe"}});
+        const auto l11f_b = vx::serve::list_cached_serve_models({}, c_lfs);
+        const bool lfs_has_q = std::any_of(l11f_b.begin(), l11f_b.end(), [](const auto& m) { return m.id == "ds/qwen"; });
+        const bool lfs_has_bad = std::any_of(l11f_b.begin(), l11f_b.end(), [](const auto& m) { return m.id == "ds/core" || m.id == "ds"; });
+        check(lfs_has_q && !lfs_has_bad &&
+                  !vx::serve::remove_cached_serve_model("core", rid, rerr, c_lfs) &&
+                  !vx::serve::remove_cached_serve_model("core.gguf", rid, rerr, c_lfs) &&
+                  !vx::serve::remove_cached_serve_model("ds", rid, rerr, c_lfs) &&
+                  fs::exists(c_lfs / "backup" / "core.gguf", ec) &&
+                  vx::serve::remove_cached_serve_model("backup/core", rid, rerr, c_lfs) && rid == "backup/core",
+              "r11-p1-4b: manifest-referenced Git LFS pointer `ds/core.gguf` excluded from listing & blocks alias deletion");
+        fs::remove_all(r11f, ec);
       }
     }
   }
