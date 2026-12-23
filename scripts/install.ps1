@@ -93,7 +93,7 @@ function Find-AssetByName([string]$Name) {
   return $null
 }
 
-$IncompatArchRe = '(?i)(ampere|sm80|sm86|volta|sm70|turing|sm75|ada|sm89|hopper|sm90|sm121|sm_121|121a)'
+$IncompatArchRe = '(?i)(ampere|sm_?80|sm_?86|volta|sm_?70|turing|sm_?75|ada|sm_?89|hopper|sm_?90|sm_?121|121a)'
 
 $ChosenName = $Asset
 $ChosenUrl = $null

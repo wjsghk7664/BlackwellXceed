@@ -473,18 +473,25 @@ void apply_serve_bundle_discovery(Args& a) {
   if (!no_drafter && !a.has("drafter") && !drafter_env_set && !b.drafter_path.empty()) {
     a.opt["drafter"] = path_to_utf8(b.drafter_path);
   }
-  if (!no_drafter && !a.has("dflash2-dir") && !dflash2_env_set && !b.dflash_dir.empty()) {
+  // P1-3: Never auto-populate `dflash2-dir` when user explicitly specified `--drafter` or `VX_DRAFTER`!
+  if (!no_drafter && !a.has("drafter") && !drafter_env_set && !a.has("dflash2-dir") && !dflash2_env_set &&
+      !b.dflash_dir.empty()) {
     a.opt["dflash2-dir"] = path_to_utf8(b.dflash_dir);
   }
   if (!no_vision && !a.has("mmproj") && !mmproj_env_set) {
     if (!b.vision_path.empty()) {
       a.opt["mmproj"] = path_to_utf8(b.vision_path);
+      // P1-2: Distinguish auto-discovered mmproj from explicit user `--mmproj` so backend still enforces hidden-size checks.
+      a.opt["mmproj-auto"] = "1";
       a.opt.erase("no-external-mmproj");
     } else if (b.vision_external_suppressed) {
       // Incompatible external mmproj was explicitly rejected by bundle_discovery; keep embedded ViT enabled
       // while blocking backend auto-rediscovery of the rejected external file.
       a.opt["no-external-mmproj"] = "1";
+      a.opt.erase("mmproj-auto");
     }
+  } else {
+    a.opt.erase("mmproj-auto");
   }
 }
 
@@ -1864,7 +1871,10 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
                                     : (!a_serve.pos.empty()
                                            ? path_to_utf8(utf8_path(a_serve.pos[0]).stem())
                                            : (explicit_mock ? std::string("mock") : std::string("model"))));
-    if (!catalog_map.empty()) {
+    // P1-1: Pre-check startup collision ONLY for explicit `--alias`/`--model-id`.
+    // Automatic IDs (derived from GGUF `general.name`/architecture in `api_config()`) are validated after
+    // metadata resolves inside `loader_thread` against the actual `pub_id` so distinct-pub-id stems never false-fail.
+    if (a_serve.has("model-id") && !catalog_map.empty()) {
       if (auto cat_it = catalog_map.find(initial_pending_id); cat_it != catalog_map.end()) {
         if (!same_physical_model_path(initial_model_path, cat_it->second.model_path)) {
           fail("vx serve: initial model '{}' ({}) conflicts with --models-dir catalog entry '{}' ({}); pass a distinct --alias or remove the conflicting file",
@@ -2080,6 +2090,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       next_a.opt.erase("drafter");
       next_a.opt.erase("dflash2-dir");
       next_a.opt.erase("no-external-mmproj");
+      next_a.opt.erase("mmproj-auto");
       const auto& b = cat_it->second;
       const std::string new_model = path_to_utf8(b.model_path);
       next_a.opt["model-id"] = b.model_id;
@@ -2093,11 +2104,14 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       if (effective_no_vision) {
         next_a.opt["mmproj"] = "off";
         next_a.opt["no-vision"] = "1";
+        next_a.opt.erase("mmproj-auto");
       } else if (!b.vision_path.empty()) {
         next_a.opt["mmproj"] = path_to_utf8(b.vision_path);
+        next_a.opt["mmproj-auto"] = "1";
         next_a.opt.erase("no-vision");
       } else {
         next_a.opt.erase("mmproj");
+        next_a.opt.erase("mmproj-auto");
         next_a.opt.erase("no-vision");
         if (b.vision_external_suppressed) next_a.opt["no-external-mmproj"] = "1";
       }
@@ -2147,6 +2161,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       next_a.opt.erase("drafter");
       next_a.opt.erase("dflash2-dir");
       next_a.opt.erase("no-external-mmproj");
+      next_a.opt.erase("mmproj-auto");
       if (effective_no_drafter) next_a.opt["no-drafter"] = "1";
       else next_a.opt.erase("no-drafter");
       if (effective_no_vision) {
@@ -4817,16 +4832,25 @@ int cmd_export_tokenizer(const Args& a) {
 #ifndef CX_BRAND_NAME
 #define CX_BRAND_NAME "BlackwellXceed"
 #endif
-int cmd_list(const Args& a) {
+std::vector<fs::path> resolve_list_rm_extra_dirs(const Args& a, bool include_pos_dirs) {
   std::vector<fs::path> extra_dirs;
-  for (const auto& d : split_lines(a.get("models-dir", ""))) extra_dirs.push_back(utf8_path(d));
-  for (const auto& p : a.pos) extra_dirs.push_back(utf8_path(p));
-  {
-    std::error_code ec;
-    if (extra_dirs.empty() && fs::is_directory(fs::path("models"), ec)) {
-      extra_dirs.push_back(fs::path("models"));
+  for (const auto& d : split_lines(a.get("models-dir", ""))) {
+    if (!d.empty()) extra_dirs.push_back(utf8_path(d));
+  }
+  if (include_pos_dirs) {
+    for (const auto& p : a.pos) {
+      if (!p.empty()) extra_dirs.push_back(utf8_path(p));
     }
   }
+  std::error_code ec;
+  if (extra_dirs.empty() && fs::is_directory(fs::path("models"), ec)) {
+    extra_dirs.push_back(fs::path("models"));
+  }
+  return extra_dirs;
+}
+
+int cmd_list(const Args& a) {
+  const auto extra_dirs = resolve_list_rm_extra_dirs(a, /*include_pos_dirs=*/true);
   const fs::path cache_override = a.has("cache-dir") ? utf8_path(a.get("cache-dir")) : fs::path{};
   const auto items = list_cached_serve_models(extra_dirs, cache_override);
   if (a.has("json")) {
@@ -4864,15 +4888,12 @@ int cmd_list(const Args& a) {
 }
 
 int cmd_rm(const Args& a) {
-  if (a.pos.empty()) fail("usage: vx rm <model_id> [--cache-dir DIR]");
-  const fs::path cache_override = a.has("cache-dir") ? utf8_path(a.get("cache-dir")) : fs::path{};
-  std::vector<fs::path> extra_list_dirs;
-  {
-    std::error_code ec;
-    if (fs::is_directory(fs::path("models"), ec)) {
-      extra_list_dirs.push_back(fs::path("models"));
-    }
+  if (a.pos.empty() || a.pos.size() > 1) {
+    fail("usage: vx rm <model_id> [--cache-dir DIR] [--models-dir DIR] [--config FILE]");
   }
+  const fs::path cache_override = a.has("cache-dir") ? utf8_path(a.get("cache-dir")) : fs::path{};
+  // P0-1: Share the exact same external-root resolution as `cmd_list()` (including `--models-dir` and `--config models_dir`).
+  const auto extra_list_dirs = resolve_list_rm_extra_dirs(a, /*include_pos_dirs=*/false);
   std::string removed_id, err;
   if (!remove_cached_serve_model(a.pos[0], removed_id, err, cache_override, extra_list_dirs)) {
     fail("{}", err.empty() ? ("no cached model matched '" + a.pos[0] + "'") : err);

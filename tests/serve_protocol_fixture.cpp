@@ -18,6 +18,9 @@
 #include "spec/prose.h"
 #include "spec/sampler.h"
 #include "vision/vision_model.h"
+#if defined(CX_ENABLE_DS41)
+#include "ds41/vxds_format.h"
+#endif
 
 #include <httplib/httplib.h>
 #include <nlohmann/json.hpp>
@@ -6752,6 +6755,10 @@ void test_v040_usability_suite() {
                 r_ui->body.find("replaceMsgId") != std::string::npos &&
                 r_ui->body.find("canCommitRegen") != std::string::npos &&
                 r_ui->body.find("sawFinishReason") != std::string::npos &&
+                r_ui->body.find("reasoningOnlyTruncated") != std::string::npos &&
+                r_ui->body.find("sendingPending") != std::string::npos &&
+                r_ui->body.find("draftEpoch") != std::string::npos &&
+                r_ui->body.find("data-msg-id") != std::string::npos &&
                 r_ui->body.find("d.default_max_tokens > 0") != std::string::npos &&
                 r_ui->body.find("parsedMaxTok >= 1") != std::string::npos &&
                 r_ui->body.find("isChatDeleted") != std::string::npos &&
@@ -8437,10 +8444,10 @@ void test_v040_usability_suite() {
             << R"({"model_type":"dflash","hidden_size":2048,"target_layer_ids":[1,5,10,20,35]})";
         std::ofstream(d_qwen / "qwen_dflash2_hf" / "model.safetensors", std::ios::binary) << "DFLASH2_SF";
 
-        // Gemma 4 model + valid Gemma 4 HF SafeTensors DFlash dir + incompatible .vxd
+        // Gemma 4 model + valid Gemma 4 HF SafeTensors DFlash dir (exact gemma4_dflash.cu schema) + incompatible .vxd
         write_synth_gguf(d_g4 / "gemma4-26b.gguf", {{"general.architecture", "gemma4"}}, {{"gemma4.embedding_length", 2816}});
         std::ofstream(d_g4 / "gemma4_dflash_hf" / "config.json", std::ios::binary)
-            << R"({"model_type":"gemma4_dflash","hidden_size":2816,"target_layer_ids":[2,8,16,24]})";
+            << R"({"architectures":["Gemma4DFlashDraftModel"],"hidden_size":2816,"dflash_config":{"target_layer_ids":[2,8,16,24]}})";
         std::ofstream(d_g4 / "gemma4_dflash_hf" / "model.safetensors", std::ios::binary) << "G4_DFLASH_SF";
         std::ofstream(d_g4 / "wrong-mtp.vxd", std::ios::binary) << "WRONG_VXD";
 
@@ -8532,6 +8539,223 @@ void test_v040_usability_suite() {
             "r2-bonus: multi-line TOML models_dir array parses into newline-delimited roots");
 
       fs::remove_all(r2e, ec);
+    }
+  }
+
+  // 11) Codex Round 3 Comprehensive Regression Suite:
+  //    11a. P0-1: `vx rm` shares `--models-dir` & `--config` external roots with `vx list`
+  //    11b. P0-2: DS41 rm preserves co-located `mmproj-qwen.gguf`, `qwen.gguf`, `adapter_model.safetensors` & ignores non-file-ref manifest strings
+  //    11c. P0-3: `.vx_trash` creation failure triggers immediate rollback restoring all split shards intact
+  //    11d. P1-2: Auto-discovered same-family mmproj with mismatched projection_dim (2560 vs 2048) rejected by BOTH bundle_discovery & vision::discover_mmproj_path(explicit_is_auto=true)
+  //    11e. P1-3: Explicit `--drafter DFlash-B` strictly wins over sibling auto-discovered `DFlash-A`
+  //    11f. P1-4: Gemma4 (2816) rejects incompatible Qwen HF DFlash2 dir (hidden_size=2048 or missing dflash_config/architectures)
+  //    11g. P1-5: Mixed directory with VXDS (`manifest.json` + `.vxds`) + 2 non-DS41 GGUFs discovers all 3 AND resolves cleanly via ds41::resolve_deepseek_v41_paths
+  {
+    std::error_code ec;
+    auto write_synth_gguf3 = [](const fs::path& p,
+                                const std::vector<std::pair<std::string, std::string>>& str_kvs,
+                                const std::vector<std::pair<std::string, uint32_t>>& u32_kvs = {}) {
+      std::ofstream out(p, std::ios::binary);
+      auto put_u32 = [&](uint32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); };
+      auto put_u64 = [&](uint64_t v) { out.write(reinterpret_cast<const char*>(&v), 8); };
+      auto put_str = [&](const std::string& s) {
+        put_u64(static_cast<uint64_t>(s.size()));
+        if (!s.empty()) out.write(s.data(), static_cast<std::streamsize>(s.size()));
+      };
+      out.write("GGUF", 4);
+      put_u32(3);
+      put_u64(0);
+      put_u64(static_cast<uint64_t>(str_kvs.size() + u32_kvs.size()));
+      for (const auto& [k, v] : str_kvs) {
+        put_str(k);
+        put_u32(8);
+        put_str(v);
+      }
+      for (const auto& [k, v] : u32_kvs) {
+        put_str(k);
+        put_u32(4);
+        put_u32(v);
+      }
+    };
+
+    // 11a. P0-1: `vx rm m --cache-dir cache --models-dir external` (and `--config`) refuses to delete `cache/org/m.gguf`
+    {
+      const fs::path r3a = fs::temp_directory_path() / "vx_codex_r3_p01_rm_models_dir";
+      fs::remove_all(r3a, ec);
+      const fs::path cdir = r3a / "cache";
+      const fs::path edir = r3a / "external";
+      fs::create_directories(cdir / "org", ec);
+      fs::create_directories(edir, ec);
+      std::ofstream(cdir / "org" / "m.gguf", std::ios::binary) << "CACHE_ORG_M";
+      std::ofstream(edir / "m.gguf", std::ios::binary) << "EXT_M";
+      const fs::path cfg_f = r3a / "rm.toml";
+      {
+        std::ofstream cf(cfg_f, std::ios::binary);
+        std::string es = edir.string();
+        std::replace(es.begin(), es.end(), '\\', '/');
+        cf << "models_dir = \"" << es << "\"\n";
+      }
+
+      std::string cs = cdir.string(), es = edir.string(), fs_cfg = cfg_f.string();
+      std::vector<char*> av_md = {const_cast<char*>("vx"), const_cast<char*>("rm"), const_cast<char*>("m"),
+                                  const_cast<char*>("--cache-dir"), const_cast<char*>(cs.c_str()),
+                                  const_cast<char*>("--models-dir"), const_cast<char*>(es.c_str())};
+      const int rc_md = vx::serve::command("rm", static_cast<int>(av_md.size()), av_md.data(), nullptr);
+      check(rc_md != 0 && fs::exists(cdir / "org" / "m.gguf", ec) && fs::exists(edir / "m.gguf", ec),
+            "r3-p0-1: vx rm m --cache-dir cache --models-dir external refuses external match and preserves cache/org/m.gguf");
+
+      std::vector<char*> av_cfg = {const_cast<char*>("vx"), const_cast<char*>("rm"), const_cast<char*>("m"),
+                                   const_cast<char*>("--cache-dir"), const_cast<char*>(cs.c_str()),
+                                   const_cast<char*>("--config"), const_cast<char*>(fs_cfg.c_str())};
+      const int rc_cfg = vx::serve::command("rm", static_cast<int>(av_cfg.size()), av_cfg.data(), nullptr);
+      check(rc_cfg != 0 && fs::exists(cdir / "org" / "m.gguf", ec) && fs::exists(edir / "m.gguf", ec),
+            "r3-p0-1: vx rm m --config (with models_dir) refuses external match and preserves cache/org/m.gguf");
+
+      std::vector<char*> av_ok = {const_cast<char*>("vx"), const_cast<char*>("rm"), const_cast<char*>("org/m"),
+                                  const_cast<char*>("--cache-dir"), const_cast<char*>(cs.c_str()),
+                                  const_cast<char*>("--models-dir"), const_cast<char*>(es.c_str())};
+      const int rc_ok = vx::serve::command("rm", static_cast<int>(av_ok.size()), av_ok.data(), nullptr);
+      check(rc_ok == 0 && !fs::exists(cdir / "org" / "m.gguf", ec) && fs::exists(edir / "m.gguf", ec),
+            "r3-p0-1: vx rm org/m removes exact cached model while leaving external/m.gguf untouched");
+      fs::remove_all(r3a, ec);
+    }
+
+    // 11b. P0-2: DS41 delete preserves co-located `mmproj-qwen.gguf`, `qwen.gguf`, `adapter_model.safetensors`,
+    //      and ignores arbitrary non-file-ref strings in `manifest.json`!
+    {
+      const fs::path r3b = fs::temp_directory_path() / "vx_codex_r3_p02_ds41_mmproj";
+      fs::remove_all(r3b, ec);
+      const fs::path ddir = r3b / "ds";
+      fs::create_directories(ddir, ec);
+      {
+        std::ofstream(ddir / "manifest.json", std::ios::binary)
+            << R"({"model_type":"deepseek_v41","notes":"qwen.gguf","description":"mmproj-qwen.gguf","version":1})";
+        std::ofstream(ddir / "core.vxds", std::ios::binary) << "DS41_VXDS_CORE";
+        write_synth_gguf3(ddir / "qwen.gguf", {{"general.architecture", "qwen35moe"}}, {{"qwen35moe.embedding_length", 2048}});
+        write_synth_gguf3(ddir / "mmproj-qwen.gguf", {{"clip.projector_type", "qwen3vl_merger"}}, {{"clip.vision.projection_dim", 2048}});
+        std::ofstream(ddir / "adapter_model.safetensors", std::ios::binary) << "UNOWNED_ADAPTER";
+      }
+      std::string rid, rerr;
+      check(vx::serve::remove_cached_serve_model("ds", rid, rerr, r3b) &&
+                !fs::exists(ddir / "manifest.json", ec) &&
+                !fs::exists(ddir / "core.vxds", ec) &&
+                fs::exists(ddir / "qwen.gguf", ec) &&
+                fs::exists(ddir / "mmproj-qwen.gguf", ec) &&
+                fs::exists(ddir / "adapter_model.safetensors", ec),
+            "r3-p0-2: DS41 rm preserves co-located mmproj-qwen.gguf, qwen.gguf, and adapter_model.safetensors");
+      fs::remove_all(r3b, ec);
+    }
+
+    // 11c. P0-3: Regular file blocking `.vx_trash` creation forces immediate rollback (zero shards lost!)
+    {
+      const fs::path r3c = fs::temp_directory_path() / "vx_codex_r3_p03_trash_fail";
+      fs::remove_all(r3c, ec);
+      fs::create_directories(r3c / "org", ec);
+      const fs::path sh1 = r3c / "org" / "sp-00001-of-00002.gguf";
+      const fs::path sh2 = r3c / "org" / "sp-00002-of-00002.gguf";
+      std::ofstream(sh1, std::ios::binary) << "SHARD_1";
+      std::ofstream(sh2, std::ios::binary) << "SHARD_2";
+      // Regular file at `<cache_root>/.vx_trash` blocks fs::create_directories(".vx_trash")!
+      std::ofstream(r3c / ".vx_trash", std::ios::binary) << "BLOCKER";
+
+      std::string rid, rerr;
+      const bool ok_rm = vx::serve::remove_cached_serve_model("org/sp-00001-of-00002", rid, rerr, r3c);
+      check(!ok_rm && rerr.find("restored all 2 staged file(s) cleanly") != std::string::npos &&
+                fs::exists(sh1, ec) && fs::exists(sh2, ec),
+            "r3-p0-3: .vx_trash creation failure rolls back all staged shards intact instead of unlinking");
+      fs::remove_all(r3c, ec);
+    }
+
+    // 11d, 11e, 11f, 11g: P1-2 (mmproj hidden size), P1-3 (explicit drafter precedence), P1-4 (Gemma4 DFlash), P1-5 (mixed VXDS + 2 GGUFs)
+    {
+      const fs::path r3d = fs::temp_directory_path() / "vx_codex_r3_p12_15";
+      fs::remove_all(r3d, ec);
+      const fs::path d_mm = r3d / "qwen_mm_dim";
+      const fs::path d_dr = r3d / "qwen_dr_prec";
+      const fs::path d_g4_bad1 = r3d / "g4_qwen_dflash";
+      const fs::path d_g4_bad2 = r3d / "g4_wrong_dim_dflash";
+      const fs::path d_mix_vx = r3d / "mix_vxds_2gguf";
+      fs::create_directories(d_mm, ec);
+      fs::create_directories(d_dr / "DFlash-A", ec);
+      fs::create_directories(d_dr / "DFlash-B", ec);
+      fs::create_directories(d_g4_bad1 / "qwen_dflash_dir", ec);
+      fs::create_directories(d_g4_bad2 / "g4_dflash_2048", ec);
+      fs::create_directories(d_mix_vx, ec);
+
+      // P1-2: Qwen hidden=2048 + same-family Qwen mmproj with projection_dim=2560
+      write_synth_gguf3(d_mm / "qwen2048.gguf", {{"general.architecture", "qwen35moe"}}, {{"qwen35moe.embedding_length", 2048}});
+      write_synth_gguf3(d_mm / "mmproj-F16.gguf", {{"clip.projector_type", "qwen3vl_merger"}}, {{"clip.vision.projection_dim", 2560}});
+      const auto bmm = vx::serve::discover_serve_bundle(d_mm / "qwen2048.gguf");
+      check(bmm.vision_path.empty() && bmm.vision_external_suppressed,
+            "r3-p1-2: same-family Qwen mmproj with mismatched projection_dim (2560 vs 2048) rejected by bundle_discovery");
+      check(vx::vision::discover_mmproj_path((d_mm / "qwen2048.gguf").string(), (d_mm / "mmproj-F16.gguf").string(), 2048,
+                                             /*explicit_is_auto=*/true).empty(),
+            "r3-p1-2: vision::discover_mmproj_path skips mismatched auto-promoted mmproj when explicit_is_auto=true");
+      check(!vx::vision::discover_mmproj_path((d_mm / "qwen2048.gguf").string(), (d_mm / "mmproj-F16.gguf").string(), 2048,
+                                              /*explicit_is_auto=*/false).empty(),
+            "r3-p1-2: vision::discover_mmproj_path keeps explicit user --mmproj path when explicit_is_auto=false");
+
+      // P1-3: Explicit `--drafter DFlash-B` strictly wins over sibling auto-discoverable `DFlash-A`
+      write_synth_gguf3(d_dr / "qwen.gguf", {{"general.architecture", "qwen35moe"}}, {{"qwen35moe.embedding_length", 2048}});
+      std::ofstream(d_dr / "DFlash-A" / "config.json", std::ios::binary)
+          << R"({"model_type":"dflash","hidden_size":2048,"target_layer_ids":[1,5,10,20,35]})";
+      std::ofstream(d_dr / "DFlash-A" / "model.safetensors", std::ios::binary) << "A";
+      std::ofstream(d_dr / "DFlash-B" / "config.json", std::ios::binary)
+          << R"({"model_type":"dflash","hidden_size":2048,"target_layer_ids":[1,5,10,20,35]})";
+      std::ofstream(d_dr / "DFlash-B" / "model.safetensors", std::ios::binary) << "B";
+      {
+        std::string mp = (d_dr / "qwen.gguf").string();
+        std::string db = (d_dr / "DFlash-B").string();
+        std::vector<char*> av = {const_cast<char*>("vx"), const_cast<char*>("serve"), const_cast<char*>(mp.c_str()),
+                                 const_cast<char*>("--drafter"), const_cast<char*>(db.c_str())};
+        const auto opts_p13 = vx::serve::resolve_serve_bundle_opts(static_cast<int>(av.size()), av.data(), 2);
+        check(opts_p13.count("drafter") == 1 && opts_p13.at("drafter").find("DFlash-B") != std::string::npos &&
+                  opts_p13.count("dflash2-dir") == 0,
+              "r3-p1-3: explicit --drafter DFlash-B prevents auto-discovered DFlash-A from populating dflash2-dir");
+      }
+
+      // P1-4: Gemma4 (2816) rejects Qwen-style HF DFlash2 dir (missing dflash_config/architectures & hidden_size=2048)
+      write_synth_gguf3(d_g4_bad1 / "gemma4-26b.gguf", {{"general.architecture", "gemma4"}}, {{"gemma4.embedding_length", 2816}});
+      std::ofstream(d_g4_bad1 / "qwen_dflash_dir" / "config.json", std::ios::binary)
+          << R"({"model_type":"dflash","hidden_size":2048,"target_layer_ids":[1,5,10,20,35]})";
+      std::ofstream(d_g4_bad1 / "qwen_dflash_dir" / "model.safetensors", std::ios::binary) << "QW_DF";
+      const auto bg4_b1 = vx::serve::discover_serve_bundle(d_g4_bad1 / "gemma4-26b.gguf");
+      check(bg4_b1.drafter_path.empty() && bg4_b1.dflash_dir.empty(),
+            "r3-p1-4: Gemma4 rejects incompatible Qwen HF DFlash2 dir (model_type=dflash, hidden_size=2048)");
+
+      write_synth_gguf3(d_g4_bad2 / "gemma4-26b.gguf", {{"general.architecture", "gemma4"}}, {{"gemma4.embedding_length", 2816}});
+      std::ofstream(d_g4_bad2 / "g4_dflash_2048" / "config.json", std::ios::binary)
+          << R"({"architectures":["Gemma4DFlashDraftModel"],"hidden_size":2048,"dflash_config":{"target_layer_ids":[2,8,16,24]}})";
+      std::ofstream(d_g4_bad2 / "g4_dflash_2048" / "model.safetensors", std::ios::binary) << "G4_WRONG_DIM";
+      const auto bg4_b2 = vx::serve::discover_serve_bundle(d_g4_bad2 / "gemma4-26b.gguf");
+      check(bg4_b2.drafter_path.empty() && bg4_b2.dflash_dir.empty(),
+            "r3-p1-4: Gemma4 rejects HF DFlash dir with mismatched hidden_size (2048 vs 2816)");
+
+      // P1-5: Mixed directory with VXDS (`manifest.json` + `.vxds`) + 2 independent non-DS41 GGUFs discovers all 3 AND loads VXDS cleanly!
+      std::ofstream(d_mix_vx / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
+      std::ofstream(d_mix_vx / "core-00001-of-00001.vxds", std::ios::binary) << "DS41_VXDS";
+      write_synth_gguf3(d_mix_vx / "qwen-a.gguf", {{"general.architecture", "qwen35moe"}});
+      write_synth_gguf3(d_mix_vx / "qwen-b.gguf", {{"general.architecture", "qwen35moe"}});
+      const auto sc_vx = vx::serve::scan_serve_models_dir(d_mix_vx);
+      auto has_vx = [&](std::string_view id) {
+        return std::any_of(sc_vx.begin(), sc_vx.end(), [&](const auto& b) { return b.model_id == id; });
+      };
+      check(sc_vx.size() == 3 && has_vx("mix_vxds_2gguf") && has_vx("qwen-a") && has_vx("qwen-b"),
+            "r3-p1-5: mixed VXDS + 2 non-DS41 GGUFs directory discovers all 3 models");
+#if defined(CX_ENABLE_DS41)
+      {
+        vx::ds41::ResolvedDs41Paths rp;
+        std::string rerr;
+        const vx::ds41::ResolveDs41Options core_only{/*discover_dspark=*/false, /*discover_engram=*/false,
+                                                     /*discover_vision=*/false};
+        check(vx::ds41::is_deepseek_v41_model_path(d_mix_vx) &&
+                  vx::ds41::resolve_deepseek_v41_paths(d_mix_vx, &rp, &rerr, core_only) &&
+                  rp.format == vx::ds41::SourceFormat::Vxds &&
+                  rp.core_paths.size() == 1 && rp.core_paths[0].filename() == "core-00001-of-00001.vxds",
+              "r3-p1-5: ds41::resolve_deepseek_v41_paths loads VXDS cleanly in mixed dir with 2 non-DS41 GGUFs");
+      }
+#endif
+      fs::remove_all(r3d, ec);
     }
   }
 }

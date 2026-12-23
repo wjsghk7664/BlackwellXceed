@@ -26,6 +26,9 @@
 
 #include "gguf/gguf.h"
 #include "platform/platform.h"
+#if defined(CX_ENABLE_DS41)
+#include "ds41/vxds_format.h"
+#endif
 
 #ifndef CX_BRAND_NAME
 #define CX_BRAND_NAME "BlackwellXceed"
@@ -291,6 +294,61 @@ std::string peek_gguf_kv_string(const fs::path& p, std::string_view key, bool* o
   return {};
 }
 
+int peek_gguf_hidden_size(const fs::path& p, const std::string& arch_hint) {
+  if (!ends_with_ci(vx::platform::path_to_utf8(p.filename()), ".gguf")) return 0;
+  try {
+    const auto sh = vx::gguf::read_shard(p, 0);
+    std::string arch = arch_hint;
+    for (const auto& [kk, vv] : sh.kv) {
+      if (kk == "general.architecture" && vv.type == vx::gguf::ValueType::STRING && !vv.s.empty()) {
+        arch = to_lower_ascii(vv.s);
+        break;
+      }
+    }
+    const std::string exact_key = arch.empty() ? std::string() : (arch + ".embedding_length");
+    int fallback_embd = 0;
+    for (const auto& [kk, vv] : sh.kv) {
+      if (!vv.is_int()) continue;
+      if (!exact_key.empty() && kk == exact_key) {
+        const int64_t v = vv.as_int();
+        if (v > 0 && v < 1000000) return static_cast<int>(v);
+      }
+      if (kk.ends_with(".embedding_length") && kk.rfind("clip.", 0) != 0 && kk.rfind("vision.", 0) != 0 &&
+          kk.find("_vision.") == std::string::npos) {
+        const int64_t v = vv.as_int();
+        if (v > 0 && v < 1000000) fallback_embd = static_cast<int>(v);
+      }
+    }
+    return fallback_embd;
+  } catch (const std::exception&) {
+  }
+  return 0;
+}
+
+int peek_mmproj_projection_dim(const vx::gguf::Shard& sh) {
+  auto find_int = [&](std::string_view key) -> int {
+    for (const auto& [kk, vv] : sh.kv) {
+      if (kk == key && vv.is_int()) {
+        const int64_t v = vv.as_int();
+        if (v > 0 && v < 1000000) return static_cast<int>(v);
+      }
+    }
+    return 0;
+  };
+  if (int v = find_int("gemma4_vision.text_hidden_size"); v > 0) return v;
+  if (int v = find_int("clip.vision.text_hidden_size"); v > 0) return v;
+  if (int v = find_int("clip.vision.projection_dim"); v > 0) return v;
+  if (int v = find_int("clip.projection_dim"); v > 0) return v;
+  if (int v = find_int("vision.projection_dim"); v > 0) return v;
+  for (const auto& t : sh.tensors) {
+    if ((t.name == "mm.projection.weight" || t.name == "mm.input_projection.weight" || t.name == "mm.2.weight") &&
+        t.shape.size() >= 2 && t.shape[1] > 0 && t.shape[1] < 1000000) {
+      return static_cast<int>(t.shape[1]);
+    }
+  }
+  return 0;
+}
+
 std::string detect_main_model_arch_hint(const fs::path& main_model) {
   bool valid_gguf = false;
   const std::string arch = peek_gguf_kv_string(main_model, "general.architecture", &valid_gguf);
@@ -361,6 +419,12 @@ bool is_vision_compatible_with_main(const fs::path& main_model,
       }
     }
     if (!has_clip_or_vis && !proj_arch.empty() && proj_arch != "clip") return false;
+    // P1-2: Verify projection dimension matches target text model hidden size (prevents attaching e.g. 2560 mmproj to 2048 Qwen).
+    const int main_hidden = peek_gguf_hidden_size(main_model, main_arch);
+    const int proj_dim = peek_mmproj_projection_dim(sh);
+    if (main_hidden > 0 && proj_dim > 0 && proj_dim != main_hidden) {
+      return false;
+    }
     const std::string sig = proj_type + " " + proj_name + " " + mm_name;
     if (main_arch.find("qwen") != std::string::npos) {
       const bool looks_other =
@@ -403,27 +467,92 @@ bool is_drafter_compatible_with_main(const fs::path& main_model,
     // Mistral 5 uses embedded MTP, not external Qwen .vxd or HF DFlash dirs.
     if (ends_with_ci(dr_name, ".vxd") || is_hf_dflash) return false;
   }
+  const int main_hidden = peek_gguf_hidden_size(main_model, main_arch);
   if (main_arch.find("gemma") != std::string::npos) {
     // Gemma 4 supports DFlash GGUF and HF SafeTensors DFlash dirs (gemma4_engine.cu:744-768), NOT Qwen .vxd.
     if (ends_with_ci(dr_name, ".vxd")) return false;
     if (is_hf_dflash) {
-      const std::string cfg = to_lower_ascii(read_small_text_prefix(drafter_path / "config.json", 16384));
-      if (!cfg.empty() && cfg.find("gemma") == std::string::npos &&
-          (cfg.find("qwen") != std::string::npos || cfg.find("llama") != std::string::npos ||
-           cfg.find("mistral") != std::string::npos || cfg.find("deepseek") != std::string::npos)) {
+      // P1-4: Mirror gemma4_dflash.cu `is_dflash_safetensors_dir()` + `parse_spec_from_json_file()` + `n_embd` check!
+      std::error_code gec;
+      if (!fs::is_regular_file(drafter_path / "config.json", gec) ||
+          !fs::is_regular_file(drafter_path / "model.safetensors", gec)) {
+        return false;
+      }
+      const std::string raw = read_small_text_prefix(drafter_path / "config.json", 65536);
+      if (raw.empty()) return false;
+      const std::string cfg_lo = to_lower_ascii(raw);
+      if (cfg_lo.find("gemma") == std::string::npos &&
+          (cfg_lo.find("qwen") != std::string::npos || cfg_lo.find("llama") != std::string::npos ||
+           cfg_lo.find("mistral") != std::string::npos || cfg_lo.find("deepseek") != std::string::npos)) {
+        return false;
+      }
+      try {
+        const auto j = nlohmann::json::parse(raw);
+        if (!j.is_object()) return false;
+        const nlohmann::json* df_cfg =
+            (j.contains("dflash_config") && j["dflash_config"].is_object()) ? &j["dflash_config"] : nullptr;
+        bool has_g4_marker = false;
+        if (df_cfg && df_cfg->contains("target_layer_ids") && (*df_cfg)["target_layer_ids"].is_array() &&
+            !(*df_cfg)["target_layer_ids"].empty()) {
+          has_g4_marker = true;
+        }
+        if (!has_g4_marker && j.contains("architectures") && j["architectures"].is_array()) {
+          for (const auto& a : j["architectures"]) {
+            if (a.is_string() && a.get<std::string>().find("DFlash") != std::string::npos) {
+              has_g4_marker = true;
+              break;
+            }
+          }
+        }
+        if (!has_g4_marker) return false;
+        const nlohmann::json* tids = nullptr;
+        if (df_cfg && df_cfg->contains("target_layer_ids") && (*df_cfg)["target_layer_ids"].is_array()) {
+          tids = &(*df_cfg)["target_layer_ids"];
+        } else if (j.contains("target_layer_ids") && j["target_layer_ids"].is_array()) {
+          tids = &j["target_layer_ids"];
+        }
+        if (!tids || tids->empty()) return false;
+        for (const auto& v : *tids) {
+          if (!v.is_number_integer()) return false;
+        }
+        int df_hidden = 2816;
+        if (df_cfg && df_cfg->contains("hidden_size") && (*df_cfg)["hidden_size"].is_number_integer()) {
+          df_hidden = (*df_cfg)["hidden_size"].get<int>();
+        } else if (j.contains("hidden_size") && j["hidden_size"].is_number_integer()) {
+          df_hidden = j["hidden_size"].get<int>();
+        }
+        if (main_hidden > 0 && df_hidden != main_hidden) return false;
+      } catch (const std::exception&) {
         return false;
       }
     }
     return true;
   }
   if (is_hf_dflash) {
-    const std::string cfg = to_lower_ascii(read_small_text_prefix(drafter_path / "config.json", 16384));
+    const std::string raw = read_small_text_prefix(drafter_path / "config.json", 65536);
+    const std::string cfg = to_lower_ascii(raw);
     if (!cfg.empty() && !main_arch.empty()) {
       if (main_arch.find("qwen") != std::string::npos &&
           cfg.find("qwen") == std::string::npos &&
           (cfg.find("llama") != std::string::npos || cfg.find("mistral") != std::string::npos ||
            cfg.find("gemma") != std::string::npos || cfg.find("deepseek") != std::string::npos)) {
         return false;
+      }
+    }
+    if (main_hidden > 0 && !raw.empty()) {
+      try {
+        const auto j = nlohmann::json::parse(raw);
+        if (j.is_object()) {
+          int df_hidden = 0;
+          if (j.contains("dflash_config") && j["dflash_config"].is_object() &&
+              j["dflash_config"].contains("hidden_size") && j["dflash_config"]["hidden_size"].is_number_integer()) {
+            df_hidden = j["dflash_config"]["hidden_size"].get<int>();
+          } else if (j.contains("hidden_size") && j["hidden_size"].is_number_integer()) {
+            df_hidden = j["hidden_size"].get<int>();
+          }
+          if (df_hidden > 0 && df_hidden != main_hidden) return false;
+        }
+      } catch (const std::exception&) {
       }
     }
   }
@@ -579,24 +708,45 @@ std::vector<fs::path> collect_ds41_owned_files(const fs::path& dir,
     }
   };
 
-  auto extract_json_file_refs = [&](const fs::path& jp) {
+  // P0-2: Only extract filenames from explicit DS41 manifest file-reference fields (NEVER arbitrary strings
+  // like `notes`, `description`, `comment`, or `model_type`!).
+  auto extract_ds41_manifest_file_refs = [&](const fs::path& jp) {
     const std::string raw = read_small_text_prefix(jp, 4 * 1024 * 1024);
     if (raw.empty()) return;
+    static const std::set<std::string> kFileRefKeys = {
+        "file", "files", "filename", "filenames", "path", "paths",
+        "shard", "shards", "core", "core_path", "core_paths", "core_shards",
+        "weights", "weight_files", "weight_map",
+        "dspark", "dspark_path", "dspark_file",
+        "engram", "engram_path", "engram_file",
+        "vision", "vision_path", "vision_file",
+        "tokenizer", "tokenizer_path", "tokenizer_file"};
     try {
       const auto j = nlohmann::json::parse(raw);
-      auto walk = [&](const nlohmann::json& node, auto&& self) -> void {
+      auto walk = [&](const nlohmann::json& node, bool in_file_ref, auto&& self) -> void {
         if (node.is_string()) {
-          mark_if_present(node.get<std::string>());
+          if (in_file_ref) mark_if_present(node.get<std::string>());
         } else if (node.is_array()) {
-          for (const auto& el : node) self(el, self);
+          for (const auto& el : node) self(el, in_file_ref, self);
         } else if (node.is_object()) {
           for (const auto& [k, v] : node.items()) {
-            (void)k;
-            self(v, self);
+            const std::string kl = to_lower_ascii(k);
+            const bool key_is_ref = (kFileRefKeys.count(kl) > 0);
+            if (kl == "weight_map" && v.is_object()) {
+              for (const auto& [wk, wv] : v.items()) {
+                (void)wk;
+                if (wv.is_string()) mark_if_present(wv.get<std::string>());
+              }
+            } else if (key_is_ref) {
+              self(v, true, self);
+            } else if (in_file_ref && v.is_object()) {
+              // Inside e.g. `shards: [{ "path": "core-001.vxds", "sha256": "..." }]`, only nested file-ref keys count.
+              self(v, false, self);
+            }
           }
         }
       };
-      walk(j, walk);
+      walk(j, false, walk);
     } catch (const std::exception&) {
     }
   };
@@ -605,13 +755,13 @@ std::vector<fs::path> collect_ds41_owned_files(const fs::path& dir,
   const bool has_ds_cfg = dir_has_ds41_config_json(dir);
   if (fs::is_regular_file(dir / "ds41_manifest.json", ec)) {
     owned.insert("ds41_manifest.json");
-    extract_json_file_refs(dir / "ds41_manifest.json");
+    extract_ds41_manifest_file_refs(dir / "ds41_manifest.json");
   }
   if (fs::is_regular_file(dir / "manifest.json", ec)) {
     const std::string man = read_small_text_prefix(dir / "manifest.json", 65536);
     if (contains_ci(man, "deepseek_v41")) {
       owned.insert("manifest.json");
-      extract_json_file_refs(dir / "manifest.json");
+      extract_ds41_manifest_file_refs(dir / "manifest.json");
     }
   }
 
@@ -634,28 +784,60 @@ std::vector<fs::path> collect_ds41_owned_files(const fs::path& dir,
   }
 
   // Exclusive VXDS binary shards + verified deepseek_v41 GGUFs (never unreferenced unrelated `.gguf` like `qwen.gguf`).
-  bool has_ds_core = !owned.empty();
   for (const auto& fn : dir_files_exact) {
     const std::string lo = to_lower_ascii(fn);
     if (ends_with_ci(lo, ".vxds") || ends_with_ci(lo, ".vxengram") || ends_with_ci(lo, ".vxvis")) {
       owned.insert(fn);
-      has_ds_core = true;
     } else if (ends_with_ci(lo, ".gguf")) {
       const fs::path fp = dir / vx::platform::utf8_path(fn);
       if (is_ds41_core_gguf_file(fp)) {
         owned.insert(fn);
-        has_ds_core = true;
       }
     }
   }
-  if (has_ds_core) {
-    for (const auto& fn : dir_files_exact) {
-      if (is_ds41_aux_gguf_filename(fn)) owned.insert(fn);
+
+  const bool mixed_models = dir_has_non_ds41_models(dir, enforce_canon_root);
+#if defined(CX_ENABLE_DS41)
+  // P0-2: Only claim auxiliary sidecar files explicitly selected by the actual DS41 checkpoint resolver
+  // (NEVER blindly sweep `*mmproj*`/`*vision*`/`*engram*`/`*dspark*` GGUFs like co-located `mmproj-qwen.gguf`!).
+  {
+    vx::ds41::ResolvedDs41Paths rp;
+    const vx::ds41::ResolveDs41Options ropts{/*discover_dspark=*/true, /*discover_engram=*/true, /*discover_vision=*/true};
+    if (vx::ds41::resolve_deepseek_v41_paths(dir, &rp, nullptr, ropts)) {
+      auto maybe_claim_resolved = [&](const fs::path& cand, bool is_sidecar) {
+        if (cand.empty()) return;
+        std::error_code rec;
+        if (!fs::is_regular_file(cand, rec) || rec) return;
+        const fs::path cpar = strip_trailing_separators(cand.parent_path());
+        const fs::path ndir = strip_trailing_separators(dir);
+        if (cpar != ndir && !(fs::equivalent(cpar, ndir, rec) && !rec)) return;
+        const std::string fn = vx::platform::path_to_utf8(cand.filename());
+        if (is_sidecar && mixed_models && ends_with_ci(fn, ".gguf")) {
+          // In mixed directories, preserve any GGUF sidecar that doesn't unambiguously carry a DS41 arch/prefix
+          // or looks like another model family (e.g. mmproj-qwen.gguf).
+          const std::string lo = to_lower_ascii(fn);
+          if (lo.find("qwen") != std::string::npos || lo.find("gemma") != std::string::npos ||
+              lo.find("mistral") != std::string::npos || lo.find("llama") != std::string::npos) {
+            return;
+          }
+          const std::string arch = peek_gguf_kv_string(cand, "general.architecture");
+          const bool ds_arch = (arch.rfind("deepseek_v41", 0) == 0 || arch.rfind("dspark", 0) == 0 ||
+                                arch.rfind("ds41", 0) == 0);
+          const bool ds_name = (lo.find("ds41") != std::string::npos || lo.find("deepseek") != std::string::npos ||
+                                lo.find("dspark") != std::string::npos || lo.find("engram") != std::string::npos);
+          if (!ds_arch && !ds_name) return;
+        }
+        mark_if_present(fn);
+      };
+      for (const auto& cp : rp.core_paths) maybe_claim_resolved(cp, /*is_sidecar=*/false);
+      maybe_claim_resolved(rp.dspark_path, /*is_sidecar=*/true);
+      maybe_claim_resolved(rp.engram_path, /*is_sidecar=*/true);
+      maybe_claim_resolved(rp.vision_path, /*is_sidecar=*/true);
     }
   }
+#endif
 
   if (has_ds_cfg) owned.insert("config.json");
-  const bool mixed_models = dir_has_non_ds41_models(dir, enforce_canon_root);
   if (!mixed_models) {
     static const char* kSharedMeta[] = {
         "tokenizer.json", "tokenizer_config.json", "tokenizer.model",
@@ -1260,20 +1442,27 @@ bool transactional_delete_files_in_root(const std::vector<std::filesystem::path>
   // Phase 2: Atomic logical commit — move the complete staging bundle as ONE directory into
   // `<canon_cache_root>/.vx_trash/<tag>` (ignored by all model scanners so zero broken shards can ever
   // appear in active cache directories even if physical unlink fails!).
+  // P0-3: If `.vx_trash` cannot be created or verified as a directory, IMMEDIATELY roll back staged files
+  // and return failure — NEVER fall through to physical unlink without a committed logical delete!
   const fs::path trash_root = canon_cache_root / ".vx_trash";
   std::error_code tec;
   fs::create_directories(trash_root, tec);
-  fs::path committed_dir = stage_dir;
-  if (!tec) {
-    const fs::path trash_bundle = trash_root / tag;
-    std::error_code cmec;
-    do_rename(stage_dir, trash_bundle, cmec);
-    if (!cmec) {
-      committed_dir = trash_bundle;
-    } else {
-      return rollback_staged("failed committing logical delete for '" + label + "' (" + cmec.message() + ")");
-    }
+  if (tec) {
+    return rollback_staged("failed creating trash directory '" + vx::platform::path_to_utf8(trash_root) +
+                           "' for '" + label + "' (" + tec.message() + ")");
   }
+  std::error_code tiec;
+  if (!fs::is_directory(trash_root, tiec) || tiec) {
+    return rollback_staged("trash path '" + vx::platform::path_to_utf8(trash_root) +
+                           "' is not a directory for '" + label + "'");
+  }
+  const fs::path trash_bundle = trash_root / tag;
+  std::error_code cmec;
+  do_rename(stage_dir, trash_bundle, cmec);
+  if (cmec) {
+    return rollback_staged("failed committing logical delete for '" + label + "' (" + cmec.message() + ")");
+  }
+  const fs::path committed_dir = trash_bundle;
 
   // Phase 3: Physical cleanup of the logically-deleted bundle in `committed_dir`.
   size_t deleted_cnt = 0;

@@ -697,7 +697,19 @@ bool resolve_core_gguf_shards(const std::filesystem::path& norm_input,
     }
     const bool has_st = std::filesystem::is_regular_file(norm_dir / "model.safetensors.index.json", ec) ||
                         std::filesystem::is_regular_file(norm_dir / "model.safetensors", ec);
-    if (!any_ds41 && has_st) return true;
+    bool has_vxds = false;
+    if (!any_ds41 && !has_st) {
+      std::error_code vec;
+      for (const auto& vent : std::filesystem::directory_iterator(norm_dir, vec)) {
+        if (!vent.is_regular_file(vec)) continue;
+        const std::string vfn = to_lower_ascii(vent.path().filename().string());
+        if (ends_with(vfn, ".vxds") && vfn.find("dspark") == std::string::npos) {
+          has_vxds = true;
+          break;
+        }
+      }
+    }
+    if (!any_ds41 && (has_st || has_vxds)) return true;
 
     std::string list;
     for (const auto& kv : groups) {

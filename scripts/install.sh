@@ -117,7 +117,7 @@ resolve_asset_url() {
   fi
 }
 
-INCOMPAT_ARCH_RE='(ampere|sm80|sm86|volta|sm70|turing|sm75|ada|sm89|hopper|sm90)'
+INCOMPAT_ARCH_RE='(ampere|sm_?80|sm_?86|volta|sm_?70|turing|sm_?75|ada|sm_?89|hopper|sm_?90)'
 
 ASSET=""
 ASSET_URL=""

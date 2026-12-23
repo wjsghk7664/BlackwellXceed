@@ -434,8 +434,10 @@ class GpuBackend final : public Backend {
                                    (!explicit_draft_opt.has_value() || *explicit_draft_opt != 0);
     // Route Qwen HF DFlash2 directories (`dflash2-dir` from bundle discovery or an explicit HF directory
     // passed via `--drafter`) to the DFlash2 bridge instead of GGUF/MTP `open_drafter()`.
+    // P1-3: Explicit `--drafter` (whether an HF DFlash2 dir or a `.vxd`/GGUF MTP) ALWAYS takes precedence over
+    // any auto-discovered `dflash2-dir`!
     bool drafter_opt_is_dflash2_dir = false;
-    std::string discovered_d2_dir = draft_enabled_opt ? get(o, "dflash2-dir", "") : std::string();
+    std::string explicit_d2_dir;
     if (draft_enabled_opt && o.count("drafter") > 0) {
       const std::string dr_raw = get(o, "drafter", "");
       if (!dr_raw.empty() && dr_raw != "@embedded" && dr_raw != "embedded") {
@@ -443,9 +445,18 @@ class GpuBackend final : public Backend {
         const std::filesystem::path dp = utf8_path(dr_raw);
         if (std::filesystem::is_directory(dp, ec) && std::filesystem::is_regular_file(dp / "config.json", ec)) {
           drafter_opt_is_dflash2_dir = true;
-          if (discovered_d2_dir.empty()) discovered_d2_dir = dr_raw;
+          explicit_d2_dir = dr_raw;
         }
       }
+    }
+    const bool has_explicit_non_d2_drafter =
+        draft_enabled_opt &&
+        ((o.count("drafter") > 0 && !drafter_opt_is_dflash2_dir) ||
+         (!o.count("drafter") && env_drafter_early && !env_drafter_early->empty() && !is_off_opt(*env_drafter_early)));
+    std::string discovered_d2_dir;
+    if (draft_enabled_opt) {
+      if (!explicit_d2_dir.empty()) discovered_d2_dir = explicit_d2_dir;
+      else if (!has_explicit_non_d2_drafter) discovered_d2_dir = get(o, "dflash2-dir", "");
     }
     runtime_dflash2_dir_ = discovered_d2_dir;
     spec::dflash2::set_runtime_model_dir(runtime_dflash2_dir_);
@@ -1834,10 +1845,11 @@ class GpuBackend final : public Backend {
       }
       const bool vis_disabled = (o.count("no-vision") > 0) || is_vis_off(explicit_mmproj_res);
       const bool skip_ext_mmproj_res = explicit_mmproj_res.empty() && (o.count("no-external-mmproj") > 0);
+      const bool mmproj_is_auto_res = (o.count("mmproj-auto") > 0);
       if (!vis_disabled) {
         const std::string mpath_res = !mf.shards().empty() ? platform::path_to_utf8(mf.shards().front().path) : std::string();
         const std::string mm_res =
-            skip_ext_mmproj_res ? std::string() : vision::discover_mmproj_path(mpath_res, explicit_mmproj_res, mb.hp.n_embd);
+            skip_ext_mmproj_res ? std::string() : vision::discover_mmproj_path(mpath_res, explicit_mmproj_res, mb.hp.n_embd, mmproj_is_auto_res);
         if (!mm_res.empty() || vision::has_vision_tensors(mf)) {
           const uint64_t ref_vram = has_multi_stages ? min_stage_eff_vram : eff_vram;
           const uint64_t cap_b = (ref_vram > 0) ? std::min<uint64_t>(384ULL << 20, ref_vram / 8ULL) : (256ULL << 20);
@@ -2371,11 +2383,12 @@ class GpuBackend final : public Backend {
       }
       const std::string model_path_str = !mf.shards().empty() ? platform::path_to_utf8(mf.shards().front().path) : std::string();
       const bool skip_ext_mmproj = explicit_mmproj.empty() && (o.count("no-external-mmproj") > 0);
+      const bool mmproj_is_auto = (o.count("mmproj-auto") > 0);
       if ((o.count("no-vision") > 0) || is_vis_off(explicit_mmproj)) {
         // explicitly disabled (disables both external mmproj auto-discovery and embedded ViT tensors)
       } else {
         const std::string mm_path =
-            skip_ext_mmproj ? std::string() : vision::discover_mmproj_path(model_path_str, explicit_mmproj, mb.hp.n_embd);
+            skip_ext_mmproj ? std::string() : vision::discover_mmproj_path(model_path_str, explicit_mmproj, mb.hp.n_embd, mmproj_is_auto);
         if (!mm_path.empty()) {
           vision_enc_ = vision::VisionEncoder::load_file(mm_path, mb.hp.n_embd);
         } else if (vision::has_vision_tensors(mf)) {

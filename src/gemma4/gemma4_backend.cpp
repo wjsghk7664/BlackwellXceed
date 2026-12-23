@@ -482,13 +482,14 @@ class Gemma4GpuBackend final : public serve::Backend {
       const bool mm_disabled = flag_on(o, "no-vision") ||
                                (mm_lo == "0" || mm_lo == "off" || mm_lo == "none" || mm_lo == "false");
       const bool skip_ext_mm = explicit_mm.empty() && flag_on(o, "no-external-mmproj");
+      const bool mm_is_auto = flag_on(o, "mmproj-auto");
       if (!mm_disabled) {
 #ifdef VX_HAVE_CUDA
         vision::init_cuda_vision_backend();
 #endif
         const std::string model_p = mf.shards().empty() ? std::string{} : platform::path_to_utf8(mf.shards().front().path);
         const std::string mm_path =
-            skip_ext_mm ? std::string{} : vision::discover_mmproj_path(model_p, explicit_mm, mb.hp.n_embd);
+            skip_ext_mm ? std::string{} : vision::discover_mmproj_path(model_p, explicit_mm, mb.hp.n_embd, mm_is_auto);
         if (!mm_path.empty()) {
           vision_ = vision::VisionEncoder::load_file(mm_path, mb.hp.n_embd);
         } else if (vision::has_vision_tensors(mf)) {
