@@ -1,0 +1,399 @@
+#pragma once
+// Shared DeepSeek-V4.1 ("deepseek_v41") auxiliary sidecar selection helpers used by BOTH
+// `src/ds41/vxds_format.cpp` (loader) and `src/serve/bundle_discovery.cpp` (discovery & safe deletion),
+// active identically in BOTH `CX_ENABLE_DS41=ON` and `CX_ENABLE_DS41=OFF` builds!
+// Zero CUDA or heavy runtime dependencies — pure C++20 std::filesystem + std::string.
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace vx::ds41::sidecar {
+
+enum class CoreFormatKind {
+  Vxds,
+  VtqGguf,
+  Any,
+};
+
+inline std::string to_lower_ascii(std::string s) {
+  for (char& c : s) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  }
+  return s;
+}
+
+inline bool ends_with(const std::string& s, const std::string& suf) {
+  return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+}
+
+inline bool starts_with(const std::string& s, const std::string& pre) {
+  return s.size() >= pre.size() && s.compare(0, pre.size(), pre) == 0;
+}
+
+inline bool is_sidecar_gguf_filename(const std::string& fn_lower) {
+  return fn_lower.find("dspark") != std::string::npos ||
+         fn_lower.find("engram") != std::string::npos ||
+         fn_lower.find("vision") != std::string::npos ||
+         fn_lower.find("mmproj") != std::string::npos;
+}
+
+struct GgufSplitName {
+  std::string stem;        // prefix before "-NNNNN-of-MMMMM.gguf"
+  std::string stem_lower;  // ASCII lowercased stem
+  uint32_t shard_no_1 = 0; // 1-based NNNNN
+  uint32_t shard_cnt = 0;  // total MMMMM >= 1
+};
+
+inline bool parse_gguf_split_filename(const std::string& filename, GgufSplitName* out) {
+  if (filename.size() <= 5) return false;
+  const std::string lower = to_lower_ascii(filename);
+  if (!ends_with(lower, ".gguf")) return false;
+  const std::string base = filename.substr(0, filename.size() - 5);
+  const std::string base_lower = lower.substr(0, lower.size() - 5);
+  const size_t of_pos = base_lower.rfind("-of-");
+  if (of_pos == std::string::npos || of_pos < 2) return false;
+
+  const std::string cnt_str = base_lower.substr(of_pos + 4);
+  if (cnt_str.empty() || cnt_str.size() > 9) return false;
+  uint64_t cnt_v = 0;
+  for (char c : cnt_str) {
+    if (c < '0' || c > '9') return false;
+    cnt_v = cnt_v * 10 + static_cast<uint64_t>(c - '0');
+  }
+  if (cnt_v == 0 || cnt_v > 100000) return false;
+
+  const size_t dash_pos = base_lower.rfind('-', of_pos - 1);
+  if (dash_pos == std::string::npos || dash_pos == 0) return false;
+  const std::string idx_str = base_lower.substr(dash_pos + 1, of_pos - (dash_pos + 1));
+  if (idx_str.empty() || idx_str.size() > 9) return false;
+  uint64_t idx_v = 0;
+  for (char c : idx_str) {
+    if (c < '0' || c > '9') return false;
+    idx_v = idx_v * 10 + static_cast<uint64_t>(c - '0');
+  }
+  if (idx_v == 0 || idx_v > cnt_v) return false;
+
+  if (out) {
+    out->stem = base.substr(0, dash_pos);
+    out->stem_lower = base_lower.substr(0, dash_pos);
+    out->shard_no_1 = static_cast<uint32_t>(idx_v);
+    out->shard_cnt = static_cast<uint32_t>(cnt_v);
+  }
+  return true;
+}
+
+// Extract normalized core model stem (stripping optional `-NNNNN-of-MMMMM` split suffix).
+inline std::string core_stem_lower_from_path(const std::filesystem::path& core_file) {
+  const std::string fn = core_file.filename().string();
+  GgufSplitName sp{};
+  if (parse_gguf_split_filename(fn, &sp)) {
+    return sp.stem_lower;
+  }
+  return to_lower_ascii(core_file.stem().string());
+}
+
+// True if sidecar filename (without extension, lowercase) matches `stem_lower`
+// either identically (`A.vxengram` for `A.vxds`) or on a delimiter boundary (`<stem>-...`, `<stem>_...`, `<stem>....`).
+inline bool sidecar_matches_stem_exact_or_delim(const std::string& cand_stem_lower,
+                                                const std::string& stem_lower) {
+  if (stem_lower.empty() || cand_stem_lower.size() < stem_lower.size()) return false;
+  if (cand_stem_lower.size() == stem_lower.size()) return cand_stem_lower == stem_lower;
+  if (!starts_with(cand_stem_lower, stem_lower)) return false;
+  const char sep = cand_stem_lower[stem_lower.size()];
+  return sep == '-' || sep == '_' || sep == '.';
+}
+
+inline bool paths_refer_to_same_file(const std::filesystem::path& a, const std::filesystem::path& b) {
+  std::error_code ec;
+  const bool eq = std::filesystem::equivalent(a, b, ec);
+  if (!ec) return eq;
+  return a.lexically_normal() == b.lexically_normal();
+}
+
+// Collect all other core model stems in `dir` for `fmt` (excluding only files referring to `own_core_paths`).
+inline std::vector<std::string> collect_other_core_stems_lower(
+    const std::filesystem::path& dir,
+    const std::vector<std::filesystem::path>& own_core_paths,
+    CoreFormatKind fmt) {
+  std::vector<std::string> stems;
+  std::error_code ec;
+  if (dir.empty() || !std::filesystem::is_directory(dir, ec)) return stems;
+  auto is_own_file = [&](const std::filesystem::path& p) {
+    for (const auto& own_p : own_core_paths) {
+      if (paths_refer_to_same_file(p, own_p)) return true;
+    }
+    return false;
+  };
+  for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
+    if (!ent.is_regular_file(ec)) continue;
+    const auto p = ent.path();
+    const std::string fn = to_lower_ascii(p.filename().string());
+    bool is_core = false;
+    if (fmt == CoreFormatKind::VtqGguf) {
+      is_core = ends_with(fn, ".gguf") && !is_sidecar_gguf_filename(fn);
+    } else if (fmt == CoreFormatKind::Vxds) {
+      is_core = ends_with(fn, ".vxds") && fn.find("dspark") == std::string::npos;
+    } else {
+      is_core = (ends_with(fn, ".gguf") && !is_sidecar_gguf_filename(fn)) ||
+                (ends_with(fn, ".vxds") && fn.find("dspark") == std::string::npos);
+    }
+    if (!is_core || is_own_file(p)) continue;
+    const std::string st = core_stem_lower_from_path(p);
+    if (!st.empty()) stems.push_back(st);
+  }
+  std::sort(stems.begin(), stems.end());
+  stems.erase(std::unique(stems.begin(), stems.end()), stems.end());
+  return stems;
+}
+
+// Longest-prefix owner classification matching `vxds_format.cpp` loader rules 1:1.
+// If `ambiguous_cands_out` is non-null, populates the competing candidate paths on ambiguity.
+inline bool pick_unambiguous_sidecar(const std::vector<std::filesystem::path>& hits,
+                                     const std::vector<std::string>& own_core_stems_lower,
+                                     const std::vector<std::string>& other_core_stems_lower,
+                                     const char* role_label,
+                                     const std::filesystem::path& dir,
+                                     std::filesystem::path* out_path,
+                                     std::string* err,
+                                     std::vector<std::filesystem::path>* ambiguous_cands_out = nullptr) {
+  out_path->clear();
+  if (hits.empty()) return true;
+  std::vector<std::filesystem::path> sorted = hits;
+  std::sort(sorted.begin(), sorted.end());
+
+  std::vector<std::filesystem::path> exact_owned;
+  std::vector<std::filesystem::path> prefix_owned;
+  std::vector<std::filesystem::path> shared_unowned;
+
+  for (const auto& p : sorted) {
+    const std::string cstem = to_lower_ascii(p.stem().string());
+    bool matches_self = false;
+    bool exact_self = false;
+    size_t best_self_len = 0;
+    for (const auto& sst : own_core_stems_lower) {
+      if (sidecar_matches_stem_exact_or_delim(cstem, sst)) {
+        matches_self = true;
+        if (cstem == sst) exact_self = true;
+        if (sst.size() > best_self_len) best_self_len = sst.size();
+      }
+    }
+
+    size_t best_other_len = 0;
+    for (const auto& ost : other_core_stems_lower) {
+      if (sidecar_matches_stem_exact_or_delim(cstem, ost) && ost.size() > best_other_len) {
+        best_other_len = ost.size();
+      }
+    }
+
+    if (matches_self && best_self_len > best_other_len) {
+      if (exact_self) exact_owned.push_back(p);
+      else prefix_owned.push_back(p);
+    } else if (best_other_len > 0) {
+      continue;
+    } else {
+      shared_unowned.push_back(p);
+    }
+  }
+
+  auto fail_ambiguous = [&](const std::vector<std::filesystem::path>& cands, const char* kind_msg) -> bool {
+    if (ambiguous_cands_out) {
+      ambiguous_cands_out->insert(ambiguous_cands_out->end(), cands.begin(), cands.end());
+    }
+    if (err) {
+      std::string core_label;
+      for (size_t i = 0; i < own_core_stems_lower.size(); ++i) {
+        if (i > 0) core_label += ", ";
+        core_label += own_core_stems_lower[i];
+      }
+      *err = std::string("Ambiguous ") + role_label + " sidecar (" + kind_msg + ") for core '" +
+             core_label + "' in '" + dir.string() + "': (";
+      for (size_t i = 0; i < cands.size(); ++i) {
+        if (i > 0) *err += ", ";
+        *err += cands[i].filename().string();
+      }
+      *err += ")";
+    }
+    return false;
+  };
+
+  if (exact_owned.size() == 1) {
+    *out_path = exact_owned.front();
+    return true;
+  }
+  if (exact_owned.size() > 1) return fail_ambiguous(exact_owned, "multiple exact stem matches");
+
+  if (prefix_owned.size() == 1) {
+    *out_path = prefix_owned.front();
+    return true;
+  }
+  if (prefix_owned.size() > 1) return fail_ambiguous(prefix_owned, "multiple core-matching files");
+
+  if (shared_unowned.size() == 1) {
+    *out_path = shared_unowned.front();
+    return true;
+  }
+  if (shared_unowned.size() > 1) return fail_ambiguous(shared_unowned, "multiple shared candidates");
+
+  return true;
+}
+
+inline std::filesystem::path strip_trailing_separators(const std::filesystem::path& p) {
+  std::filesystem::path out = p;
+  while (!out.has_filename() && out.has_parent_path() && out.parent_path() != out) {
+    out = out.parent_path();
+  }
+  return out;
+}
+
+inline bool find_sidecar_gguf(const std::filesystem::path& raw_dir,
+                              const std::vector<const char*>& needles_lower,
+                              const std::vector<std::filesystem::path>& own_core_paths,
+                              const std::vector<std::string>& own_core_stems_lower,
+                              const std::vector<std::string>& other_core_stems_lower,
+                              const char* role_label,
+                              std::filesystem::path* out_path,
+                              std::string* err,
+                              std::vector<std::filesystem::path>* ambiguous_cands_out = nullptr) {
+  out_path->clear();
+  const std::filesystem::path dir = strip_trailing_separators(raw_dir);
+  std::error_code ec;
+  auto collect_dir = [&](const std::filesystem::path& d) -> std::vector<std::filesystem::path> {
+    std::vector<std::filesystem::path> hits;
+    if (d.empty() || !std::filesystem::is_directory(d, ec)) return hits;
+    for (const auto& ent : std::filesystem::directory_iterator(d, ec)) {
+      if (!ent.is_regular_file(ec)) continue;
+      const auto p = ent.path();
+      const std::string fn = to_lower_ascii(p.filename().string());
+      if (!ends_with(fn, ".gguf")) continue;
+      for (const char* needle : needles_lower) {
+        if (fn.find(needle) != std::string::npos) {
+          hits.push_back(p);
+          break;
+        }
+      }
+    }
+    return hits;
+  };
+
+  if (auto local_hits = collect_dir(dir); !local_hits.empty()) {
+    if (!pick_unambiguous_sidecar(local_hits, own_core_stems_lower, other_core_stems_lower,
+                                  role_label, dir, out_path, err, ambiguous_cands_out)) {
+      return false;
+    }
+    if (!out_path->empty()) return true;
+  }
+
+  const auto parent = dir.parent_path();
+  if (!parent.empty() && parent != dir && std::filesystem::is_directory(parent, ec)) {
+    std::vector<std::filesystem::path> shared_dirs;
+    for (const auto& ent : std::filesystem::directory_iterator(parent, ec)) {
+      if (!ent.is_directory(ec)) continue;
+      if (paths_refer_to_same_file(ent.path(), dir)) continue;
+      const std::string dn = to_lower_ascii(ent.path().filename().string());
+      if (dn.find("deepseek") != std::string::npos && dn.find("shared") != std::string::npos) {
+        shared_dirs.push_back(ent.path());
+      }
+    }
+    std::sort(shared_dirs.begin(), shared_dirs.end());
+    std::vector<std::filesystem::path> shared_hits;
+    std::vector<std::string> shared_other = other_core_stems_lower;
+    for (const auto& sd : shared_dirs) {
+      auto h = collect_dir(sd);
+      shared_hits.insert(shared_hits.end(), h.begin(), h.end());
+      auto sd_other = collect_other_core_stems_lower(sd, own_core_paths, CoreFormatKind::VtqGguf);
+      shared_other.insert(shared_other.end(), sd_other.begin(), sd_other.end());
+    }
+    if (!shared_hits.empty()) {
+      std::sort(shared_other.begin(), shared_other.end());
+      shared_other.erase(std::unique(shared_other.begin(), shared_other.end()), shared_other.end());
+      return pick_unambiguous_sidecar(shared_hits, own_core_stems_lower, shared_other,
+                                      role_label, parent, out_path, err, ambiguous_cands_out);
+    }
+  }
+  return true;
+}
+
+// Per-role independent auxiliary resolution for deletion ownership & shared-reference checks (R13 P0-4/P0-5/P0-6/P1-2).
+// Ambiguity in one optional role (e.g. Vision) NEVER discards valid resolved references for another role (e.g. Engram)!
+struct IndependentAuxResolution {
+  std::filesystem::path dspark_path;
+  std::filesystem::path engram_path;
+  std::filesystem::path vision_path;
+  std::vector<std::filesystem::path> ambiguous_refs;
+};
+
+inline IndependentAuxResolution resolve_aux_roles_independent(
+    const std::filesystem::path& raw_dir,
+    const std::vector<std::filesystem::path>& own_core_paths,
+    CoreFormatKind fmt) {
+  IndependentAuxResolution res;
+  const std::filesystem::path dir = strip_trailing_separators(raw_dir);
+  if (dir.empty() || own_core_paths.empty()) return res;
+  std::error_code ec;
+  if (!std::filesystem::is_directory(dir, ec) || ec) return res;
+
+  std::filesystem::path explicit_engram_override;
+  if (const char* ep = std::getenv("VXDS_ENGRAM_PATH"); ep && *ep) {
+    const std::filesystem::path p(ep);
+    if (std::filesystem::is_regular_file(p, ec) && !ec) explicit_engram_override = p;
+  }
+
+  if (fmt == CoreFormatKind::Vxds) {
+    std::vector<std::filesystem::path> engram_hits, vision_hits, dspark_hits;
+    for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
+      if (!ent.is_regular_file(ec)) continue;
+      const auto p = ent.path();
+      const std::string fn = to_lower_ascii(p.filename().string());
+      if (ends_with(fn, ".vxengram")) engram_hits.push_back(p);
+      else if (ends_with(fn, ".vxvis")) vision_hits.push_back(p);
+      else if (ends_with(fn, ".vxds") && fn.find("dspark") != std::string::npos) {
+        bool is_own = false;
+        for (const auto& op : own_core_paths) {
+          if (paths_refer_to_same_file(p, op)) { is_own = true; break; }
+        }
+        if (!is_own) dspark_hits.push_back(p);
+      }
+    }
+    std::vector<std::string> own_cores;
+    own_cores.reserve(own_core_paths.size());
+    for (const auto& vc : own_core_paths) {
+      const std::string st = core_stem_lower_from_path(vc);
+      if (!st.empty()) own_cores.push_back(st);
+    }
+    std::sort(own_cores.begin(), own_cores.end());
+    own_cores.erase(std::unique(own_cores.begin(), own_cores.end()), own_cores.end());
+    const auto other_cores = collect_other_core_stems_lower(dir, own_core_paths, CoreFormatKind::Vxds);
+    if (!explicit_engram_override.empty()) {
+      res.engram_path = explicit_engram_override;
+    } else {
+      (void)pick_unambiguous_sidecar(engram_hits, own_cores, other_cores, "Engram", dir,
+                                     &res.engram_path, nullptr, &res.ambiguous_refs);
+    }
+    (void)pick_unambiguous_sidecar(vision_hits, own_cores, other_cores, "Vision", dir,
+                                   &res.vision_path, nullptr, &res.ambiguous_refs);
+    (void)pick_unambiguous_sidecar(dspark_hits, own_cores, other_cores, "DSpark", dir,
+                                   &res.dspark_path, nullptr, &res.ambiguous_refs);
+    return res;
+  }
+
+  // VtqGguf: exact same per-core local + sibling `DeepSeek-Shared` selection as `vxds_format.cpp:1202-1216`,
+  // invoked per role independently!
+  const std::vector<std::string> own_cores = {core_stem_lower_from_path(own_core_paths.front())};
+  const auto other_cores = collect_other_core_stems_lower(dir, own_core_paths, CoreFormatKind::VtqGguf);
+  (void)find_sidecar_gguf(dir, {"dspark"}, own_core_paths, own_cores, other_cores, "DSpark",
+                          &res.dspark_path, nullptr, &res.ambiguous_refs);
+  if (!explicit_engram_override.empty()) {
+    res.engram_path = explicit_engram_override;
+  } else {
+    (void)find_sidecar_gguf(dir, {"engram"}, own_core_paths, own_cores, other_cores, "Engram",
+                            &res.engram_path, nullptr, &res.ambiguous_refs);
+  }
+  (void)find_sidecar_gguf(dir, {"vision", "mmproj"}, own_core_paths, own_cores, other_cores, "Vision",
+                          &res.vision_path, nullptr, &res.ambiguous_refs);
+  return res;
+}
+
+}  // namespace vx::ds41::sidecar

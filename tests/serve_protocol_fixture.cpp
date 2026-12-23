@@ -10459,6 +10459,275 @@ void test_v040_usability_suite() {
               "r12-p1-4: unsupported SafeTensors dtype F8_E5M2 rejected while supported F8_E4M3 passes");
         fs::remove_all(r12g, ec);
       }
+
+      // 16a. R13 P0-1: Case-different GGUF/FITQ stem collision (`M.gguf` LFS pointer + `m.fitq` valid)!
+      {
+        const fs::path r13a = fs::temp_directory_path() / "vx_codex_r13_p01_case_lfs_fitq";
+        fs::remove_all(r13a, ec);
+        fs::create_directories(r13a, ec);
+        std::ofstream(r13a / "M.gguf", std::ios::binary)
+            << "version https://git-lfs.github.com/spec/v1\noid sha256:abcdef0123456789\nsize 12345\n";
+        std::ofstream(r13a / "m.fitq", std::ios::binary) << "VALID_FITQ_MODEL";
+        const auto l13a = vx::serve::list_cached_serve_models({}, r13a);
+#if defined(_WIN32)
+        check(l13a.size() == 1 && l13a[0].id == "m.fitq",
+              "r13-p0-1: Windows M.gguf (LFS) + m.fitq disambiguates m.fitq (never bare `m`)");
+        check(!vx::serve::remove_cached_serve_model("m", rid, rerr, r13a) &&
+                  !vx::serve::remove_cached_serve_model("M", rid, rerr, r13a) &&
+                  fs::exists(r13a / "m.fitq", ec),
+              "r13-p0-1: Windows `vx rm m`/`M` refuses when blocked M.gguf shares case-insensitive stem with m.fitq");
+        check(vx::serve::remove_cached_serve_model("m.fitq", rid, rerr, r13a) &&
+                  rid == "m.fitq" && !fs::exists(r13a / "m.fitq", ec) && fs::exists(r13a / "M.gguf", ec),
+              "r13-p0-1: explicit `vx rm m.fitq` succeeds cleanly while preserving M.gguf");
+#else
+        check(l13a.size() == 1 && !l13a[0].id.empty(),
+              "r13-p0-1: POSIX M.gguf (LFS) + m.fitq lists cleanly");
+#endif
+        fs::remove_all(r13a, ec);
+      }
+
+      // 16b. R13 P0-2: Missing manifest subpath `weights/core.gguf` MUST protect `ds/weights/core` (disambiguating `ds/weights/core.fitq`)
+      //      AND preserve `ds/core` + `core` protection!
+      {
+        const fs::path r13b = fs::temp_directory_path() / "vx_codex_r13_p02_manifest_subpath_fitq";
+        fs::remove_all(r13b, ec);
+        const fs::path ds_b = r13b / "ds";
+        fs::create_directories(ds_b / "weights", ec);
+        fs::create_directories(r13b / "backup", ec);
+        std::ofstream(ds_b / "manifest.json", std::ios::binary)
+            << R"({"model_type":"deepseek_v41","core":"weights/core.gguf"})";
+        std::ofstream(ds_b / "weights" / "core.fitq", std::ios::binary) << "VALID_SUB_FITQ";
+        write_synth_gguf6(r13b / "backup" / "core.gguf", {{"general.architecture", "qwen35moe"}});
+        const auto l13b = vx::serve::list_cached_serve_models({}, r13b);
+        const bool has_fitq_disamb = std::any_of(l13b.begin(), l13b.end(), [](const auto& m) {
+          return m.id == "ds/weights/core.fitq";
+        });
+        const bool has_bare_sub = std::any_of(l13b.begin(), l13b.end(), [](const auto& m) {
+          return m.id == "ds/weights/core";
+        });
+        check(has_fitq_disamb && !has_bare_sub,
+              "r13-p0-2: missing manifest subpath `weights/core.gguf` disambiguates `ds/weights/core.fitq` in vx list");
+        check(!vx::serve::remove_cached_serve_model("ds/weights/core", rid, rerr, r13b) &&
+                  !vx::serve::remove_cached_serve_model("ds/core", rid, rerr, r13b) &&
+                  !vx::serve::remove_cached_serve_model("core", rid, rerr, r13b) &&
+                  fs::exists(ds_b / "weights" / "core.fitq", ec) &&
+                  fs::exists(r13b / "backup" / "core.gguf", ec),
+              "r13-p0-2: `vx rm ds/weights/core`, `ds/core`, and `core` ALL refuse when manifest weights/core.gguf is missing");
+        check(vx::serve::remove_cached_serve_model("ds/weights/core.fitq", rid, rerr, r13b) &&
+                  rid == "ds/weights/core.fitq" && !fs::exists(ds_b / "weights" / "core.fitq", ec) &&
+                  vx::serve::remove_cached_serve_model("backup/core", rid, rerr, r13b) &&
+                  rid == "backup/core" && !fs::exists(r13b / "backup" / "core.gguf", ec),
+              "r13-p0-2: explicit `vx rm ds/weights/core.fitq` and `vx rm backup/core` both succeed cleanly");
+        fs::remove_all(r13b, ec);
+      }
+
+      // 16c. R13 P0-3: SafeTensors index internal symlink/junction reference protects shared shard, and escaping link fails closed!
+      {
+        const fs::path r13c = fs::temp_directory_path() / "vx_codex_r13_p03_st_internal_link";
+        fs::remove_all(r13c, ec);
+        const fs::path cache_c = r13c / "cache";
+        const fs::path ds_c = cache_c / "ds";
+        const fs::path w_c = ds_c / "weights";
+        const fs::path ext_c = r13c / "outside";
+        fs::create_directories(w_c, ec);
+        fs::create_directories(ext_c, ec);
+        std::ofstream(w_c / "config.json", std::ios::binary) << R"({"model_type":"deepseek_v41","engram_layer_ids":[2]})";
+        std::ofstream(w_c / "model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"w":"shared.safetensors"}})";
+        write_min_safetensors(w_c / "shared.safetensors",
+                              R"({"w":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}})", 16);
+        write_min_safetensors(ext_c / "secret.safetensors",
+                              R"({"w":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}})", 16);
+        const fs::path alias_link = ds_c / "alias_weights";
+        const fs::path esc_link = ds_c / "escape_weights";
+        bool link_ok = false;
+#if defined(_WIN32)
+        {
+          const std::string c1 = "cmd /C mklink /J \"" + alias_link.string() + "\" \"" + w_c.string() + "\" >NUL 2>&1";
+          const std::string c2 = "cmd /C mklink /J \"" + esc_link.string() + "\" \"" + ext_c.string() + "\" >NUL 2>&1";
+          link_ok = (std::system(c1.c_str()) == 0) && (std::system(c2.c_str()) == 0);
+        }
+#else
+        {
+          std::error_code le1, le2;
+          fs::create_directory_symlink(w_c, alias_link, le1);
+          fs::create_directory_symlink(ext_c, esc_link, le2);
+          link_ok = !le1 && !le2;
+        }
+#endif
+        check(link_ok, "r13-p0-3: created internal & external directory junctions/symlinks for SafeTensors index test");
+        if (link_ok) {
+          // Case (1): Parent index references `alias_weights/shared.safetensors` (in-bundle link to `ds/weights/shared.safetensors`)!
+          std::ofstream(ds_c / "model.safetensors.index.json", std::ios::binary)
+              << R"({"weight_map":{"w":"alias_weights/shared.safetensors"}})";
+          check(!vx::serve::remove_cached_serve_model("ds/weights", rid, rerr, cache_c) &&
+                    fs::exists(w_c / "shared.safetensors", ec),
+                "r13-p0-3a: `vx rm ds/weights` refuses when parent index references shared.safetensors via internal link");
+          // Case (2): Parent index references escaping link `escape_weights/secret.safetensors` -> fail-closed refusal!
+          std::ofstream(ds_c / "model.safetensors.index.json", std::ios::binary)
+              << R"({"weight_map":{"w":"escape_weights/secret.safetensors"}})";
+          check(!vx::serve::remove_cached_serve_model("ds/weights", rid, rerr, cache_c) &&
+                    fs::exists(w_c / "shared.safetensors", ec) &&
+                    fs::exists(ext_c / "secret.safetensors", ec),
+                "r13-p0-3b: `vx rm ds/weights` fails closed when parent index references escaping symlink/junction");
+        }
+        fs::remove(alias_link, ec);
+        fs::remove(esc_link, ec);
+        fs::remove_all(r13c, ec);
+      }
+
+      // 16d. R13 P0-4: Standalone multi-GGUF dir `Models/{A.gguf, A-Engram.gguf, B.gguf}` protects sibling `DeepSeek-Shared`
+      //      in BOTH `CX_ENABLE_DS41=ON` and `OFF` builds!
+      {
+        const fs::path r13d = fs::temp_directory_path() / "vx_codex_r13_p04_multi_gguf_shared_engram";
+        fs::remove_all(r13d, ec);
+        const fs::path mod_d = r13d / "Models";
+        const fs::path sh_d = r13d / "DeepSeek-Shared";
+        fs::create_directories(mod_d, ec);
+        fs::create_directories(sh_d, ec);
+        write_synth_gguf6(mod_d / "A.gguf", {{"general.architecture", "deepseek_v41"}});
+        write_synth_gguf6(mod_d / "A-Engram.gguf", {{"general.architecture", "deepseek_v41_engram"}});
+        write_synth_gguf6(mod_d / "B.gguf", {{"general.architecture", "deepseek_v41"}});
+        std::ofstream(sh_d / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
+        write_synth_gguf6(sh_d / "C.gguf", {{"general.architecture", "deepseek_v41"}});
+        write_synth_gguf6(sh_d / "VX-DeepSeek-V4.1-Engram.gguf", {{"general.architecture", "deepseek_v41_engram"}});
+        check(!vx::serve::remove_cached_serve_model("DeepSeek-Shared", rid, rerr, r13d) &&
+                  fs::exists(sh_d / "VX-DeepSeek-V4.1-Engram.gguf", ec) &&
+                  fs::exists(sh_d / "C.gguf", ec),
+              "r13-p0-4: `vx rm DeepSeek-Shared` refuses because standalone Models/B.gguf skips A-Engram.gguf and uses shared Engram");
+        check(vx::serve::remove_cached_serve_model("Models/B", rid, rerr, r13d) &&
+                  vx::serve::remove_cached_serve_model("DeepSeek-Shared", rid, rerr, r13d) &&
+                  !fs::exists(sh_d / "VX-DeepSeek-V4.1-Engram.gguf", ec),
+              "r13-p0-4: after removing Models/B (leaving only Models/A using local A-Engram), `vx rm DeepSeek-Shared` succeeds");
+        fs::remove_all(r13d, ec);
+      }
+
+      // 16e. R13 P0-5: Ambiguous optional Vision sidecars (`mmproj-one.gguf`, `mmproj-two.gguf`) in `ModelB` MUST NOT
+      //      discard `ModelB`'s valid shared Engram reference in `DeepSeek-Shared`!
+      {
+        const fs::path r13e = fs::temp_directory_path() / "vx_codex_r13_p05_ambig_vision_keeps_engram";
+        fs::remove_all(r13e, ec);
+        const fs::path sh_e = r13e / "DeepSeek-Shared";
+        const fs::path mb_e = r13e / "ModelB";
+        fs::create_directories(sh_e, ec);
+        fs::create_directories(mb_e, ec);
+        std::ofstream(sh_e / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
+        write_synth_gguf6(sh_e / "A.gguf", {{"general.architecture", "deepseek_v41"}});
+        write_synth_gguf6(sh_e / "VX-DeepSeek-V4.1-Engram.gguf", {{"general.architecture", "deepseek_v41_engram"}});
+        std::ofstream(mb_e / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
+        write_synth_gguf6(mb_e / "B.gguf", {{"general.architecture", "deepseek_v41"}});
+        write_synth_gguf6(mb_e / "mmproj-one.gguf", {{"general.architecture", "clip"}});
+        write_synth_gguf6(mb_e / "mmproj-two.gguf", {{"general.architecture", "clip"}});
+        check(!vx::serve::remove_cached_serve_model("DeepSeek-Shared", rid, rerr, r13e) &&
+                  fs::exists(sh_e / "VX-DeepSeek-V4.1-Engram.gguf", ec),
+              "r13-p0-5: Vision ambiguity in ModelB does not discard shared Engram protection for DeepSeek-Shared");
+        fs::remove_all(r13e, ec);
+      }
+
+      // 16f. R13 P0-6: `ds/core.vxds` + unrelated `ds/B-Engram.gguf` (`deepseek_v41_engram`) MUST preserve `B-Engram.gguf`
+      //      in BOTH `CX_ENABLE_DS41=ON` and `OFF` builds!
+      {
+        const fs::path r13f = fs::temp_directory_path() / "vx_codex_r13_p06_vxds_preserves_engram_gguf";
+        fs::remove_all(r13f, ec);
+        const fs::path ds_f = r13f / "ds";
+        fs::create_directories(ds_f, ec);
+        std::ofstream(ds_f / "core.vxds", std::ios::binary) << "VXDS_CORE_DATA";
+        write_synth_gguf6(ds_f / "B-Engram.gguf", {{"general.architecture", "deepseek_v41_engram"}});
+        check(vx::serve::remove_cached_serve_model("ds", rid, rerr, r13f) &&
+                  rid == "ds" &&
+                  !fs::exists(ds_f / "core.vxds", ec) &&
+                  fs::exists(ds_f / "B-Engram.gguf", ec),
+              "r13-p0-6: `vx rm ds` on VXDS core deletes core.vxds and preserves unrelated B-Engram.gguf (ON & OFF)");
+        fs::remove_all(r13f, ec);
+      }
+
+      // 16g. R13 P1-1: Disjoint parent index (`weights/model.safetensors`) + child index (`child.safetensors`) MUST allow `vx rm ds`!
+      {
+        const fs::path r13g = fs::temp_directory_path() / "vx_codex_r13_p11_disjoint_model_st";
+        fs::remove_all(r13g, ec);
+        const fs::path d_top = r13g / "ds";
+        const fs::path d_sub = d_top / "weights";
+        fs::create_directories(d_sub, ec);
+        std::ofstream(d_top / "config.json", std::ios::binary) << R"({"model_type":"deepseek_v41","engram_layer_ids":[2]})";
+        std::ofstream(d_top / "model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"p":"weights/model.safetensors"}})";
+        write_min_safetensors(d_sub / "model.safetensors",
+                              R"({"p":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}})", 16);
+        std::ofstream(d_sub / "config.json", std::ios::binary) << R"({"model_type":"deepseek_v41","engram_layer_ids":[2]})";
+        std::ofstream(d_sub / "model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"c":"child.safetensors"}})";
+        write_min_safetensors(d_sub / "child.safetensors",
+                              R"({"c":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}})", 16);
+        check(vx::serve::remove_cached_serve_model("ds", rid, rerr, r13g) &&
+                  rid == "ds" &&
+                  !fs::exists(d_top / "config.json", ec) &&
+                  !fs::exists(d_sub / "model.safetensors", ec) &&
+                  fs::exists(d_sub / "config.json", ec) &&
+                  fs::exists(d_sub / "model.safetensors.index.json", ec) &&
+                  fs::exists(d_sub / "child.safetensors", ec),
+              "r13-p1-1: `vx rm ds` succeeds when child index selects only child.safetensors (not falsely claiming weights/model.safetensors)");
+        fs::remove_all(r13g, ec);
+      }
+
+      // 16h. R13 P1-2: Another core's dedicated Engram (`DeepSeek-Shared/C-Engram.gguf` owned by `C.gguf`) MUST NOT falsely
+      //      block `vx rm DeepSeek-Shared` when `Other/B.gguf` exists!
+      {
+        const fs::path r13h = fs::temp_directory_path() / "vx_codex_r13_p12_dedicated_engram_not_shared";
+        fs::remove_all(r13h, ec);
+        const fs::path sh_h = r13h / "DeepSeek-Shared";
+        const fs::path oth_h = r13h / "Other";
+        fs::create_directories(sh_h, ec);
+        fs::create_directories(oth_h, ec);
+        std::ofstream(sh_h / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
+        write_synth_gguf6(sh_h / "C.gguf", {{"general.architecture", "deepseek_v41"}});
+        write_synth_gguf6(sh_h / "C-Engram.gguf", {{"general.architecture", "deepseek_v41_engram"}});
+        write_synth_gguf6(oth_h / "B.gguf", {{"general.architecture", "deepseek_v41"}});
+        check(vx::serve::remove_cached_serve_model("DeepSeek-Shared", rid, rerr, r13h) &&
+                  rid == "DeepSeek-Shared" &&
+                  !fs::exists(sh_h / "C.gguf", ec) &&
+                  !fs::exists(sh_h / "C-Engram.gguf", ec) &&
+                  fs::exists(oth_h / "B.gguf", ec),
+              "r13-p1-2: C-dedicated C-Engram.gguf in DeepSeek-Shared is excluded for Other/B.gguf so `vx rm DeepSeek-Shared` succeeds");
+        fs::remove_all(r13h, ec);
+      }
+
+      // 16i. R13 P1-3: UTF-8 BOM-prefixed Qwen `config.json` + valid Qwen `model.safetensors` + `core.vxds` MUST select VXDS
+      //      in BOTH loader AND discovery and preserve Qwen files on `vx rm ds`!
+      {
+        const fs::path r13i = fs::temp_directory_path() / "vx_codex_r13_p13_utf8_bom_qwen_cfg";
+        fs::remove_all(r13i, ec);
+        const fs::path d_bom = r13i / "ds";
+        fs::create_directories(d_bom, ec);
+        std::ofstream(d_bom / "core.vxds", std::ios::binary) << "VXDS_BOM_CORE";
+        {
+          std::ofstream cfg_f(d_bom / "config.json", std::ios::binary);
+          const unsigned char bom[3] = {0xEF, 0xBB, 0xBF};
+          cfg_f.write(reinterpret_cast<const char*>(bom), 3);
+          cfg_f << R"({"model_type":"qwen3_5_moe","architectures":["Qwen3_5MoeForCausalLM"],"hidden_size":2048})";
+        }
+        write_min_safetensors(d_bom / "model.safetensors",
+                              R"({"t":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}})", 16);
+#if defined(CX_ENABLE_DS41)
+        {
+          vx::ds41::ResolvedDs41Paths rp_bom;
+          std::string bom_err;
+          const vx::ds41::ResolveDs41Options core_only{false, false, false};
+          check(vx::ds41::resolve_deepseek_v41_paths(d_bom, &rp_bom, &bom_err, core_only) &&
+                    rp_bom.format == vx::ds41::SourceFormat::Vxds &&
+                    rp_bom.core_paths.size() == 1 &&
+                    rp_bom.core_paths[0].filename() == "core.vxds",
+                "r13-p1-3: ds41 loader skips UTF-8 BOM Qwen config.json + safetensors and selects core.vxds");
+        }
+#endif
+        const auto l13i = vx::serve::list_cached_serve_models({}, r13i);
+        check(l13i.size() == 1 && l13i[0].id == "ds" &&
+                  vx::serve::remove_cached_serve_model("ds", rid, rerr, r13i) &&
+                  !fs::exists(d_bom / "core.vxds", ec) &&
+                  fs::exists(d_bom / "config.json", ec) &&
+                  fs::exists(d_bom / "model.safetensors", ec),
+              "r13-p1-3: UTF-8 BOM Qwen config.json + core.vxds discovered cleanly & rm preserves Qwen files");
+        fs::remove_all(r13i, ec);
+      }
     }
   }
 }
