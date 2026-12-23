@@ -2791,17 +2791,19 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
     in.topo_pairs = mtopo.pairs;
     in.parallel_mode = req_pm;
     {
-      const auto d2m_opt = platform::env_utf8("VX_DFLASH2_MODEL");
       // Only S2 callers (spec_cfg != nullptr with allow_dflash2) ever attach a DFlash2 session;
       // plain MultiEngine callers (`vx run`, `vx prefill`) pass spec_cfg == nullptr and must not reserve DFlash2 VRAM.
       // Check runtime/build eligibility via spec::dflash2::live_enabled() so -DCX_ENABLE_DFLASH2=OFF never reserves.
       const bool caller_allows_d2 = (spec_cfg != nullptr) && spec_cfg->allow_dflash2;
 #if !defined(VX_HOST_ONLY_STUBS)
+      const std::string d2m_str = spec::dflash2::active_model_dir();
       const bool d2_build_live = spec::dflash2::live_enabled();
 #else
-      const bool d2_build_live = (d2m_opt && !d2m_opt->empty());
+      const auto d2m_opt = platform::env_utf8("VX_DFLASH2_MODEL");
+      const std::string d2m_str = (d2m_opt && !d2m_opt->empty()) ? *d2m_opt : std::string();
+      const bool d2_build_live = !d2m_str.empty();
 #endif
-      const bool d2_eligible = !mb.hp.is_mistral5() && !mb.hp.is_gemma4() && caller_allows_d2 && d2_build_live && d2m_opt && !d2m_opt->empty() &&
+      const bool d2_eligible = !mb.hp.is_mistral5() && !mb.hp.is_gemma4() && caller_allows_d2 && d2_build_live && !d2m_str.empty() &&
                                !o.count("no-drafter") && get("draft", "auto") != "0" &&
                                get("policies", "") != "none" &&
                                (pc.base.sel.mode == kern::Mode::Default || pc.base.sel.lossless_preset) &&
@@ -2813,7 +2815,7 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
         in.dflash2_device = da.dev1;
         in.dflash2_devices = da.dev1_list;
         in.dflash2_device2 = eff_dev2;
-        const auto d2_shape = spec::dflash2::read_checkpoint_shape(*d2m_opt, mb.hp.n_embd, mb.hp.n_vocab);
+        const auto d2_shape = spec::dflash2::read_checkpoint_shape(d2m_str, mb.hp.n_embd, mb.hp.n_vocab);
         const std::filesystem::path gguf_dir =
             mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
         const auto* emb_t = mf.tensor("token_embd.weight") ? mf.tensor("token_embd.weight") : mf.tensor("token_embd");
@@ -2857,13 +2859,13 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
         const spec::dflash2::ModelFootprintHint sp_model_hint =
             (spec_cfg && !d1_is_aux) ? spec_cfg->dflash2_model_hint : spec::dflash2::ModelFootprintHint{};
         const auto vp1_128k = spec::dflash2::make_env_engine_vram_params(
-            *d2m_opt, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, in.requests, in.context,
+            d2m_str, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, in.requests, in.context,
             16ULL << 30, {}, out_type, 8, emb_rows, out_rows, 0ULL, sp_model_hint, sp_plan_ov);
         const auto vp1_128k_low = spec::dflash2::make_env_engine_vram_params(
-            *d2m_opt, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, in.requests, in.context,
+            d2m_str, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, in.requests, in.context,
             12ULL << 30, {}, out_type, 8, emb_rows, out_rows, 0ULL, sp_model_hint, sp_plan_ov);
         const auto vp1_64k = spec::dflash2::make_env_engine_vram_params(
-            *d2m_opt, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, in.requests, in.context,
+            d2m_str, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, in.requests, in.context,
             8ULL << 30, {}, out_type, 8, emb_rows, out_rows, 0ULL, sp_model_hint, sp_plan_ov);
         auto vp1_128k_noq4 = vp1_128k;
         vp1_128k_noq4.cc_major = 6;
@@ -2906,10 +2908,10 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
           const spec::dflash2::ModelFootprintHint sp_model_hint2 =
               (spec_cfg && !d2_is_aux) ? spec_cfg->dflash2_model_hint : spec::dflash2::ModelFootprintHint{};
           auto vp2_128k = spec::dflash2::make_env_engine_vram_params(
-              *d2m_opt, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, 1, in.context,
+              d2m_str, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, 1, in.context,
               16ULL << 30, {}, out_type, d2_cc, emb_rows, out_rows, d2_vram, sp_model_hint2, sp_plan_ov2);
           auto vp2_64k = spec::dflash2::make_env_engine_vram_params(
-              *d2m_opt, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, 1, in.context,
+              d2m_str, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, 1, in.context,
               8ULL << 30, {}, out_type, d2_cc, emb_rows, out_rows, d2_vram, sp_model_hint2, sp_plan_ov2);
           // engine2 shares engine1's resolved vocab file (dflash2_cuda.cu:2077,2158).
           vp2_128k.head_vocab_rows = vp1_128k.head_vocab_rows;

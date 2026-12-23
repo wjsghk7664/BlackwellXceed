@@ -66,6 +66,8 @@ bool validate_swap_path(const std::string& raw, const char* kind, const std::fil
 void usage();
 // Parses serving CLI argv options (exposed for host unit tests validating real argv handling).
 std::map<std::string, std::string> parse_serve_argv(int argc, char** argv, int from = 0);
+// Parses serving CLI argv options AND runs apply_serve_bundle_discovery (exposed for host unit tests).
+std::map<std::string, std::string> resolve_serve_bundle_opts(int argc, char** argv, int from = 0);
 // -1 = not an S6 command
 int command(const std::string& cmd, int argc, char** argv, const GpuHooks* gpu);
 

@@ -216,9 +216,40 @@ const TOMB_KEY = "bx_deleted";
 let lang = localStorage.getItem("bx_lang") || ((navigator.language || "").toLowerCase().startsWith("ko") ? "ko" : "en");
 let theme = localStorage.getItem("bx_theme") || "dark";
 let msgSeq = 0;
-const droppedMsgIds = new Set();
+let storeLockTail = Promise.resolve();
+function withStoreLock(fn){
+  const run = async () => {
+    if (typeof navigator !== "undefined" && navigator.locks && typeof navigator.locks.request === "function"){
+      return await navigator.locks.request("bx_chat_store", async () => await fn());
+    }
+    return await fn();
+  };
+  const p = storeLockTail.then(run, run);
+  storeLockTail = p.catch(() => {});
+  return p;
+}
 function makeMsgId(){
   return "m_" + Date.now().toString(36) + "_" + (++msgSeq).toString(36) + "_" + Math.random().toString(36).slice(2, 6);
+}
+function isPersistableMsg(m){
+  if (!m || typeof m !== "object" || m.draft) return false;
+  if (m.role === "assistant" && msgScore(m) === 0) return false;
+  return true;
+}
+function stripDraftsForStorage(chatList){
+  return (chatList || []).map(c => ({
+    id: c.id,
+    title: c.title || "",
+    messages: (c.messages || []).filter(isPersistableMsg).map(m => {
+      const cp = Object.assign({}, m);
+      delete cp.draft;
+      delete cp.hiddenForRegen;
+      return cp;
+    }),
+    rev: Number(c.rev) || 0,
+    editEpoch: Number(c.editEpoch) || 0,
+    updatedAt: Number(c.updatedAt) || 0
+  }));
 }
 function normalizeMessage(m, fallbackIdx){
   if (!m || typeof m !== "object") return null;
@@ -231,6 +262,8 @@ function normalizeMessage(m, fallbackIdx){
     createdAt: Number(m.createdAt) || 0,
     updatedAt: Number(m.updatedAt) || Number(m.createdAt) || 0
   };
+  if (m.draft) out.draft = true;
+  if (m.hiddenForRegen) out.hiddenForRegen = true;
   if (typeof m.model === "string" && m.model) out.model = m.model;
   if (typeof m.replyTo === "string" && m.replyTo) out.replyTo = m.replyTo;
   if (Array.isArray(m.images) && m.images.length) out.images = m.images.slice();
@@ -303,7 +336,7 @@ function mergeChatPair(prev, cur){
     }
     ordered.push(m.id);
   }
-  const mergedMsgs = ordered.map(id => byMsgId.get(id)).filter(m => m && !droppedMsgIds.has(m.id));
+  const mergedMsgs = ordered.map(id => byMsgId.get(id)).filter(Boolean);
   return {
     id: prev.id,
     title: cur.title || prev.title || "",
@@ -317,7 +350,12 @@ function readStoredState(){
   let arr = [], tombs = {};
   try {
     const raw = JSON.parse(localStorage.getItem(CHATS_KEY) || "[]");
-    if (Array.isArray(raw)) arr = raw.map(normalizeChat).filter(Boolean);
+    if (Array.isArray(raw)) {
+      arr = raw.map(normalizeChat).filter(Boolean).map(c => {
+        c.messages = c.messages.filter(isPersistableMsg);
+        return c;
+      });
+    }
   } catch {}
   try {
     const rawT = JSON.parse(localStorage.getItem(TOMB_KEY) || "{}");
@@ -358,7 +396,7 @@ let activeChatId = chats[0].id;
 let pendingImages = [];
 let editingState = null;  // { chatId, index }
 let abortCtrl = null;
-let activeStream = null;  // { chatId, msgId }
+let activeStream = null;  // { chatId, msgId, replyTo, editEpoch, replaceMsgId }
 let activeErrorMsg = "";
 let serverInfo = { model: "", loaded: true, vision: false, max_context: 4096 };
 let modelLoadState = new Map();
@@ -380,14 +418,14 @@ function touchChat(c){
   c.rev = (Number(c.rev) || 0) + 1;
   c.updatedAt = Date.now();
 }
-function saveChats(){
+function saveChatsSyncNow(){
   const remote = readStoredState();
   const merged = mergeChatStates(chats, remote.chats, deletedChats, remote.tombs);
   chats = merged.chats;
   deletedChats = merged.tombs;
   if (!chats.some(c => c.id === activeChatId)) activeChatId = chats[0].id;
   try {
-    localStorage.setItem(CHATS_KEY, JSON.stringify(chats));
+    localStorage.setItem(CHATS_KEY, JSON.stringify(stripDraftsForStorage(chats)));
     localStorage.setItem(TOMB_KEY, JSON.stringify(deletedChats));
   } catch (e) {
     const b = $("loadBanner");
@@ -399,6 +437,16 @@ function saveChats(){
       b.classList.add("show");
     }
   }
+}
+function saveChats(mutator){
+  return withStoreLock(() => {
+    const remote = readStoredState();
+    const pre = mergeChatStates(chats, remote.chats, deletedChats, remote.tombs);
+    chats = pre.chats;
+    deletedChats = pre.tombs;
+    if (typeof mutator === "function") mutator();
+    saveChatsSyncNow();
+  });
 }
 function clearEditMode(resetDraft = false){
   editingState = null;
@@ -612,7 +660,7 @@ function buildMsgNode(msg, idx){
       promptEl.focus();
     };
     acts.appendChild(edBtn);
-  } else if (idx === activeChat().messages.length - 1){
+  } else if (idx === activeChat().messages.length - 1 && !msg.draft){
     const rgBtn = document.createElement("button");
     rgBtn.className = "msg-act";
     rgBtn.textContent = t("regen");
@@ -620,12 +668,16 @@ function buildMsgNode(msg, idx){
       if (abortCtrl) return;
       clearEditMode(Boolean(editingState));
       const ac = activeChat();
-      const popped = ac.messages.pop();
-      ac.editEpoch = (Number(ac.editEpoch) || 0) + 1;
-      touchChat(ac);
-      saveChats(); renderChat();
-      const prevUser = ac.messages.length ? ac.messages[ac.messages.length - 1] : null;
-      runAssistantTurn(ac.id, (popped && popped.replyTo) || (prevUser && prevUser.role === "user" ? prevUser.id : ""));
+      const targetChatId = ac.id;
+      const targetReplaceMsgId = msg.id;
+      let targetUserMsgId = msg.replyTo || "";
+      if (!targetUserMsgId){
+        for (let k = idx - 1; k >= 0; k--){
+          if (ac.messages[k] && ac.messages[k].role === "user"){ targetUserMsgId = ac.messages[k].id; break; }
+        }
+      }
+      // P0-5: Non-destructive regenerate — pin target IDs before await and keep existing good answer intact until complete replacement!
+      runAssistantTurn(targetChatId, targetUserMsgId, { replaceMsgId: targetReplaceMsgId });
     };
     acts.appendChild(rgBtn);
   }
@@ -694,11 +746,14 @@ function buildMsgNode(msg, idx){
 function renderChat(){
   chatEl.innerHTML = "";
   const c = activeChat();
-  if (!c.messages.length){
+  const visible = c.messages.filter(m => !m.hiddenForRegen);
+  if (!visible.length){
     chatEl.innerHTML = `<div class="empty"><h2>${t("emptyTitle")}</h2><p>${t("emptyDesc")}</p></div>`;
     return;
   }
-  c.messages.forEach((m, i) => chatEl.appendChild(buildMsgNode(m, i).wrap));
+  c.messages.forEach((m, i) => {
+    if (!m.hiddenForRegen) chatEl.appendChild(buildMsgNode(m, i).wrap);
+  });
   chatEl.scrollTop = chatEl.scrollHeight;
 }
 
@@ -757,9 +812,11 @@ function authHeaders(){
     serverInfo = d;
     pill.className = "pill ok";
     txt.textContent = d.loaded === false ? "idle" : ((d.drafter ? "Spec " : "") + (d.kv_mode || t("ready")));
-    if (d.max_context) $("maxTok").max = String(d.max_context);
-    if (d.default_max_tokens && !$("maxTok").dataset.touched){
-      const cap = d.max_context ? Math.min(d.default_max_tokens, Math.max(16, d.max_context - 64)) : d.default_max_tokens;
+    if (Number.isFinite(d.max_context) && d.max_context > 0) $("maxTok").max = String(d.max_context);
+    if (Number.isFinite(d.default_max_tokens) && d.default_max_tokens > 0 && !$("maxTok").dataset.touched){
+      const cap = (Number.isFinite(d.max_context) && d.max_context > 0)
+        ? Math.min(d.default_max_tokens, Math.max(16, d.max_context - 64))
+        : d.default_max_tokens;
       $("maxTok").value = String(cap);
     }
     $("attachBtn").style.display = (d.vision === false) ? "none" : "inline-flex";
@@ -828,15 +885,20 @@ async function ensureModelLoaded(modelId){
   return true;
 }
 
-async function runAssistantTurn(targetChatId, replyToMsgId){
+async function runAssistantTurn(targetChatId, replyToMsgId, opts){
   const chatId = targetChatId || activeChat().id;
   const startChat = findChatById(chatId);
   if (!startChat || isChatDeleted(chatId)) return;
+  const replaceMsgId = (opts && typeof opts.replaceMsgId === "string") ? opts.replaceMsgId : "";
+  const parentMsgId = replyToMsgId || "";
+  const streamEditEpoch = Number(startChat.editEpoch) || 0;
   activeErrorMsg = "";
   const apiMessages = [];
   const sys = ($("sysPrompt").value || "").trim();
   if (sys) apiMessages.push({ role: "system", content: sys });
   for (const m of startChat.messages){
+    if (m.draft) continue;
+    if (replaceMsgId && m.id === replaceMsgId) continue;
     if (m.role === "user" && m.images && m.images.length){
       const parts = m.images.map(u => ({ type: "image_url", image_url: { url: u } }));
       if (m.text) parts.push({ type: "text", text: m.text });
@@ -854,7 +916,7 @@ async function runAssistantTurn(targetChatId, replyToMsgId){
   const asstMsgId = makeMsgId();
   const aMsg = {
     id: asstMsgId,
-    replyTo: replyToMsgId || "",
+    replyTo: parentMsgId,
     role: "assistant",
     model: chosenModel,
     text: "",
@@ -862,19 +924,23 @@ async function runAssistantTurn(targetChatId, replyToMsgId){
     tool_calls: [],
     thinkSec: 0,
     meta: null,
+    draft: true,
     createdAt: now,
     updatedAt: now
   };
+  if (replaceMsgId){
+    const oldM = startChat.messages.find(m => m.id === replaceMsgId);
+    if (oldM) oldM.hiddenForRegen = true;
+  }
   startChat.messages.push(aMsg);
-  touchChat(startChat);
-  activeStream = { chatId, msgId: asstMsgId };
+  activeStream = { chatId, msgId: asstMsgId, replyTo: parentMsgId, editEpoch: streamEditEpoch, replaceMsgId };
   renderChat();
   const nodes = chatEl.querySelectorAll(".msg.assistant");
   const wrap = nodes[nodes.length - 1];
   const bodyEl = wrap ? wrap.querySelector(".md") : null;
   let thinkDetails = null, thinkBody = null, thinkSum = null;
   let thinkT0 = 0;
-  let turnFailed = false, wasAborted = false;
+  let turnFailed = false, wasAborted = false, sawDone = false, sawFinishReason = false;
 
   abortCtrl = new AbortController();
   sendBtn.textContent = t("stop");
@@ -892,9 +958,10 @@ async function runAssistantTurn(targetChatId, replyToMsgId){
       top_k: parseInt($("topK").value || "0", 10),
       min_p: parseFloat($("minP").value || "0"),
       repeat_penalty: parseFloat($("repPen").value || "1"),
-      max_tokens: parseInt($("maxTok").value || "4096", 10),
       reasoning_effort: $("reasonSel").value || "auto"
     };
+    const parsedMaxTok = parseInt($("maxTok").value || "", 10);
+    if (Number.isFinite(parsedMaxTok) && parsedMaxTok >= 1) reqBody.max_tokens = parsedMaxTok;
     const seedStr = ($("seedBox").value || "").trim();
     if (seedStr !== "") reqBody.seed = parseInt(seedStr, 10);
     const rawSchema = ($("schemaBox").value || "").trim();
@@ -918,61 +985,70 @@ async function runAssistantTurn(targetChatId, replyToMsgId){
       wireCopyButtons(bodyEl, r.blocks);
       chatEl.scrollTop = chatEl.scrollHeight;
     };
+    const processSseFrame = frame => {
+      for (const line of frame.split("\n")){
+        if (!line.startsWith("data:")) continue;
+        const payload = line.slice(5).trim();
+        if (payload === "[DONE]"){ sawDone = true; continue; }
+        const ev = JSON.parse(payload);
+        if (ev && ev.error){
+          const em = (typeof ev.error === "object" && ev.error.message) ? ev.error.message : String(ev.error);
+          throw new Error(em);
+        }
+        if (ev.choices && ev.choices.length){
+          const ch0 = ev.choices[0];
+          if (ch0.finish_reason !== undefined && ch0.finish_reason !== null && ch0.finish_reason !== ""){
+            sawFinishReason = true;
+          }
+          const delta = ch0.delta || {};
+          if (delta.reasoning_content){
+            if (!thinkDetails && wrap && bodyEl){
+              thinkT0 = performance.now();
+              thinkDetails = document.createElement("details");
+              thinkDetails.className = "think";
+              thinkDetails.open = true;
+              thinkSum = document.createElement("summary");
+              thinkBody = document.createElement("div");
+              thinkBody.className = "think-body";
+              thinkDetails.appendChild(thinkSum);
+              thinkDetails.appendChild(thinkBody);
+              wrap.insertBefore(thinkDetails, bodyEl);
+            }
+            aMsg.reasoning += delta.reasoning_content;
+            aMsg.updatedAt = Date.now();
+            if (thinkT0) aMsg.thinkSec = (performance.now() - thinkT0) / 1000;
+            if (thinkSum) thinkSum.textContent = `${t("thinking")} (${aMsg.thinkSec.toFixed(1)}s)`;
+            if (thinkBody) thinkBody.textContent = aMsg.reasoning;
+          }
+          if (delta.content){
+            if (thinkDetails && thinkDetails.open && !aMsg.text) thinkDetails.open = false;
+            aMsg.text += delta.content;
+            aMsg.updatedAt = Date.now();
+            const nowT = performance.now();
+            if (nowT - renderTick > 45){ renderTick = nowT; paintMd(); }
+          }
+          if (delta.tool_calls && delta.tool_calls.length){
+            for (const tc of delta.tool_calls) aMsg.tool_calls.push(tc);
+            aMsg.updatedAt = Date.now();
+          }
+        }
+        if (ev.meta_info) finalMeta = ev.meta_info;
+        if (ev.usage) finalUsage = ev.usage;
+      }
+    };
     while (true){
       const { value, done } = await reader.read();
       if (done) break;
-      buf += dec.decode(value, { stream: true });
+      buf += dec.decode(value, { stream: true }).replace(/\r\n/g, "\n");
       let idx;
       while ((idx = buf.indexOf("\n\n")) !== -1){
         const frame = buf.slice(0, idx).trim();
         buf = buf.slice(idx + 2);
-        for (const line of frame.split("\n")){
-          if (!line.startsWith("data:")) continue;
-          const payload = line.slice(5).trim();
-          if (payload === "[DONE]") continue;
-          const ev = JSON.parse(payload);
-          if (ev && ev.error){
-            const em = (typeof ev.error === "object" && ev.error.message) ? ev.error.message : String(ev.error);
-            throw new Error(em);
-          }
-          if (ev.choices && ev.choices.length){
-            const delta = ev.choices[0].delta || {};
-            if (delta.reasoning_content){
-              if (!thinkDetails && wrap && bodyEl){
-                thinkT0 = performance.now();
-                thinkDetails = document.createElement("details");
-                thinkDetails.className = "think";
-                thinkDetails.open = true;
-                thinkSum = document.createElement("summary");
-                thinkBody = document.createElement("div");
-                thinkBody.className = "think-body";
-                thinkDetails.appendChild(thinkSum);
-                thinkDetails.appendChild(thinkBody);
-                wrap.insertBefore(thinkDetails, bodyEl);
-              }
-              aMsg.reasoning += delta.reasoning_content;
-              aMsg.updatedAt = Date.now();
-              if (thinkT0) aMsg.thinkSec = (performance.now() - thinkT0) / 1000;
-              if (thinkSum) thinkSum.textContent = `${t("thinking")} (${aMsg.thinkSec.toFixed(1)}s)`;
-              if (thinkBody) thinkBody.textContent = aMsg.reasoning;
-            }
-            if (delta.content){
-              if (thinkDetails && thinkDetails.open && !aMsg.text) thinkDetails.open = false;
-              aMsg.text += delta.content;
-              aMsg.updatedAt = Date.now();
-              const nowT = performance.now();
-              if (nowT - renderTick > 45){ renderTick = nowT; paintMd(); }
-            }
-            if (delta.tool_calls && delta.tool_calls.length){
-              for (const tc of delta.tool_calls) aMsg.tool_calls.push(tc);
-              aMsg.updatedAt = Date.now();
-            }
-          }
-          if (ev.meta_info) finalMeta = ev.meta_info;
-          if (ev.usage) finalUsage = ev.usage;
-        }
+        if (frame) processSseFrame(frame);
       }
     }
+    const tailFrame = (buf + dec.decode()).replace(/\r\n/g, "\n").trim();
+    if (tailFrame) processSseFrame(tailFrame);
     paintMd();
     if (finalMeta && finalUsage){
       const cached = (finalUsage.prompt_tokens_details && finalUsage.prompt_tokens_details.cached_tokens) || 0;
@@ -993,58 +1069,91 @@ async function runAssistantTurn(targetChatId, replyToMsgId){
     activeStream = null;
     sendBtn.textContent = t("send");
     sendBtn.className = "";
-    const emptyOut = !aMsg.text && !aMsg.reasoning && !(aMsg.tool_calls && aMsg.tool_calls.length);
-    const shouldDrop = turnFailed || (wasAborted && emptyOut);
-    if (shouldDrop) droppedMsgIds.add(asstMsgId);
-    if (!isChatDeleted(chatId)){
-      const liveChat = findChatById(chatId);
-      if (liveChat){
-        const mi = liveChat.messages.findIndex(m => m.id === asstMsgId);
-        if (shouldDrop){
-          if (mi !== -1) liveChat.messages.splice(mi, 1);
-        } else {
-          aMsg.updatedAt = Date.now();
-          if (mi !== -1){
-            liveChat.messages[mi] = aMsg;
-          } else {
-            const pi = aMsg.replyTo ? liveChat.messages.findIndex(m => m.id === aMsg.replyTo) : -1;
-            if (pi !== -1) liveChat.messages.splice(pi + 1, 0, aMsg);
-            else liveChat.messages.push(aMsg);
-          }
-        }
-        touchChat(liveChat);
-      }
+    const hasNonEmptyContent = Boolean(aMsg.text || aMsg.reasoning || (aMsg.tool_calls && aMsg.tool_calls.length));
+    const canCommitRegen = !turnFailed && !wasAborted && sawDone && sawFinishReason && hasNonEmptyContent;
+    const shouldDrop = replaceMsgId
+      ? !canCommitRegen
+      : (turnFailed || !hasNonEmptyContent || (wasAborted && !hasNonEmptyContent));
+    if (replaceMsgId && !canCommitRegen && !turnFailed && !wasAborted){
+      activeErrorMsg = lang === "ko"
+        ? "오류: 재생성 응답이 완료되지 않아 기존 답변을 유지했습니다."
+        : "Error: Regenerated response did not complete cleanly; previous answer preserved.";
+      const b = $("loadBanner");
+      if (b){ b.textContent = activeErrorMsg; b.classList.add("show"); }
     }
-    saveChats(); renderSidebar(); renderChat(); pollStatus();
+    await saveChats(() => {
+      const liveChat = findChatById(chatId);
+      if (!liveChat) return;
+      if (replaceMsgId){
+        const oldM = liveChat.messages.find(m => m.id === replaceMsgId);
+        if (oldM) delete oldM.hiddenForRegen;
+      }
+      const mi = liveChat.messages.findIndex(m => m.id === asstMsgId);
+      const chatDeleted = isChatDeleted(chatId);
+      const epochChanged = (Number(liveChat.editEpoch) || 0) !== streamEditEpoch;
+      const parentMissing = Boolean(parentMsgId) && !liveChat.messages.some(m => m.id === parentMsgId);
+      if (shouldDrop || chatDeleted || epochChanged || parentMissing){
+        // P0-4 / P0-5 / P1-3: Discard failed, empty, or stale stream results without touching preserved history.
+        if (mi !== -1) liveChat.messages.splice(mi, 1);
+        return;
+      }
+      delete aMsg.draft;
+      aMsg.updatedAt = Date.now();
+      if (replaceMsgId){
+        if (mi !== -1) liveChat.messages.splice(mi, 1);
+        const ri = liveChat.messages.findIndex(m => m.id === replaceMsgId);
+        if (ri !== -1){
+          liveChat.messages[ri] = aMsg;
+          liveChat.editEpoch = (Number(liveChat.editEpoch) || 0) + 1;
+        } else {
+          const pi = parentMsgId ? liveChat.messages.findIndex(m => m.id === parentMsgId) : -1;
+          if (pi !== -1) liveChat.messages.splice(pi + 1, 0, aMsg);
+          else liveChat.messages.push(aMsg);
+        }
+      } else if (mi !== -1){
+        liveChat.messages[mi] = aMsg;
+      } else {
+        const pi = parentMsgId ? liveChat.messages.findIndex(m => m.id === parentMsgId) : -1;
+        if (pi !== -1) liveChat.messages.splice(pi + 1, 0, aMsg);
+        else liveChat.messages.push(aMsg);
+      }
+      touchChat(liveChat);
+    });
+    renderSidebar(); renderChat(); pollStatus();
     promptEl.focus();
   }
 }
 )HTML";
 
-    static constexpr std::string_view kPart5 = R"HTML(function sendOrStop(){
+    static constexpr std::string_view kPart5 = R"HTML(async function sendOrStop(){
   if (abortCtrl){ abortCtrl.abort(); return; }
   const text = promptEl.value.trim();
   if (!text && !pendingImages.length) return;
   activeErrorMsg = "";
-  const c = activeChat();
-  if (editingState && editingState.chatId === c.id && editingState.index >= 0 && editingState.index < c.messages.length){
-    c.messages = c.messages.slice(0, editingState.index);
-    c.editEpoch = (Number(c.editEpoch) || 0) + 1;
-    clearEditMode(false);
-  } else if (editingState && editingState.chatId !== c.id) {
-    clearEditMode(false);
-  }
-  if (!c.title) c.title = (text || "Image chat").slice(0, 34);
-  const uMsgId = makeMsgId();
-  const now = Date.now();
-  c.messages.push({ id: uMsgId, role: "user", text, images: pendingImages.slice(), createdAt: now, updatedAt: now });
-  touchChat(c);
+  const cId = activeChat().id;
+  const imgs = pendingImages.slice();
+  const edSnap = editingState ? Object.assign({}, editingState) : null;
+  clearEditMode(false);
   promptEl.value = "";
   promptEl.style.height = "auto";
   pendingImages = [];
   renderImageStrip();
-  saveChats(); renderSidebar(); renderChat();
-  runAssistantTurn(c.id, uMsgId);
+  const uMsgId = makeMsgId();
+  let targetId = cId;
+  await saveChats(() => {
+    let c = findChatById(cId) || activeChat();
+    targetId = c.id;
+    if (edSnap && edSnap.chatId === c.id && edSnap.index >= 0 && edSnap.index < c.messages.length){
+      c.messages = c.messages.slice(0, edSnap.index);
+      c.editEpoch = (Number(c.editEpoch) || 0) + 1;
+    }
+    if (!c.title) c.title = (text || "Image chat").slice(0, 34);
+    const now = Date.now();
+    c.messages.push({ id: uMsgId, role: "user", text, images: imgs, createdAt: now, updatedAt: now });
+    touchChat(c);
+  });
+  renderSidebar(); renderChat();
+  runAssistantTurn(targetId, uMsgId);
 }
 
 sendBtn.onclick = sendOrStop;
@@ -1127,8 +1236,12 @@ window.addEventListener("storage", e => {
   const merged = mergeChatStates(chats, remote.chats, deletedChats, remote.tombs);
   chats = merged.chats;
   deletedChats = merged.tombs;
-  if (activeStream && Number(deletedChats[activeStream.chatId]) > 0 && abortCtrl){
-    abortCtrl.abort();
+  if (activeStream && abortCtrl){
+    const lc = findChatById(activeStream.chatId);
+    const deleted = Number(deletedChats[activeStream.chatId]) > 0 || !lc;
+    const epochChanged = lc && (Number(lc.editEpoch) || 0) !== activeStream.editEpoch;
+    const parentMissing = lc && Boolean(activeStream.replyTo) && !lc.messages.some(m => m.id === activeStream.replyTo);
+    if (deleted || epochChanged || parentMissing) abortCtrl.abort();
   }
   if (!chats.some(c => c.id === activeChatId)){
     clearEditMode(true);

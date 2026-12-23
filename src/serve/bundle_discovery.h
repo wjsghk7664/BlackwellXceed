@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <string>
 #include <string_view>
@@ -15,8 +16,9 @@ namespace vx::serve {
 
 struct DiscoveredServeBundle {
   std::filesystem::path model_path;    // Primary .gguf (shard 1), .fitq file, or DS41 model directory
-  std::filesystem::path drafter_path;  // Auto-discovered sibling DFlash / MTP drafter (optional)
-  std::filesystem::path vision_path;   // Auto-discovered sibling mmproj vision projector (optional)
+  std::filesystem::path drafter_path;  // Auto-discovered .vxd / GGUF MTP / Gemma 4 HF DFlash drafter (optional)
+  std::filesystem::path dflash_dir;    // Auto-discovered Qwen HF DFlash2 directory (routed to DFlash2 path, never GGUF MTP)
+  std::filesystem::path vision_path;   // Auto-discovered verified-compatible sibling mmproj vision projector (optional)
   std::vector<std::filesystem::path> shard_paths;  // Exact verified 1-per-index shard paths (1..N) for split GGUF
   std::string model_id;                // Stable canonical ID (<subdir>/<stem> in subdirs, shard-1 stem for splits)
   std::string display_name;            // Short base stem (without -00001-of-NNNNN for split GGUF)
@@ -26,6 +28,7 @@ struct DiscoveredServeBundle {
   int shard_count = 1;                 // >1 for split GGUF bundles
   bool is_fitq = false;
   bool is_ds41_dir = false;
+  bool vision_external_suppressed = false;  // True when dir was scanned and incompatible external mmproj(s) were rejected
 };
 
 struct CachedServeModelInfo {
@@ -86,5 +89,23 @@ std::string suggest_closest_option(std::string_view unknown,
 
 // Human-readable byte size formatter (e.g., "14.2 GB").
 std::string format_serve_bytes(uint64_t bytes);
+
+namespace detail {
+// Injectable file operations for deterministic unit testing of transactional delete / rollback error paths.
+struct DeleteTxOps {
+  std::function<void(const std::filesystem::path&, const std::filesystem::path&, std::error_code&)> rename_fn;
+  std::function<bool(const std::filesystem::path&, std::error_code&)> remove_fn;
+};
+
+// Stage -> atomic logical commit into `<cache_root>/.vx_trash/<nonce>` -> physical unlink.
+// Verifies every staging rename AND every rollback rename error (`rbec`) cleanly.
+bool transactional_delete_files_in_root(const std::vector<std::filesystem::path>& files,
+                                        const std::filesystem::path& parent_dir,
+                                        const std::filesystem::path& canon_cache_root,
+                                        const std::string& label,
+                                        std::string& err_out,
+                                        const std::function<void(const std::filesystem::path&)>& on_file_removed = {},
+                                        const DeleteTxOps* ops = nullptr);
+}  // namespace detail
 
 }  // namespace vx::serve

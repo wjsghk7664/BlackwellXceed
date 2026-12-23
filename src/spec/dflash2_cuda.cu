@@ -79,7 +79,30 @@ inline void cpu_pause() {
 #endif
 }
 
+std::mutex g_d2_runtime_mu;
+std::string g_d2_runtime_model_dir;
+
+bool is_d2_off_sentinel(std::string_view v) {
+  std::string lo;
+  lo.reserve(v.size());
+  for (unsigned char ch : v) lo.push_back(static_cast<char>(std::tolower(ch)));
+  return lo == "0" || lo == "off" || lo == "none" || lo == "false";
+}
+
 }  // namespace
+
+void set_runtime_model_dir(const std::string& dir) {
+  std::lock_guard<std::mutex> lk(g_d2_runtime_mu);
+  g_d2_runtime_model_dir = is_d2_off_sentinel(dir) ? std::string() : dir;
+}
+
+std::string active_model_dir() {
+  if (const auto md = vx::platform::env_utf8("VX_DFLASH2_MODEL"); md && !md->empty()) {
+    return is_d2_off_sentinel(*md) ? std::string() : *md;
+  }
+  std::lock_guard<std::mutex> lk(g_d2_runtime_mu);
+  return g_d2_runtime_model_dir;
+}
 
 TapConfig resolve_tap_config(int hidden_size, int target_body_layers) {
   TapConfigInputs in;
@@ -88,8 +111,8 @@ TapConfig resolve_tap_config(int hidden_size, int target_body_layers) {
   if (const char* ev = std::getenv("VX_DFLASH2_TAP_MODE"); ev && *ev) in.env_tap_mode = ev;
   if (const char* ev = std::getenv("VX_DFLASH2_TAP_LAYERS"); ev && *ev) in.env_tap_layers = ev;
   D2Config cfg;
-  if (const auto md = vx::platform::env_utf8("VX_DFLASH2_MODEL"); md && !md->empty()) {
-    if (parse_d2_config_json(*md, cfg)) {
+  if (const std::string md = active_model_dir(); !md.empty()) {
+    if (parse_d2_config_json(md, cfg)) {
       in.have_model_cfg = true;
       in.cfg_has_tap_attn_mix = cfg.has_tap_attn_mix;
       in.cfg_tap_attn_mix = cfg.tap_attn_mix;
@@ -2141,11 +2164,7 @@ struct Session {
 };
 
 bool live_enabled() {
-  static const bool on = [] {
-    const auto s = vx::platform::env_utf8("VX_DFLASH2_MODEL");
-    return s && !s->empty();
-  }();
-  return on;
+  return !active_model_dir().empty();
 }
 
 bool tap_dump_enabled() {
@@ -2535,7 +2554,7 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
     return std::clamp(x, lo, hi);
   };
   if (const auto td = vx::platform::env_utf8("VX_DFLASH2_TAP_DIR"); td && !td->empty()) s->tap_dir = *td;
-  if (const auto md = vx::platform::env_utf8("VX_DFLASH2_MODEL"); md && !md->empty()) s->model_dir = *md;
+  if (const std::string md = active_model_dir(); !md.empty()) s->model_dir = md;
   bool vocab_explicit_off = false;
   if (const auto vf = vx::platform::env_utf8("VX_DFLASH2_VOCAB"); vf && !vf->empty()) {
     const std::string_view sv(*vf);

@@ -11,6 +11,8 @@ bool enabled() { return false; }
 bool live_enabled() { return false; }
 bool tap_dump_enabled() { return false; }
 bool mtp_hid_dump_enabled() { return false; }
+void set_runtime_model_dir(const std::string&) {}
+std::string active_model_dir() { return {}; }
 TapConfig resolve_tap_config(int, int) { return TapConfig{}; }
 TapConfig session_tap_config(const Session*) { return TapConfig{}; }
 bool is_dmtp(const Session*) { return false; }

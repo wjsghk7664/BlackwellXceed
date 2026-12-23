@@ -606,9 +606,11 @@ class Ds41Backend final : public Backend {
     strict_lossless_ = strict_mode || (get_opt(eff_opt, "no-relax", "0") != "0") || sel_.has_disable("relax");
     adaptive_relax_on_ = !strict_lossless_ && spec::env_adaptive_relax_enabled();
 
+    const auto env_dr = platform::env_utf8("VX_DRAFTER");
     const bool drafter_disabled =
         (get_opt(eff_opt, "no-drafter", "0") != "0") ||
-        (has_opt(eff_opt, "drafter") && is_drafter_disabled_str(get_opt(eff_opt, "drafter")));
+        (has_opt(eff_opt, "drafter") && is_drafter_disabled_str(get_opt(eff_opt, "drafter"))) ||
+        (!has_opt(eff_opt, "drafter") && env_dr && is_drafter_disabled_str(*env_dr));
     std::string explicit_drafter;
     if (!drafter_disabled && has_opt(eff_opt, "drafter")) {
       const std::string dr = trim_ws(get_opt(eff_opt, "drafter"));

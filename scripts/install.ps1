@@ -35,14 +35,20 @@ $PrefixDir = if ($IsBinLayout) { Split-Path -Parent $NormInstallDir } else { $No
 
 function Show-BuildFromSourceGuidance([string]$RepoSlug, [string]$RelTag, [string]$Prefix) {
   Write-Host ""
-  Write-Host "[vx] No compatible prebuilt Windows x64 ($Variant, Blackwell sm_120a) release asset was found on $RepoSlug ($RelTag)." -ForegroundColor Yellow
-  if ($Variant -eq "cuda") {
-    Write-Host "Note: non-Blackwell CUDA archives (e.g. Ampere sm80/sm86) are incompatible with SM 120 and are intentionally excluded."
+  if ($Variant -eq "host") {
+    Write-Host "[vx] No compatible prebuilt Windows x64 (host-only) release archive (.zip) was found on $RepoSlug ($RelTag)." -ForegroundColor Yellow
+    Write-Host "Build BlackwellXceed from source on Windows x64 (VS 2022 Build Tools, no CUDA required):"
+    Write-Host "  git clone https://github.com/$RepoSlug.git"
+    Write-Host "  cd BlackwellXceed"
+    Write-Host "  cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF"
+  } else {
+    Write-Host "[vx] No compatible prebuilt Windows x64 ($Variant, Blackwell sm_120a) release archive (.zip) was found on $RepoSlug ($RelTag)." -ForegroundColor Yellow
+    Write-Host "Note: non-Blackwell CUDA archives (e.g. Ampere sm80/sm86), ARM64/SM121 archives, and bare standalone binaries without bundled scripts are intentionally excluded."
+    Write-Host "Build BlackwellXceed from source on Windows x64 (VS 2022 Build Tools + CUDA 12.9+):"
+    Write-Host "  git clone https://github.com/$RepoSlug.git"
+    Write-Host "  cd BlackwellXceed"
+    Write-Host "  cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=ON -DVX_CUDA_ARCH=120a-real"
   }
-  Write-Host "Build BlackwellXceed from source on Windows x64 (VS 2022 Build Tools + CUDA 12.9+):"
-  Write-Host "  git clone https://github.com/$RepoSlug.git"
-  Write-Host "  cd BlackwellXceed"
-  Write-Host "  cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=ON -DVX_CUDA_ARCH=120a-real"
   Write-Host "  cmake --build build -j"
   Write-Host "  cmake --install build --prefix `"$Prefix`""
   Write-Host ""
@@ -87,7 +93,7 @@ function Find-AssetByName([string]$Name) {
   return $null
 }
 
-$IncompatArchRe = '(?i)(ampere|sm80|sm86|volta|sm70|turing|sm75|ada|sm89|hopper|sm90)'
+$IncompatArchRe = '(?i)(ampere|sm80|sm86|volta|sm70|turing|sm75|ada|sm89|hopper|sm90|sm121|sm_121|121a)'
 
 $ChosenName = $Asset
 $ChosenUrl = $null
@@ -96,33 +102,28 @@ if (-not [string]::IsNullOrWhiteSpace($ChosenName)) {
   $hit = Find-AssetByName $ChosenName
   $ChosenUrl = if ($hit) { [string]$hit.browser_download_url } else { "$BaseUrl/$ChosenName" }
 } else {
+  # Auto-install ONLY complete `.zip` release archives that bundle `share/blackwellxceed/{scripts,assets}`
+  # so `vx pull --list` works immediately out-of-tree (never auto-select bare standalone `.exe` files).
   $winZips = @($Assets | Where-Object { $_.name -match '(?i)(windows.*x64|win64).*\.zip$' })
   $preferredZip = $null
   if ($Variant -eq "host") {
     $preferredZip = $winZips | Where-Object { $_.name -match '(?i)host' } | Select-Object -First 1
   } else {
-    # Strictly require Blackwell/SM120 tag and exclude Ampere/older/host archives.
+    # Pass 1: explicitly prefer SM120-tagged Windows x64 archives (avoiding product name matching SM121/other arches).
     $preferredZip = $winZips | Where-Object {
-      ($_.name -match '(?i)(blackwell|sm120)') -and ($_.name -notmatch $IncompatArchRe) -and ($_.name -notmatch '(?i)host')
+      ($_.name -match '(?i)(sm120|sm_120|120a)') -and ($_.name -notmatch $IncompatArchRe) -and ($_.name -notmatch '(?i)host')
     } | Select-Object -First 1
+    # Pass 2: fallback to Blackwell-labelled Windows x64 CUDA archive (still excluding SM121 & non-Blackwell arches).
+    if (-not $preferredZip) {
+      $preferredZip = $winZips | Where-Object {
+        ($_.name -match '(?i)blackwell') -and ($_.name -notmatch $IncompatArchRe) -and ($_.name -notmatch '(?i)host')
+      } | Select-Object -First 1
+    }
   }
 
   if ($preferredZip) {
     $ChosenName = [string]$preferredZip.name
     $ChosenUrl = [string]$preferredZip.browser_download_url
-  } else {
-    $winExe = $null
-    if ($Variant -eq "host") {
-      $winExe = $Assets | Where-Object { $_.name -match '(?i)^vx.*(win64|windows).*host.*\.exe$' } | Select-Object -First 1
-    } else {
-      $winExe = $Assets | Where-Object {
-        ($_.name -match '(?i)^vx.*(win64|windows).*(blackwell|sm120).*\.exe$') -and ($_.name -notmatch $IncompatArchRe) -and ($_.name -notmatch '(?i)host')
-      } | Select-Object -First 1
-    }
-    if ($winExe) {
-      $ChosenName = [string]$winExe.name
-      $ChosenUrl = [string]$winExe.browser_download_url
-    }
   }
 
   if ([string]::IsNullOrWhiteSpace($ChosenName)) {
@@ -194,6 +195,7 @@ try {
 
   New-Item -ItemType Directory -Path $NormInstallDir -Force | Out-Null
   $DestExe = Join-Path $NormInstallDir "vx.exe"
+  $HasPullScript = $false
 
   if ($ChosenName -match '(?i)\.zip$') {
     $ExtractDir = Join-Path $TmpDir "extract"
@@ -204,6 +206,16 @@ try {
     }
     $BinSrcDir = $FoundVx.DirectoryName
     $PkgRoot = if ((Split-Path -Leaf $BinSrcDir) -ieq "bin") { Split-Path -Parent $BinSrcDir } else { $BinSrcDir }
+
+    $ScriptsSrc = @(
+      (Join-Path $PkgRoot "share\blackwellxceed\scripts"),
+      (Join-Path $PkgRoot "scripts"),
+      (Join-Path $PkgRoot "share\cudaxceed\scripts")
+    ) | Where-Object { Test-Path (Join-Path $_ "vx_pull.py") } | Select-Object -First 1
+    if (-not $ScriptsSrc -and [string]::IsNullOrWhiteSpace($Asset)) {
+      Show-BuildFromSourceGuidance -RepoSlug $Repo -RelTag $RelTag -Prefix $PrefixDir
+      throw "Release archive $ChosenName is missing bundled scripts/vx_pull.py (incomplete package)."
+    }
 
     Copy-Item -Path $FoundVx.FullName -Destination $DestExe -Force
     foreach ($extra in @("vx-serve.exe", "vx-spec.exe", "vx-prefill.exe", "bx.exe")) {
@@ -225,15 +237,11 @@ try {
       Copy-Item -Path (Join-Path $ShareSrc "*") -Destination $ShareDst -Recurse -Force
     }
 
-    $ScriptsSrc = @(
-      (Join-Path $PkgRoot "share\blackwellxceed\scripts"),
-      (Join-Path $PkgRoot "scripts"),
-      (Join-Path $PkgRoot "share\cudaxceed\scripts")
-    ) | Where-Object { Test-Path $_ } | Select-Object -First 1
     if ($ScriptsSrc) {
       $ScriptsDst = if ($IsBinLayout) { Join-Path $ShareDst "blackwellxceed\scripts" } else { Join-Path $NormInstallDir "scripts" }
       New-Item -ItemType Directory -Path $ScriptsDst -Force | Out-Null
       Copy-Item -Path (Join-Path $ScriptsSrc "*") -Destination $ScriptsDst -Recurse -Force
+      $HasPullScript = $true
     }
 
     $AssetsSrc = @(
@@ -248,6 +256,7 @@ try {
     }
   } else {
     Copy-Item -Path $DownloadPath -Destination $DestExe -Force
+    Write-Warning "Installed standalone binary '$ChosenName' without bundled share\blackwellxceed\scripts (vx pull requires a full .zip release archive or source install)."
   }
   Write-Host "[vx] Installed to $DestExe"
 
@@ -267,7 +276,9 @@ try {
   Write-Host ""
   Write-Host "Quick Start:"
   Write-Host "  vx probe"
-  Write-Host "  vx pull --list"
+  if ($HasPullScript) {
+    Write-Host "  vx pull --list"
+  }
   Write-Host "  vx list"
   Write-Host "  vx serve <model.gguf|model.fitq|dir>"
 } finally {

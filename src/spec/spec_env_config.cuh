@@ -1474,13 +1474,13 @@ struct SpecEngine::Impl {
       if (cfg.dflash2_reserve_bytes == 0 && sc.allow_dflash2 && dflash2::live_enabled() &&
           (cfg.sel.mode == kern::Mode::Default || cfg.sel.lossless_preset) &&
           !cfg.sel.require_batch_invariance && !cfg.sel.verify) {
-        const auto d2m = platform::env_utf8("VX_DFLASH2_MODEL");
-        if (d2m && !d2m->empty() && (!dflash2::checkpoint_is_dmtp(*d2m) || !sc.drafter.empty())) {
+        const std::string d2m = dflash2::active_model_dir();
+        if (!d2m.empty() && (!dflash2::checkpoint_is_dmtp(d2m) || !sc.drafter.empty())) {
           const auto da = dflash2::resolve_env_device_assignment();
           const bool on_primary = da.primary_on(cfg.device, cfg.device);
           const bool on_secondary = !on_primary && da.secondary_on(cfg.device, cfg.device);
           if (on_primary || on_secondary) {
-            const auto d2_shape = dflash2::read_checkpoint_shape(*d2m, mb.hp.n_embd, mb.hp.n_vocab);
+            const auto d2_shape = dflash2::read_checkpoint_shape(d2m, mb.hp.n_embd, mb.hp.n_vocab);
             const auto* emb_t = mf.tensor("token_embd.weight") ? mf.tensor("token_embd.weight") : mf.tensor("token_embd");
             const int emb_type = emb_t ? static_cast<int>(emb_t->type) : 8;
             const uint64_t emb_rows = (emb_t && emb_t->shape.size() >= 2) ? emb_t->shape[1] : 0ULL;

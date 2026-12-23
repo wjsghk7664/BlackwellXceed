@@ -435,19 +435,30 @@ void apply_serve_bundle_discovery(Args& a) {
   };
   const auto env_mmproj = platform::env_utf8("VX_MMPROJ");
   const auto env_drafter = platform::env_utf8("VX_DRAFTER");
+  const auto env_dflash2 = platform::env_utf8("VX_DFLASH2_MODEL");
   const bool no_drafter_cli = a.get("no-drafter", "0") != "0";
   const bool no_vision_cli = a.has("no-vision");
   const bool mmproj_env_off = !a.has("mmproj") && env_mmproj && is_off_val(*env_mmproj);
   const bool mmproj_opt_off = a.has("mmproj") && is_off_val(a.get("mmproj"));
   const bool no_vision = no_vision_cli || mmproj_env_off || mmproj_opt_off;
   if (no_vision) {
-    // Explicit off sentinel prevents GpuBackend/Ds41Backend from re-discovering mmproj or enabling embedded ViT tensors.
+    // Explicit off sentinel prevents GpuBackend/Gemma4Backend/Ds41Backend from re-discovering mmproj or enabling embedded ViT tensors.
     a.opt["mmproj"] = "off";
+    a.opt["no-vision"] = "1";
+    a.opt.erase("no-external-mmproj");
   }
+  const bool drafter_opt_off = a.has("drafter") && is_off_val(a.get("drafter"));
   const bool drafter_env_off = !a.has("drafter") && env_drafter && is_off_val(*env_drafter);
-  const bool no_drafter = no_drafter_cli || drafter_env_off;
-  const bool mmproj_env_set = env_mmproj && !env_mmproj->empty();
-  const bool drafter_env_set = env_drafter && !env_drafter->empty();
+  const bool no_drafter = no_drafter_cli || drafter_opt_off || drafter_env_off;
+  if (no_drafter) {
+    // Normalize CLI/env off-sentinels to `no-drafter=1` so backends never interpret "off" as a drafter file path.
+    a.opt.erase("drafter");
+    a.opt.erase("dflash2-dir");
+    a.opt["no-drafter"] = "1";
+  }
+  const bool mmproj_env_set = env_mmproj && !env_mmproj->empty() && !is_off_val(*env_mmproj);
+  const bool drafter_env_set = env_drafter && !env_drafter->empty() && !is_off_val(*env_drafter);
+  const bool dflash2_env_set = env_dflash2 && !env_dflash2->empty() && !is_off_val(*env_dflash2);
 
   const std::string raw = a.has("model") ? a.get("model") : (!a.pos.empty() ? a.pos[0] : std::string());
   if (raw.empty()) return;
@@ -462,8 +473,18 @@ void apply_serve_bundle_discovery(Args& a) {
   if (!no_drafter && !a.has("drafter") && !drafter_env_set && !b.drafter_path.empty()) {
     a.opt["drafter"] = path_to_utf8(b.drafter_path);
   }
-  if (!no_vision && !a.has("mmproj") && !mmproj_env_set && !b.vision_path.empty()) {
-    a.opt["mmproj"] = path_to_utf8(b.vision_path);
+  if (!no_drafter && !a.has("dflash2-dir") && !dflash2_env_set && !b.dflash_dir.empty()) {
+    a.opt["dflash2-dir"] = path_to_utf8(b.dflash_dir);
+  }
+  if (!no_vision && !a.has("mmproj") && !mmproj_env_set) {
+    if (!b.vision_path.empty()) {
+      a.opt["mmproj"] = path_to_utf8(b.vision_path);
+      a.opt.erase("no-external-mmproj");
+    } else if (b.vision_external_suppressed) {
+      // Incompatible external mmproj was explicitly rejected by bundle_discovery; keep embedded ViT enabled
+      // while blocking backend auto-rediscovery of the rejected external file.
+      a.opt["no-external-mmproj"] = "1";
+    }
   }
 }
 
@@ -1773,9 +1794,14 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   const bool want_gpu = a.get("backend", gpu && gpu->make_backend ? "gpu" : "mock") == "gpu";
 
   Args a_serve = a;
-  const bool no_drafter_cli = a_serve.get("no-drafter", "0") != "0";
-  const bool no_vision_cli = a_serve.has("no-vision");
+  auto is_off_serve = [](std::string_view v) {
+    const std::string lo = to_lower_copy(v);
+    return lo == "0" || lo == "off" || lo == "none" || lo == "false";
+  };
   apply_serve_bundle_discovery(a_serve);
+  const bool effective_no_drafter = a_serve.get("no-drafter", "0") != "0";
+  const bool effective_no_vision =
+      a_serve.has("no-vision") || (a_serve.has("mmproj") && is_off_serve(a_serve.get("mmproj")));
 
   // Discover `--models-dir` Router Mode catalog (plus VX_MODELS_DIR if set).
   std::vector<fs::path> models_dirs;
@@ -1789,7 +1815,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   const bool has_initial_model = !a_serve.pos.empty() || a_serve.has("model") || a_serve.has("tok-dir") || explicit_mock;
   if (!has_initial_model && models_dirs.empty()) {
     const fs::path cache_dir = default_vx_cache_dir(a_serve.has("cache-dir") ? utf8_path(a_serve.get("cache-dir")) : fs::path{});
-    if (!scan_serve_models_dir(cache_dir, no_drafter_cli, no_vision_cli).empty()) {
+    if (!scan_serve_models_dir(cache_dir, effective_no_drafter, effective_no_vision).empty()) {
       models_dirs.push_back(cache_dir);
     }
   }
@@ -1797,7 +1823,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   std::map<std::string, DiscoveredServeBundle> catalog_map;
   std::vector<HttpModelEntry> http_catalog;
   if (!models_dirs.empty()) {
-    auto found = scan_serve_models_dirs(models_dirs, no_drafter_cli, no_vision_cli);
+    auto found = scan_serve_models_dirs(models_dirs, effective_no_drafter, effective_no_vision);
     for (auto& b : found) {
       if (catalog_map.count(b.model_id)) continue;
       HttpModelEntry entry;
@@ -1812,6 +1838,43 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   }
   if (!has_initial_model && catalog_map.empty()) {
     fail("vx serve: specify a model path, directory, --tok-dir, or --models-dir <dir>");
+  }
+
+  auto same_physical_model_path = [](const fs::path& p1, const fs::path& p2) -> bool {
+    if (p1.empty() || p2.empty()) return false;
+    std::error_code ec;
+    if (fs::equivalent(p1, p2, ec) && !ec) return true;
+    ec.clear();
+    const fs::path c1 = fs::weakly_canonical(p1, ec);
+    if (ec) return false;
+    ec.clear();
+    const fs::path c2 = fs::weakly_canonical(p2, ec);
+    if (ec) return false;
+    return c1 == c2;
+  };
+  const fs::path initial_model_path =
+      a_serve.has("model") ? utf8_path(a_serve.get("model"))
+                           : (!a_serve.pos.empty() ? utf8_path(a_serve.pos[0]) : fs::path{});
+  std::string initial_pending_id;
+  if (has_initial_model) {
+    initial_pending_id = a_serve.has("model-id")
+                             ? a_serve.get("model-id")
+                             : (a_serve.has("model")
+                                    ? path_to_utf8(utf8_path(a_serve.get("model")).stem())
+                                    : (!a_serve.pos.empty()
+                                           ? path_to_utf8(utf8_path(a_serve.pos[0]).stem())
+                                           : (explicit_mock ? std::string("mock") : std::string("model"))));
+    if (!catalog_map.empty()) {
+      if (auto cat_it = catalog_map.find(initial_pending_id); cat_it != catalog_map.end()) {
+        if (!same_physical_model_path(initial_model_path, cat_it->second.model_path)) {
+          fail("vx serve: initial model '{}' ({}) conflicts with --models-dir catalog entry '{}' ({}); pass a distinct --alias or remove the conflicting file",
+               initial_pending_id,
+               initial_model_path.empty() ? "(virtual)" : path_to_utf8(initial_model_path),
+               cat_it->first,
+               path_to_utf8(cat_it->second.model_path));
+        }
+      }
+    }
   }
 
   // Parse & validate HTTP + swap/LoRA filesystem policies BEFORE binding or loading model weights.
@@ -1941,19 +2004,12 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   std::string initial_model_id;
   Args initial_model_args = a_serve;
   std::string init_load_error;
-  std::string initial_pending_id;
+  std::atomic<bool> init_fatal_conflict{false};
   ApiConfig serve_ac;
 
   HttpServer http(nullptr, hc);
   if (!http_catalog.empty()) http.set_model_catalog(http_catalog);
   if (has_initial_model) {
-    initial_pending_id = a_serve.has("model-id")
-                             ? a_serve.get("model-id")
-                             : (a_serve.has("model")
-                                    ? path_to_utf8(utf8_path(a_serve.get("model")).stem())
-                                    : (!a_serve.pos.empty()
-                                           ? path_to_utf8(utf8_path(a_serve.pos[0]).stem())
-                                           : (explicit_mock ? std::string("mock") : std::string("model"))));
     http.set_loading_state(true, initial_pending_id);
   }
 
@@ -2021,21 +2077,29 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       // Trusted `--models-dir` catalog lookup by model ID
       next_a.opt.erase("model");
       next_a.opt.erase("model-id");
+      next_a.opt.erase("drafter");
+      next_a.opt.erase("dflash2-dir");
+      next_a.opt.erase("no-external-mmproj");
       const auto& b = cat_it->second;
       const std::string new_model = path_to_utf8(b.model_path);
       next_a.opt["model-id"] = b.model_id;
-      if (!no_drafter_cli && !b.drafter_path.empty()) {
-        next_a.opt["drafter"] = path_to_utf8(b.drafter_path);
-        next_a.opt.erase("no-drafter");
+      if (effective_no_drafter) {
+        next_a.opt["no-drafter"] = "1";
       } else {
-        next_a.opt.erase("drafter");
+        next_a.opt.erase("no-drafter");
+        if (!b.drafter_path.empty()) next_a.opt["drafter"] = path_to_utf8(b.drafter_path);
+        if (!b.dflash_dir.empty()) next_a.opt["dflash2-dir"] = path_to_utf8(b.dflash_dir);
       }
-      if (no_vision_cli) {
+      if (effective_no_vision) {
         next_a.opt["mmproj"] = "off";
+        next_a.opt["no-vision"] = "1";
       } else if (!b.vision_path.empty()) {
         next_a.opt["mmproj"] = path_to_utf8(b.vision_path);
+        next_a.opt.erase("no-vision");
       } else {
         next_a.opt.erase("mmproj");
+        next_a.opt.erase("no-vision");
+        if (b.vision_external_suppressed) next_a.opt["no-external-mmproj"] = "1";
       }
       if (next_a.pos.empty()) next_a.pos.push_back(new_model);
       else next_a.pos[0] = new_model;
@@ -2081,8 +2145,17 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       next_a.opt.erase("model");
       next_a.opt.erase("model-id");
       next_a.opt.erase("drafter");
-      if (no_vision_cli) next_a.opt["mmproj"] = "off";
-      else next_a.opt.erase("mmproj");
+      next_a.opt.erase("dflash2-dir");
+      next_a.opt.erase("no-external-mmproj");
+      if (effective_no_drafter) next_a.opt["no-drafter"] = "1";
+      else next_a.opt.erase("no-drafter");
+      if (effective_no_vision) {
+        next_a.opt["mmproj"] = "off";
+        next_a.opt["no-vision"] = "1";
+      } else {
+        next_a.opt.erase("mmproj");
+        next_a.opt.erase("no-vision");
+      }
       if (next_a.pos.empty()) next_a.pos.push_back(req_model);
       else next_a.pos[0] = req_model;
       apply_serve_bundle_discovery(next_a);
@@ -2114,8 +2187,9 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
         return swap_err(400, "'drafter' must be a string", "invalid_request_error");
       }
       const std::string d = j["drafter"].get<std::string>();
-      if (d.empty() || d == "none" || d == "off") {
+      if (d.empty() || is_off_serve(d)) {
         next_a.opt.erase("drafter");
+        next_a.opt.erase("dflash2-dir");
         next_a.opt["no-drafter"] = "1";
       } else {
         if (!allow_path_swap && !spec::is_embedded_drafter_spec(d)) {
@@ -2129,6 +2203,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
           }
         }
         next_a.opt.erase("no-drafter");
+        next_a.opt.erase("dflash2-dir");
         next_a.opt["drafter"] = d;
       }
     }
@@ -2212,14 +2287,20 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       next_a.opt.erase("requests");
     }
     if (j.contains("ctx") && !j["ctx"].is_null()) {
-      int64_t cv = 0;
-      std::string err;
-      if (!parse_swap_int(j["ctx"], "ctx", 2, std::numeric_limits<int>::max(), cv, err)) {
-        return swap_err(400, err, "invalid_request_error");
+      if (j["ctx"].is_string() && to_lower_copy(j["ctx"].get<std::string>()) == "auto") {
+        next_a.opt.erase("ctx");
+        next_a.opt.erase("max-context");
+        next_a.opt["ctx-auto"] = "1";
+      } else {
+        int64_t cv = 0;
+        std::string err;
+        if (!parse_swap_int(j["ctx"], "ctx", 2, std::numeric_limits<int>::max(), cv, err)) {
+          return swap_err(400, err, "invalid_request_error");
+        }
+        next_a.opt["ctx"] = std::to_string(cv);
+        next_a.opt.erase("max-context");
+        next_a.opt.erase("ctx-auto");
       }
-      next_a.opt["ctx"] = std::to_string(cv);
-      next_a.opt.erase("max-context");
-      next_a.opt.erase("ctx-auto");
     }
 
     // Phase 2: Pre-load candidate model metadata/tokenizer & validate api_config/arch options/embedded drafter BEFORE tearing down `rt`.
@@ -2399,13 +2480,27 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
                     "--temperature 0.6 --top-p 0.90 --top-k 30 --min-p 0.05` (see docs/QUALITY_GUIDE.ko.md)\n");
               }
             }
+            const std::string pub_id = rt->api->model_id();
+            if (!catalog_map.empty()) {
+              if (auto cat_it = catalog_map.find(pub_id); cat_it != catalog_map.end()) {
+                if (!same_physical_model_path(initial_model_path, cat_it->second.model_path)) {
+                  if (rt && rt->sched) rt->sched->stop();
+                  rt.reset();
+                  init_fatal_conflict.store(true, std::memory_order_release);
+                  fail("vx serve: initial model '{}' ({}) conflicts with --models-dir catalog entry '{}' ({}); pass a distinct --alias or remove the conflicting file",
+                       pub_id,
+                       initial_model_path.empty() ? "(virtual)" : path_to_utf8(initial_model_path),
+                       cat_it->first,
+                       path_to_utf8(cat_it->second.model_path));
+                }
+              }
+            }
             {
               std::lock_guard lk(init_meta_mu);
-              initial_model_id = rt->api->model_id();
+              initial_model_id = pub_id;
               initial_model_args = a_serve;
             }
             if (!http_catalog.empty()) {
-              const std::string pub_id = rt->api->model_id();
               const bool already_in_cat = std::any_of(http_catalog.begin(), http_catalog.end(),
                                                       [&](const HttpModelEntry& e) { return e.id == pub_id; });
               if (!already_in_cat) {
@@ -2422,7 +2517,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
           },
           init_load_error);
       if (!ok) {
-        if (http_catalog.empty()) {
+        if (http_catalog.empty() || init_fatal_conflict.load(std::memory_order_acquire)) {
           g_stop.store(true, std::memory_order_release);
         } else {
           std::fprintf(stderr, "router: initial load of '%s' failed: %s (server stays ready for other catalog models)\n",
@@ -3069,11 +3164,13 @@ int cmd_ctl(const Args& a) {
     cli.set_read_timeout(600, 0);
     json body = {{"model", a.pos[1]}};
     if (a.has("kv")) body["kv"] = a.get("kv");
-    if (a.has("drafter")) body["drafter"] = a.get("drafter");
+    if (a.get("no-drafter", "0") != "0") body["drafter"] = "off";
+    else if (a.has("drafter")) body["drafter"] = a.get("drafter");
     if (a.has("lora")) body["lora"] = a.get("lora");
     if (a.has("model-id")) body["model_id"] = a.get("model-id");
     if (a.has("slots")) body["slots"] = a.geti("slots", 8);
-    if (a.has("ctx")) body["ctx"] = a.geti("ctx", 8192);
+    if (a.has("ctx-auto")) body["ctx"] = "auto";
+    else if (a.has("ctx")) body["ctx"] = a.geti("ctx", 8192);
     res = cli.Post(base + "/models/swap", hd, body.dump(), "application/json");
   } else if (what == "lora") {
     if (a.pos.size() == 1) {
@@ -4740,7 +4837,7 @@ int cmd_list(const Args& a) {
                      {"format", it.bundle.is_fitq ? "fitq" : (it.bundle.is_ds41_dir ? "ds41" : "gguf")},
                      {"size_bytes", it.bundle.total_bytes},
                      {"shards", it.bundle.shard_count},
-                     {"has_drafter", !it.bundle.drafter_path.empty()},
+                     {"has_drafter", !it.bundle.drafter_path.empty() || !it.bundle.dflash_dir.empty()},
                      {"has_vision", !it.bundle.vision_path.empty()},
                      {"path", path_to_utf8(it.bundle.model_path)}});
     }
@@ -4759,7 +4856,7 @@ int cmd_list(const Args& a) {
                 it.id.c_str(),
                 it.bundle.quant_tag.empty() ? "-" : it.bundle.quant_tag.c_str(),
                 format_serve_bytes(it.bundle.total_bytes).c_str(),
-                it.bundle.drafter_path.empty() ? "no" : "yes",
+                (!it.bundle.drafter_path.empty() || !it.bundle.dflash_dir.empty()) ? "yes" : "no",
                 it.bundle.vision_path.empty() ? "no" : "yes",
                 path_to_utf8(it.bundle.model_path).c_str());
   }
@@ -4786,6 +4883,12 @@ int cmd_rm(const Args& a) {
 
 std::map<std::string, std::string> parse_serve_argv(int argc, char** argv, int from) {
   return parse(argc, argv, from).opt;
+}
+
+std::map<std::string, std::string> resolve_serve_bundle_opts(int argc, char** argv, int from) {
+  Args a = parse(argc, argv, from);
+  apply_serve_bundle_discovery(a);
+  return a.opt;
 }
 
 void usage() {

@@ -473,16 +473,22 @@ class Gemma4GpuBackend final : public serve::Backend {
     // headroom are sized to fit full images intact (preserving bidirectional image attention even when > prefill_chunk!).
     std::string vision_notes;
     try {
-      const std::string explicit_mm = has_opt(o, "mmproj") ? get_opt(o, "mmproj") : std::string{};
+      std::string explicit_mm = has_opt(o, "mmproj") ? get_opt(o, "mmproj") : std::string{};
+      if (explicit_mm.empty()) {
+        if (const auto env_mm = platform::env_utf8("VX_MMPROJ"); env_mm && !env_mm->empty()) explicit_mm = *env_mm;
+      }
       std::string mm_lo = explicit_mm;
       for (char& ch : mm_lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-      const bool mm_disabled = (mm_lo == "0" || mm_lo == "off" || mm_lo == "none" || mm_lo == "false");
+      const bool mm_disabled = flag_on(o, "no-vision") ||
+                               (mm_lo == "0" || mm_lo == "off" || mm_lo == "none" || mm_lo == "false");
+      const bool skip_ext_mm = explicit_mm.empty() && flag_on(o, "no-external-mmproj");
       if (!mm_disabled) {
 #ifdef VX_HAVE_CUDA
         vision::init_cuda_vision_backend();
 #endif
         const std::string model_p = mf.shards().empty() ? std::string{} : platform::path_to_utf8(mf.shards().front().path);
-        const std::string mm_path = vision::discover_mmproj_path(model_p, explicit_mm);
+        const std::string mm_path =
+            skip_ext_mm ? std::string{} : vision::discover_mmproj_path(model_p, explicit_mm, mb.hp.n_embd);
         if (!mm_path.empty()) {
           vision_ = vision::VisionEncoder::load_file(mm_path, mb.hp.n_embd);
         } else if (vision::has_vision_tensors(mf)) {

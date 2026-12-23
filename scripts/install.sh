@@ -31,13 +31,15 @@ case "$ARCH" in
   x86_64|amd64)
     ARCH_KEY="x86_64"
     ARCH_RE='(x86_64|amd64)'
-    BW_ARCH_RE='(blackwell|sm120)'
+    SM_ARCH_RE='(sm120|sm_120|120a)'
+    OTHER_SM_RE='(sm121|sm_121|121a)'
     DEFAULT_CUDA_ARCH="120a-real"
     ;;
   aarch64|arm64)
     ARCH_KEY="aarch64"
     ARCH_RE='(aarch64|arm64)'
-    BW_ARCH_RE='(blackwell|sm121)'
+    SM_ARCH_RE='(sm121|sm_121|121a)'
+    OTHER_SM_RE='(sm120|sm_120|120a)'
     DEFAULT_CUDA_ARCH="121a-real"
     ;;
   *)
@@ -59,10 +61,17 @@ fi
 
 print_source_build_guidance() {
   echo "" >&2
-  echo "Build BlackwellXceed from source for Linux ${ARCH_KEY} (CUDA arch ${DEFAULT_CUDA_ARCH}, matching fork/profile.cmake):" >&2
-  echo "  git clone https://github.com/${REPO}.git" >&2
-  echo "  cd BlackwellXceed" >&2
-  echo "  cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=ON -DVX_CUDA_ARCH=${DEFAULT_CUDA_ARCH}" >&2
+  if [[ "$VARIANT" == "host" ]]; then
+    echo "Build BlackwellXceed from source for Linux ${ARCH_KEY} (CPU/host-only, no CUDA required):" >&2
+    echo "  git clone https://github.com/${REPO}.git" >&2
+    echo "  cd BlackwellXceed" >&2
+    echo "  cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF" >&2
+  else
+    echo "Build BlackwellXceed from source for Linux ${ARCH_KEY} (CUDA arch ${DEFAULT_CUDA_ARCH}, matching fork/profile.cmake):" >&2
+    echo "  git clone https://github.com/${REPO}.git" >&2
+    echo "  cd BlackwellXceed" >&2
+    echo "  cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=ON -DVX_CUDA_ARCH=${DEFAULT_CUDA_ARCH}" >&2
+  fi
   echo "  cmake --build build -j" >&2
   echo "  cmake --install build --prefix \"${PREFIX_DIR}\"" >&2
 }
@@ -119,27 +128,29 @@ if [[ -n "${VX_ASSET:-}" ]]; then
     ASSET_URL="${BASE_URL}/${ASSET}"
   fi
 elif [[ "$HAS_RELEASE_META" -eq 1 && -s "$ASSET_LIST" ]]; then
+  # Auto-install ONLY complete release archives (.tar.gz/.tgz) that include `share/blackwellxceed/{scripts,assets}`
+  # so `vx pull --list` works immediately out-of-tree (never auto-select bare standalone binaries).
   if [[ "$VARIANT" == "host" ]]; then
-    ASSET="$(awk -F'\t' -v ar="$ARCH_RE" 'tolower($1) ~ ("linux.*" ar ".*host.*\\.tar\\.gz$") { print $1; exit }' "$ASSET_LIST")"
-    if [[ -z "$ASSET" ]]; then
-      ASSET="$(awk -F'\t' -v ar="$ARCH_RE" 'tolower($1) ~ ("^vx-linux-" ar ".*host") && tolower($1) !~ /\.sha256$/ { print $1; exit }' "$ASSET_LIST")"
-    fi
+    ASSET="$(awk -F'\t' -v ar="$ARCH_RE" 'tolower($1) ~ ("linux.*" ar ".*host.*\\.(tar\\.gz|tgz)$") { print $1; exit }' "$ASSET_LIST")"
   else
-    # Strictly match Blackwell archives for this CPU architecture; never select Ampere/Volta/Ada/Hopper or host-only tarballs.
-    ASSET="$(awk -F'\t' -v ar="$ARCH_RE" -v bw="$BW_ARCH_RE" -v bad="$INCOMPAT_ARCH_RE" \
-      'tolower($1) ~ ("linux.*" ar ".*" bw ".*\\.tar\\.gz$") && tolower($1) !~ bad && tolower($1) !~ /host/ { print $1; exit }' "$ASSET_LIST")"
+    # Pass 1: prefer explicit SM architecture tag (`sm120` on x86_64, `sm121` on aarch64), excluding other SM/non-Blackwell/host.
+    ASSET="$(awk -F'\t' -v ar="$ARCH_RE" -v sm="$SM_ARCH_RE" -v osm="$OTHER_SM_RE" -v bad="$INCOMPAT_ARCH_RE" \
+      'tolower($1) ~ ("linux.*" ar ".*" sm ".*\\.(tar\\.gz|tgz)$") && tolower($1) !~ bad && tolower($1) !~ osm && tolower($1) !~ /host/ { print $1; exit }' "$ASSET_LIST")"
+    # Pass 2: fallback to Blackwell-labelled archive for this CPU arch (still excluding other SM & non-Blackwell arches).
     if [[ -z "$ASSET" ]]; then
-      ASSET="$(awk -F'\t' -v ar="$ARCH_RE" -v bw="$BW_ARCH_RE" -v bad="$INCOMPAT_ARCH_RE" \
-        'tolower($1) ~ ("^vx-linux-" ar ".*" bw) && tolower($1) !~ bad && tolower($1) !~ /host/ && tolower($1) !~ /\.sha256$/ { print $1; exit }' "$ASSET_LIST")"
+      ASSET="$(awk -F'\t' -v ar="$ARCH_RE" -v osm="$OTHER_SM_RE" -v bad="$INCOMPAT_ARCH_RE" \
+        'tolower($1) ~ ("linux.*" ar ".*\\.(tar\\.gz|tgz)$") && tolower($1) ~ /blackwell/ && tolower($1) !~ bad && tolower($1) !~ osm && tolower($1) !~ /host/ { print $1; exit }' "$ASSET_LIST")"
     fi
   fi
 
   if [[ -n "$ASSET" ]]; then
     ASSET_URL="$(resolve_asset_url "$ASSET")"
   else
-    echo "Error: no compatible Linux ${ARCH_KEY} (${VARIANT}, target ${DEFAULT_CUDA_ARCH}) release asset found for ${REPO} (${VERSION})." >&2
-    if [[ "$VARIANT" == "cuda" ]]; then
-      echo "Note: non-Blackwell CUDA archives (e.g. Ampere sm80/sm86) are incompatible with SM 120/121 and are intentionally excluded." >&2
+    if [[ "$VARIANT" == "host" ]]; then
+      echo "Error: no compatible Linux ${ARCH_KEY} (host-only) release archive (.tar.gz) found for ${REPO} (${VERSION})." >&2
+    else
+      echo "Error: no compatible Linux ${ARCH_KEY} (${VARIANT}, target ${DEFAULT_CUDA_ARCH}) release archive (.tar.gz) found for ${REPO} (${VERSION})." >&2
+      echo "Note: non-Blackwell CUDA archives (e.g. Ampere sm80/sm86) and bare standalone binaries without bundled scripts are intentionally excluded." >&2
     fi
     echo "Available release assets:" >&2
     awk -F'\t' '{ print "  - " $1 }' "$ASSET_LIST" >&2
@@ -206,6 +217,7 @@ if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
 fi
 echo "[vx] SHA-256 verified (${ACTUAL_SHA:0:16}...)"
 
+HAS_PULL_SCRIPT=0
 mkdir -p "$INSTALL_DIR"
 if [[ "$ASSET" == *.tar.gz || "$ASSET" == *.tgz ]]; then
   EXTRACT_DIR="${TMP_DIR}/extract"
@@ -221,6 +233,23 @@ if [[ "$ASSET" == *.tar.gz || "$ASSET" == *.tgz ]]; then
     PKG_ROOT="$(dirname "$BIN_DIR")"
   else
     PKG_ROOT="$BIN_DIR"
+  fi
+
+  # Verify bundled Python helper scripts exist before installing an auto-selected archive.
+  SCRIPTS_SRC=""
+  for cand in \
+    "${PKG_ROOT}/share/blackwellxceed/scripts" \
+    "${PKG_ROOT}/scripts" \
+    "${PKG_ROOT}/share/cudaxceed/scripts"; do
+    if [[ -f "${cand}/vx_pull.py" ]]; then
+      SCRIPTS_SRC="$cand"
+      break
+    fi
+  done
+  if [[ -z "$SCRIPTS_SRC" && -z "${VX_ASSET:-}" ]]; then
+    echo "Error: release archive ${ASSET} is missing bundled scripts/vx_pull.py (incomplete package)." >&2
+    print_source_build_guidance
+    exit 1
   fi
 
   install -m 0755 "$VX_BIN" "${INSTALL_DIR}/vx"
@@ -242,17 +271,6 @@ if [[ "$ASSET" == *.tar.gz || "$ASSET" == *.tgz ]]; then
     cp -R "${PKG_ROOT}/share/." "$SHARE_DST/"
   fi
 
-  # Resolve bundled scripts directory (handles standard `share/blackwellxceed/scripts` or flat `scripts/`).
-  SCRIPTS_SRC=""
-  for cand in \
-    "${PKG_ROOT}/share/blackwellxceed/scripts" \
-    "${PKG_ROOT}/scripts" \
-    "${PKG_ROOT}/share/cudaxceed/scripts"; do
-    if [[ -d "$cand" ]]; then
-      SCRIPTS_SRC="$cand"
-      break
-    fi
-  done
   if [[ -n "$SCRIPTS_SRC" ]]; then
     if [[ "$(basename "$INSTALL_DIR")" == "bin" ]]; then
       mkdir -p "${SHARE_DST}/blackwellxceed/scripts"
@@ -261,6 +279,7 @@ if [[ "$ASSET" == *.tar.gz || "$ASSET" == *.tgz ]]; then
       mkdir -p "${INSTALL_DIR}/scripts"
       cp -R "${SCRIPTS_SRC}/." "${INSTALL_DIR}/scripts/"
     fi
+    HAS_PULL_SCRIPT=1
   fi
 
   ASSETS_SRC=""
@@ -284,6 +303,7 @@ if [[ "$ASSET" == *.tar.gz || "$ASSET" == *.tgz ]]; then
   fi
 else
   install -m 0755 "${TMP_DIR}/${ASSET}" "${INSTALL_DIR}/vx"
+  echo "[vx] Warning: installed standalone binary '${ASSET}' without bundled share/blackwellxceed/scripts (vx pull requires a full .tar.gz release archive or source install)." >&2
 fi
 
 echo "[vx] Installed to ${INSTALL_DIR}/vx"
@@ -301,6 +321,8 @@ esac
 echo ""
 echo "Quick Start:"
 echo "  vx probe"
-echo "  vx pull --list"
+if [[ "$HAS_PULL_SCRIPT" -eq 1 ]]; then
+  echo "  vx pull --list"
+fi
 echo "  vx list"
 echo "  vx serve <model.gguf|model.fitq|dir>"

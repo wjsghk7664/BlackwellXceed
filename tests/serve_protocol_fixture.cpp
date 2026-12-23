@@ -17,6 +17,7 @@
 #include "spec/drafter_file.h"
 #include "spec/prose.h"
 #include "spec/sampler.h"
+#include "vision/vision_model.h"
 
 #include <httplib/httplib.h>
 #include <nlohmann/json.hpp>
@@ -6744,11 +6745,20 @@ void test_v040_usability_suite() {
                 r_ui->body.find("makeMsgId") != std::string::npos &&
                 r_ui->body.find("mergeChatPair") != std::string::npos &&
                 r_ui->body.find("editEpoch") != std::string::npos &&
+                r_ui->body.find("streamEditEpoch") != std::string::npos &&
+                r_ui->body.find("withStoreLock") != std::string::npos &&
+                r_ui->body.find("navigator.locks") != std::string::npos &&
+                r_ui->body.find("stripDraftsForStorage") != std::string::npos &&
+                r_ui->body.find("replaceMsgId") != std::string::npos &&
+                r_ui->body.find("canCommitRegen") != std::string::npos &&
+                r_ui->body.find("sawFinishReason") != std::string::npos &&
+                r_ui->body.find("d.default_max_tokens > 0") != std::string::npos &&
+                r_ui->body.find("parsedMaxTok >= 1") != std::string::npos &&
                 r_ui->body.find("isChatDeleted") != std::string::npos &&
                 r_ui->body.find("ev && ev.error") != std::string::npos &&
                 r_ui->body.find("bx_deleted") != std::string::npos &&
                 r_ui->body.find("window.addEventListener(\"storage\"") != std::string::npos,
-            "v040: GET /ui serves hardened BlackwellXceed WebUI with message-ID multi-tab merge + SSE error + auto-load");
+            "v040: GET /ui serves hardened BlackwellXceed WebUI with Web Locks, editEpoch, non-destructive regen, draft exclusion & max_tokens guard");
     }
 
     // 2c. Publish active API -> /health becomes 200 ok with loaded:true & model; /v1/models & /api/tags list full catalog
@@ -7561,7 +7571,7 @@ void test_v040_usability_suite() {
           "r1-p0-1: bare 'm' refused as ambiguous when m.gguf + m.fitq + org/m.gguf coexist");
 
     check(!vx::serve::remove_cached_serve_model("extonly", rem_id, rem_err, cache_a, {ext_models}) &&
-              rem_err.find("ambiguous") != std::string::npos &&
+              (rem_err.find("ambiguous") != std::string::npos || rem_err.find("external") != std::string::npos) &&
               fs::exists(cache_a / "org" / "extonly.gguf", ec) && fs::exists(ext_models / "extonly.gguf", ec),
           "r1-p0-1: bare 'extonly' refused when colliding with external ./models entry shown by vx list");
 
@@ -8132,6 +8142,396 @@ void test_v040_usability_suite() {
       if (active_rt && active_rt->sched) active_rt->sched->stop();
       svr.stop();
       active_rt.reset();
+    }
+  }
+
+  // 10) Codex Round 2 Comprehensive P0/P1 Regression Suite:
+  //    10a. P0-1: Unified list/rm final ID index (cache/m + models/m; external models/org/m + cache/org__m/other)
+  //    10b. P0-2: Strict DS41 owned-file manifest/index resolution preserving unowned adapter_model.safetensors & qwen.gguf
+  //    10c. P0-3: Transactional delete checked rollback (`rbec`) + logical commit to .vx_trash + unlink failure reporting
+  //    10d. P1-1: Non-recursive state_mu lock: chat during initial loading & after unload returns 503 promptly + /health responsive
+  //    10e. P1-5, P1-6, P1-7, P1-8 + Multi-line TOML: VX_DRAFTER=off / VX_MMPROJ=off normalization, rejected mmproj suppression,
+  //         Qwen HF DFlash2 -> dflash2-dir vs Gemma4 HF DFlash -> drafter, mixed DS41+Qwen+nested dir scan, multi-line TOML array
+  {
+    std::error_code ec;
+    auto write_synth_gguf = [](const fs::path& p,
+                               const std::vector<std::pair<std::string, std::string>>& str_kvs,
+                               const std::vector<std::pair<std::string, uint32_t>>& u32_kvs = {}) {
+      std::ofstream out(p, std::ios::binary);
+      auto put_u32 = [&](uint32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); };
+      auto put_u64 = [&](uint64_t v) { out.write(reinterpret_cast<const char*>(&v), 8); };
+      auto put_str = [&](const std::string& s) {
+        put_u64(static_cast<uint64_t>(s.size()));
+        if (!s.empty()) out.write(s.data(), static_cast<std::streamsize>(s.size()));
+      };
+      out.write("GGUF", 4);
+      put_u32(3);  // GGUF v3
+      put_u64(0);  // tensor_count
+      put_u64(static_cast<uint64_t>(str_kvs.size() + u32_kvs.size()));
+      for (const auto& [k, v] : str_kvs) {
+        put_str(k);
+        put_u32(8);  // GGUF_TYPE_STRING
+        put_str(v);
+      }
+      for (const auto& [k, v] : u32_kvs) {
+        put_str(k);
+        put_u32(4);  // GGUF_TYPE_UINT32
+        put_u32(v);
+      }
+    };
+
+    // 10a. P0-1: Unified final ID index between list and rm
+    {
+      const fs::path r2a = fs::temp_directory_path() / "vx_codex_r2_p01_unified";
+      fs::remove_all(r2a, ec);
+      const fs::path cache_d = r2a / "cache";
+      const fs::path ext_d = r2a / "models";
+      fs::create_directories(cache_d / "org__m", ec);
+      fs::create_directories(ext_d / "org", ec);
+      {
+        std::ofstream(cache_d / "m.gguf", std::ios::binary) << "CACHE_M";
+        std::ofstream(ext_d / "m.gguf", std::ios::binary) << "EXT_M";
+        std::ofstream(ext_d / "org" / "m.gguf", std::ios::binary) << "EXT_ORG_M";
+        std::ofstream(cache_d / "org__m" / "other.gguf", std::ios::binary) << "CACHE_OTHER";
+      }
+      const auto listed = vx::serve::list_cached_serve_models({ext_d}, cache_d);
+      auto has_listed = [&](std::string_view id) {
+        return std::any_of(listed.begin(), listed.end(), [&](const auto& it) { return it.id == id; });
+      };
+      check(has_listed("cache/m") && has_listed("models/m") && has_listed("org/m") && has_listed("org__m/other"),
+            "r2-p0-1: list_cached_serve_models builds unified disambiguated IDs across cache + external models");
+
+      std::string rid, rerr;
+      check(!vx::serve::remove_cached_serve_model("m", rid, rerr, cache_d, {ext_d}) &&
+                rerr.find("ambiguous") != std::string::npos &&
+                fs::exists(cache_d / "m.gguf", ec) && fs::exists(ext_d / "m.gguf", ec),
+            "r2-p0-1: rm('m') refuses when cache/m.gguf and models/m.gguf coexist");
+      check(!vx::serve::remove_cached_serve_model("models/m", rid, rerr, cache_d, {ext_d}) &&
+                rerr.find("external") != std::string::npos &&
+                fs::exists(cache_d / "m.gguf", ec) && fs::exists(ext_d / "m.gguf", ec),
+            "r2-p0-1: rm('models/m') refuses external entry immediately");
+      check(!vx::serve::remove_cached_serve_model("org/m", rid, rerr, cache_d, {ext_d}) &&
+                rerr.find("external") != std::string::npos &&
+                fs::exists(ext_d / "org" / "m.gguf", ec) &&
+                fs::exists(cache_d / "org__m" / "other.gguf", ec),
+            "r2-p0-1: rm('org/m') refuses external models/org/m.gguf WITHOUT falling through to cache/org__m repo delete");
+      check(vx::serve::remove_cached_serve_model("cache/m", rid, rerr, cache_d, {ext_d}) &&
+                rid == "cache/m" && !fs::exists(cache_d / "m.gguf", ec) && fs::exists(ext_d / "m.gguf", ec),
+            "r2-p0-1: rm('cache/m') removes ONLY the exact cached entry and leaves external models/m.gguf untouched");
+      fs::remove_all(r2a, ec);
+    }
+
+    // 10b. P0-2: Strict DS41 owned-file manifest/index resolution preserving unowned safetensors & gguf
+    {
+      const fs::path r2b = fs::temp_directory_path() / "vx_codex_r2_p02_ds41_owned";
+      fs::remove_all(r2b, ec);
+      const fs::path ddir = r2b / "ds41_strict";
+      fs::create_directories(ddir, ec);
+      {
+        std::ofstream(ddir / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
+        std::ofstream(ddir / "core-00001-of-00001.vxds", std::ios::binary) << "DS41_VXDS";
+        std::ofstream(ddir / "model.safetensors.index.json", std::ios::binary)
+            << R"({"metadata":{},"weight_map":{"model.embed_tokens.weight":"model-00001-of-00001.safetensors"}})";
+        std::ofstream(ddir / "model-00001-of-00001.safetensors", std::ios::binary) << "OWNED_SF";
+        std::ofstream(ddir / "adapter_model.safetensors", std::ios::binary) << "KEEP_UNOWNED_ADAPTER";
+        write_synth_gguf(ddir / "qwen.gguf", {{"general.architecture", "qwen35moe"}});
+        std::ofstream(ddir / "notes.txt", std::ios::binary) << "KEEP_NOTES";
+      }
+      std::string rid, rerr;
+      check(vx::serve::remove_cached_serve_model("ds41_strict", rid, rerr, r2b) &&
+                !fs::exists(ddir / "manifest.json", ec) &&
+                !fs::exists(ddir / "core-00001-of-00001.vxds", ec) &&
+                !fs::exists(ddir / "model.safetensors.index.json", ec) &&
+                !fs::exists(ddir / "model-00001-of-00001.safetensors", ec) &&
+                fs::exists(ddir / "adapter_model.safetensors", ec) &&
+                fs::exists(ddir / "qwen.gguf", ec) &&
+                fs::exists(ddir / "notes.txt", ec),
+            "r2-p0-2: DS41 rm deletes strictly manifest/index-owned files and preserves unowned adapter_model.safetensors & qwen.gguf");
+      fs::remove_all(r2b, ec);
+    }
+
+    // 10c. P0-3: Transactional delete checked rollback + logical commit to .vx_trash + unlink failure reporting
+    {
+      const fs::path r2c = fs::temp_directory_path() / "vx_codex_r2_p03_tx";
+      fs::remove_all(r2c, ec);
+      fs::create_directories(r2c, ec);
+      const fs::path s1 = r2c / "sh-00001-of-00002.gguf";
+      const fs::path s2 = r2c / "sh-00002-of-00002.gguf";
+      std::ofstream(s1, std::ios::binary) << "S1";
+      std::ofstream(s2, std::ios::binary) << "S2";
+
+      // (1) Staging failure on 2nd shard with clean rollback
+      {
+        int rename_n = 0;
+        vx::serve::detail::DeleteTxOps ops;
+        ops.rename_fn = [&](const fs::path& from, const fs::path& to, std::error_code& oec) {
+          ++rename_n;
+          if (rename_n == 2) {
+            oec = std::make_error_code(std::errc::permission_denied);
+            return;
+          }
+          fs::rename(from, to, oec);
+        };
+        std::string derr;
+        const bool ok = vx::serve::detail::transactional_delete_files_in_root({s1, s2}, r2c, r2c, "sh", derr, {}, &ops);
+        check(!ok && fs::exists(s1, ec) && fs::exists(s2, ec),
+              "r2-p0-3: staging failure on shard 2 fails and restores shard 1 intact");
+      }
+
+      // (2) Injected rollback rename failure (`rbec`) is checked and loudly reported (NEVER silently ignored!)
+      {
+        int rename_n = 0;
+        vx::serve::detail::DeleteTxOps ops;
+        ops.rename_fn = [&](const fs::path& from, const fs::path& to, std::error_code& oec) {
+          ++rename_n;
+          if (rename_n == 2 || rename_n == 3) {  // fail 2nd stage AND rollback of 1st
+            oec = std::make_error_code(std::errc::io_error);
+            return;
+          }
+          fs::rename(from, to, oec);
+        };
+        std::string derr;
+        const bool ok = vx::serve::detail::transactional_delete_files_in_root({s1, s2}, r2c, r2c, "sh", derr, {}, &ops);
+        check(!ok && derr.find("rollback FAILED") != std::string::npos,
+              "r2-p0-3: failed rollback rename (rbec) is explicitly reported instead of ignored");
+        // Restore s1 from stage for next test
+        fs::remove_all(r2c, ec);
+        fs::create_directories(r2c, ec);
+        std::ofstream(s1, std::ios::binary) << "S1";
+        std::ofstream(s2, std::ios::binary) << "S2";
+      }
+
+      // (3) Injected physical unlink failure AFTER atomic logical commit to .vx_trash/<nonce>:
+      //     zero files remain visible in active cache dir AND caller receives explicit error naming remaining path!
+      {
+        int remove_n = 0;
+        vx::serve::detail::DeleteTxOps ops;
+        ops.remove_fn = [&](const fs::path& p, std::error_code& oec) -> bool {
+          ++remove_n;
+          if (remove_n == 2) {
+            oec = std::make_error_code(std::errc::device_or_resource_busy);
+            return false;
+          }
+          return fs::remove(p, oec);
+        };
+        std::string derr;
+        const bool ok = vx::serve::detail::transactional_delete_files_in_root({s1, s2}, r2c, r2c, "sh", derr, {}, &ops);
+        check(!ok && !fs::exists(s1, ec) && !fs::exists(s2, ec) &&
+                  derr.find("logical delete committed") != std::string::npos &&
+                  derr.find("physical cleanup failed") != std::string::npos &&
+                  vx::serve::scan_serve_models_dir(r2c).empty(),
+              "r2-p0-3: physical unlink failure after logical commit leaves 0 active shards and reports remaining .vx_trash path");
+      }
+      fs::remove_all(r2c, ec);
+    }
+
+    // 10d. P1-1: Non-recursive state_mu lock when inference arrives during loading OR after unload
+    {
+      const std::string tmpl_src = "{%- for m in messages -%}{{ m['content'] }}{%- endfor -%}";
+      auto vd = make_test_vocab(tmpl_src);
+      vx::serve::Tokenizer tok(vd);
+      vx::serve::ChatTemplate tmpl(tmpl_src, "", "<|im_end|>");
+      auto trie = make_trie(tok);
+      ScriptedBackend be_u(tok.n_vocab(), tok.data().eos);
+      vx::serve::SchedConfig sc_u;
+      sc_u.max_active = 2;
+      sc_u.park_slots = 0;
+      vx::serve::Scheduler sched_u(be_u, sc_u);
+      vx::serve::ApiConfig ac_u;
+      ac_u.model_id = "r2-p1-1-model";
+      ac_u.thinking_default = false;
+      vx::serve::Api api_u(sched_u, tok, &tmpl, trie, ac_u);
+
+      vx::serve::HttpConfig hc_u;
+      hc_u.host = "127.0.0.1";
+      hc_u.port = 0;
+      hc_u.threads = 4;
+      vx::serve::HttpServer svr_u(static_cast<vx::serve::Api*>(nullptr), hc_u);
+      svr_u.set_loading_state(true, "r2-p1-1-model");
+      svr_u.set_swap_handler([&](const std::string&, std::function<void(vx::serve::Api*)> pub) -> vx::serve::HttpReply {
+        pub(&api_u);
+        return vx::serve::HttpReply{200, "application/json", R"({"status":"loaded","loaded":true})"};
+      });
+      svr_u.set_unload_handler([&](std::function<void(vx::serve::Api*)> pub) -> vx::serve::HttpReply {
+        pub(nullptr);
+        return vx::serve::HttpReply{200, "application/json", R"({"status":"unloaded","loaded":false})"};
+      });
+      svr_u.start();
+
+      std::mutex lmu;
+      std::condition_variable lcv;
+      bool loader_in = false, release_l = false;
+      std::string init_err;
+      std::thread lth([&]() {
+        (void)svr_u.load_initial_api(
+            "r2-p1-1-model",
+            [&]() -> vx::serve::Api* {
+              {
+                std::lock_guard lk(lmu);
+                loader_in = true;
+              }
+              lcv.notify_all();
+              std::unique_lock lk(lmu);
+              lcv.wait_for(lk, std::chrono::seconds(5), [&] { return release_l; });
+              return &api_u;
+            },
+            init_err);
+      });
+      {
+        std::unique_lock lk(lmu);
+        lcv.wait_for(lk, std::chrono::seconds(5), [&] { return loader_in; });
+      }
+
+      httplib::Client cli_u("127.0.0.1", svr_u.port());
+      cli_u.set_read_timeout(3);
+      auto r_chat_loading = cli_u.Post("/v1/chat/completions",
+                                       R"({"model":"r2-p1-1-model","messages":[{"role":"user","content":"hi"}]})",
+                                       "application/json");
+      auto r_health_loading = cli_u.Get("/health");
+      check(r_chat_loading && r_chat_loading->status == 503 &&
+                r_chat_loading->body.find("loading") != std::string::npos,
+            "r2-p1-1: POST /v1/chat/completions while loading returns 503 promptly without state_mu recursive deadlock");
+      check(r_health_loading && r_health_loading->status == 503 &&
+                json::parse(r_health_loading->body)["status"] == "loading",
+            "r2-p1-1: subsequent GET /health responds promptly after loading-state 503");
+
+      {
+        std::lock_guard lk(lmu);
+        release_l = true;
+      }
+      lcv.notify_all();
+      lth.join();
+
+      // Unload model -> POST /v1/chat/completions must return 503 promptly without deadlock AND /health stays responsive!
+      auto r_un = cli_u.Post("/v1/models/unload", "{}", "application/json");
+      check(r_un && r_un->status == 200, "r2-p1-1: POST /v1/models/unload -> 200");
+      auto r_chat_unloaded = cli_u.Post("/v1/chat/completions",
+                                        R"({"messages":[{"role":"user","content":"hi"}]})",
+                                        "application/json");
+      auto r_health_unloaded = cli_u.Get("/health");
+      check(r_chat_unloaded && r_chat_unloaded->status == 503,
+            "r2-p1-1: POST /v1/chat/completions after unload returns 503 promptly without state_mu recursive deadlock");
+      check(r_health_unloaded && r_health_unloaded->status == 200 &&
+                json::parse(r_health_unloaded->body)["loaded"] == false,
+            "r2-p1-1: subsequent GET /health responds 200 loaded=false promptly after unloaded 503");
+
+      sched_u.stop();
+      svr_u.stop();
+    }
+
+    // 10e. P1-5, P1-6, P1-7, P1-8 + Multi-line TOML array parsing
+    {
+      const fs::path r2e = fs::temp_directory_path() / "vx_codex_r2_p15_18";
+      fs::remove_all(r2e, ec);
+      const fs::path d_qwen = r2e / "qwen_bundle";
+      const fs::path d_g4 = r2e / "gemma4_bundle";
+      const fs::path d_mixed = r2e / "mixed_root";
+      fs::create_directories(d_qwen / "qwen_dflash2_hf", ec);
+      fs::create_directories(d_g4 / "gemma4_dflash_hf", ec);
+      fs::create_directories(d_mixed / "org" / "repo", ec);
+      {
+        // Qwen model + incompatible Gemma mmproj (projection_dim=2816 != 2048) + compatible Qwen HF DFlash2 dir
+        write_synth_gguf(d_qwen / "qwen-Q4.gguf", {{"general.architecture", "qwen35moe"}}, {{"qwen35moe.embedding_length", 2048}});
+        write_synth_gguf(d_qwen / "mmproj-gemma.gguf", {{"clip.projector_type", "gemma4"}}, {{"clip.vision.projection_dim", 2816}});
+        std::ofstream(d_qwen / "qwen_dflash2_hf" / "config.json", std::ios::binary)
+            << R"({"model_type":"dflash","hidden_size":2048,"target_layer_ids":[1,5,10,20,35]})";
+        std::ofstream(d_qwen / "qwen_dflash2_hf" / "model.safetensors", std::ios::binary) << "DFLASH2_SF";
+
+        // Gemma 4 model + valid Gemma 4 HF SafeTensors DFlash dir + incompatible .vxd
+        write_synth_gguf(d_g4 / "gemma4-26b.gguf", {{"general.architecture", "gemma4"}}, {{"gemma4.embedding_length", 2816}});
+        std::ofstream(d_g4 / "gemma4_dflash_hf" / "config.json", std::ios::binary)
+            << R"({"model_type":"gemma4_dflash","hidden_size":2816,"target_layer_ids":[2,8,16,24]})";
+        std::ofstream(d_g4 / "gemma4_dflash_hf" / "model.safetensors", std::ios::binary) << "G4_DFLASH_SF";
+        std::ofstream(d_g4 / "wrong-mtp.vxd", std::ios::binary) << "WRONG_VXD";
+
+        // Mixed directory: DeepSeek V4.1 GGUF + Qwen GGUF + nested org/repo/b.gguf
+        write_synth_gguf(d_mixed / "ds41_main.gguf", {{"general.architecture", "deepseek_v41"}});
+        write_synth_gguf(d_mixed / "qwen_main.gguf", {{"general.architecture", "qwen35moe"}});
+        write_synth_gguf(d_mixed / "org" / "repo" / "b.gguf", {{"general.architecture", "qwen35moe"}});
+      }
+
+      // P1-6 & P1-7 on Qwen bundle
+      const auto bq = vx::serve::discover_serve_bundle(d_qwen / "qwen-Q4.gguf");
+      check(bq.vision_path.empty() && bq.vision_external_suppressed,
+            "r2-p1-6: Qwen + incompatible mmproj-gemma.gguf suppresses external mmproj auto-rediscovery");
+      check(bq.drafter_path.empty() && bq.dflash_dir.filename() == "qwen_dflash2_hf",
+            "r2-p1-7: Qwen HF DFlash2 directory routes to dflash_dir and NOT GGUF/MTP drafter_path");
+      check(vx::vision::discover_mmproj_path((d_qwen / "qwen-Q4.gguf").string(), "", 2048).empty(),
+            "r2-p1-6: vision::discover_mmproj_path filters out projection_dim-mismatched mmproj-gemma.gguf");
+
+      // P1-7 on Gemma 4 bundle
+      const auto bg4 = vx::serve::discover_serve_bundle(d_g4 / "gemma4-26b.gguf");
+      check(bg4.drafter_path.filename() == "gemma4_dflash_hf" && bg4.dflash_dir.empty(),
+            "r2-p1-7: Gemma 4 HF SafeTensors DFlash dir routes to drafter_path while incompatible .vxd is ignored");
+
+      // P1-5 & P1-6 & P1-7 through resolve_serve_bundle_opts (including VX_DRAFTER=off & VX_MMPROJ=off)
+      struct EnvRestore {
+        std::string key;
+        std::optional<std::string> prev;
+        explicit EnvRestore(const char* k) : key(k) {
+          if (const char* v = std::getenv(k)) prev = std::string(v);
+        }
+        void set(const char* v) const {
+#if defined(_WIN32)
+          _putenv_s(key.c_str(), v ? v : "");
+#else
+          if (v && *v) setenv(key.c_str(), v, 1);
+          else unsetenv(key.c_str());
+#endif
+        }
+        ~EnvRestore() {
+          set(prev ? prev->c_str() : "");
+        }
+      };
+      {
+        EnvRestore g_dr("VX_DRAFTER"), g_mm("VX_MMPROJ"), g_d2("VX_DFLASH2_MODEL");
+        g_dr.set("");
+        g_mm.set("");
+        g_d2.set("");
+        std::string qpath = (d_qwen / "qwen-Q4.gguf").string();
+        std::vector<char*> av = {const_cast<char*>("vx"), const_cast<char*>("serve"), const_cast<char*>(qpath.c_str())};
+        const auto opts_def = vx::serve::resolve_serve_bundle_opts(static_cast<int>(av.size()), av.data(), 2);
+        check(opts_def.count("drafter") == 0 && opts_def.count("dflash2-dir") == 1 &&
+                  opts_def.at("dflash2-dir").find("qwen_dflash2_hf") != std::string::npos &&
+                  opts_def.count("mmproj") == 0 && opts_def.count("no-external-mmproj") == 1,
+              "r2-p1-6/7: resolve_serve_bundle_opts routes Qwen HF DFlash2 -> dflash2-dir and sets no-external-mmproj=1");
+
+        g_dr.set("off");
+        g_mm.set("off");
+        const auto opts_off = vx::serve::resolve_serve_bundle_opts(static_cast<int>(av.size()), av.data(), 2);
+        check(opts_off.count("drafter") == 0 && opts_off.count("dflash2-dir") == 0 &&
+                  opts_off.count("no-drafter") == 1 && opts_off.at("no-drafter") == "1" &&
+                  opts_off.count("mmproj") == 1 && opts_off.at("mmproj") == "off" &&
+                  opts_off.count("no-vision") == 1,
+              "r2-p1-5: VX_DRAFTER=off & VX_MMPROJ=off normalize to no-drafter=1 and mmproj=off (never drafter='off')");
+      }
+
+      // P1-8: Mixed root with DS41 GGUF + Qwen GGUF + nested org/repo/b.gguf discovers ALL 3 individually
+      const auto sc_mix = vx::serve::scan_serve_models_dir(d_mixed);
+      auto has_mix = [&](std::string_view id) {
+        return std::any_of(sc_mix.begin(), sc_mix.end(), [&](const auto& b) { return b.model_id == id; });
+      };
+      check(sc_mix.size() == 3 && has_mix("ds41_main") && has_mix("qwen_main") && has_mix("org/repo/b"),
+            "r2-p1-8: mixed directory with DS41 GGUF + Qwen GGUF + nested org/repo/b.gguf discovers all 3 models");
+
+      // Bonus: Multi-line TOML models_dir array
+      const fs::path ml_toml = r2e / "multiline.toml";
+      {
+        std::ofstream out(ml_toml, std::ios::binary);
+        out << "[serve]\n"
+            << "models_dir = [\n"
+            << "  \"dirA\",\n"
+            << "  \"dirB\"\n"
+            << "]\n"
+            << "port = 8099\n";
+      }
+      std::map<std::string, std::string> cfg_kv;
+      std::string cfg_err;
+      check(vx::serve::load_serve_config_file(ml_toml, cfg_kv, cfg_err) &&
+                cfg_kv["models-dir"] == "dirA\ndirB" && cfg_kv["port"] == "8099",
+            "r2-bonus: multi-line TOML models_dir array parses into newline-delimited roots");
+
+      fs::remove_all(r2e, ec);
     }
   }
 }

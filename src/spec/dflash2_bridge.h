@@ -17,10 +17,13 @@ namespace vx::exec { struct WindowHeader; }
 
 namespace vx::spec::dflash2 {
 
-bool enabled();          // true if VX_DFLASH2_MODEL or VX_DFLASH2_TAP_DIR is set
-bool live_enabled();     // true if VX_DFLASH2_MODEL is set
+bool enabled();          // true if VX_DFLASH2_MODEL (or runtime model dir) or VX_DFLASH2_TAP_DIR is set
+bool live_enabled();     // true if VX_DFLASH2_MODEL or runtime auto-discovered DFlash2 model dir is active
 bool tap_dump_enabled(); // true if VX_DFLASH2_TAP_DIR is set
 bool mtp_hid_dump_enabled(); // true if VX_DFLASH2_TAP_DIR and VX_DFLASH2_DUMP_MTP_HID=1
+// Runtime override for auto-discovered Qwen HF DFlash2 directory (used when VX_DFLASH2_MODEL env is unset).
+void set_runtime_model_dir(const std::string& dir);
+std::string active_model_dir();
 TapConfig resolve_tap_config(int hidden_size, int target_body_layers);
 
 // Fixed-address tap buffer on the target terminal GPU (`E->last_stage`), layout [max_rows, 5, H] fp16.

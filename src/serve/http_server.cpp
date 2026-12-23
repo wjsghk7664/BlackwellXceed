@@ -347,21 +347,21 @@ struct HttpServer::Impl {
                              (!has_catalog && !strict_single_model);
           if (id_ok) {
             if (max_concurrent_req > 0 && inflight >= max_concurrent_req) {
-              return {{}, unavailable_reply(/*busy=*/true), true};
+              return {{}, unavailable_reply_locked(/*busy=*/true), true};
             }
             ++inflight;
             return {std::make_shared<ApiLease>(this, active_api), {}, false};
           }
         }
         if (!has_catalog) {
-          if (!active_api) return {{}, unavailable_reply(false), false};
+          if (!active_api) return {{}, unavailable_reply_locked(false), false};
           return {{},
                   HttpReply{404, "application/json",
                             json_error("model '" + req_model + "' not found", "invalid_request_error", "model", "model_not_found")},
                   false};
         }
         if (req_model.empty()) {
-          return {{}, unavailable_reply(false), false};
+          return {{}, unavailable_reply_locked(false), false};
         }
         for (const auto& entry : catalog) {
           if (matches_id(entry.id, req_model)) {
@@ -396,7 +396,7 @@ struct HttpServer::Impl {
         }
         if (active_api && active_api->model_id() == matched_cat_id) {
           if (max_concurrent_req > 0 && inflight >= max_concurrent_req) {
-            return {{}, unavailable_reply(/*busy=*/true), true};
+            return {{}, unavailable_reply_locked(/*busy=*/true), true};
           }
           ++inflight;
           return {std::make_shared<ApiLease>(this, active_api), {}, false};
@@ -421,7 +421,7 @@ struct HttpServer::Impl {
         }
         if (active_api && matches_id(active_api->model_id(), req_model)) {
           if (max_concurrent_req > 0 && inflight >= max_concurrent_req) {
-            return {{}, unavailable_reply(/*busy=*/true), true};
+            return {{}, unavailable_reply_locked(/*busy=*/true), true};
           }
           ++inflight;
           return {std::make_shared<ApiLease>(this, active_api), {}, false};
@@ -709,19 +709,11 @@ struct HttpServer::Impl {
         });
   }
 
-  HttpReply unavailable_reply(bool busy) const {
+  static HttpReply unavailable_reply_from_state(bool busy, bool is_loading, bool is_swapping,
+                                                const std::string& pmodel) {
     if (busy) {
       return HttpReply{503, "application/json",
                        R"({"error":{"message":"server_busy: HTTP worker capacity reached","type":"server_error","code":"server_busy"}})"};
-    }
-    bool is_loading = false;
-    bool is_swapping = false;
-    std::string pmodel;
-    {
-      std::lock_guard lk(state_mu);
-      is_loading = loading;
-      is_swapping = swapping;
-      pmodel = pending_model;
     }
     if (is_loading) {
       nlohmann::ordered_json j = {
@@ -736,6 +728,25 @@ struct HttpServer::Impl {
     }
     return HttpReply{503, "application/json",
                      R"({"error":{"message":"no model loaded; POST /v1/models/load first","type":"server_error","code":"no_model_loaded"}})"};
+  }
+
+  // Caller ALREADY holds `state_mu` (never re-locks non-recursive `state_mu`).
+  HttpReply unavailable_reply_locked(bool busy) const {
+    return unavailable_reply_from_state(busy, loading, swapping, pending_model);
+  }
+
+  HttpReply unavailable_reply(bool busy) const {
+    if (busy) return unavailable_reply_from_state(true, false, false, {});
+    bool is_loading = false;
+    bool is_swapping = false;
+    std::string pmodel;
+    {
+      std::lock_guard lk(state_mu);
+      is_loading = loading;
+      is_swapping = swapping;
+      pmodel = pending_model;
+    }
+    return unavailable_reply_from_state(false, is_loading, is_swapping, pmodel);
   }
 
   void routes() {

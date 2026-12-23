@@ -400,18 +400,29 @@ bool is_drafter_compatible_with_main(const fs::path& main_model,
     return false;
   }
   if (main_arch.find("mistral5") != std::string::npos || main_arch.find("nemochonk") != std::string::npos) {
-    // Mistral 5 uses embedded MTP, not external Qwen .vxd or HF DFlash2 dirs.
+    // Mistral 5 uses embedded MTP, not external Qwen .vxd or HF DFlash dirs.
     if (ends_with_ci(dr_name, ".vxd") || is_hf_dflash) return false;
   }
   if (main_arch.find("gemma") != std::string::npos) {
-    if (ends_with_ci(dr_name, ".vxd") || is_hf_dflash) return false;
+    // Gemma 4 supports DFlash GGUF and HF SafeTensors DFlash dirs (gemma4_engine.cu:744-768), NOT Qwen .vxd.
+    if (ends_with_ci(dr_name, ".vxd")) return false;
+    if (is_hf_dflash) {
+      const std::string cfg = to_lower_ascii(read_small_text_prefix(drafter_path / "config.json", 16384));
+      if (!cfg.empty() && cfg.find("gemma") == std::string::npos &&
+          (cfg.find("qwen") != std::string::npos || cfg.find("llama") != std::string::npos ||
+           cfg.find("mistral") != std::string::npos || cfg.find("deepseek") != std::string::npos)) {
+        return false;
+      }
+    }
+    return true;
   }
   if (is_hf_dflash) {
     const std::string cfg = to_lower_ascii(read_small_text_prefix(drafter_path / "config.json", 16384));
     if (!cfg.empty() && !main_arch.empty()) {
       if (main_arch.find("qwen") != std::string::npos &&
           cfg.find("qwen") == std::string::npos &&
-          (cfg.find("llama") != std::string::npos || cfg.find("mistral") != std::string::npos || cfg.find("gemma") != std::string::npos)) {
+          (cfg.find("llama") != std::string::npos || cfg.find("mistral") != std::string::npos ||
+           cfg.find("gemma") != std::string::npos || cfg.find("deepseek") != std::string::npos)) {
         return false;
       }
     }
@@ -470,63 +481,213 @@ bool is_hf_dflash_dir(const fs::path& dir) {
   return false;
 }
 
-// Mirrors `src/ds41/vxds_format.cpp:1000-1025, 1157-1172` DeepSeek-V4.1 directory detection rules.
-bool is_ds41_bundle_dir(const fs::path& dir) {
+bool dir_has_ds41_config_json(const fs::path& dir) {
   std::error_code ec;
-  if (!fs::is_directory(dir, ec)) return false;
+  if (!fs::is_regular_file(dir / "config.json", ec)) return false;
+  const std::string head = read_small_text_prefix(dir / "config.json", 65536);
+  return head.find("engram_layer_ids") != std::string::npos ||
+         head.find("csa_kv_source_layer_ids") != std::string::npos ||
+         contains_ci(head, "deepseek_v41") ||
+         contains_ci(head, "deepseekv4") ||
+         contains_ci(head, "deepseek_v3") ||
+         contains_ci(head, "ds41");
+}
+
+bool dir_has_ds41_manifest_json(const fs::path& dir) {
+  std::error_code ec;
   if (fs::is_regular_file(dir / "ds41_manifest.json", ec)) return true;
   if (fs::is_regular_file(dir / "manifest.json", ec)) {
     const std::string man = read_small_text_prefix(dir / "manifest.json", 65536);
     if (contains_ci(man, "deepseek_v41")) return true;
   }
-  if (fs::is_regular_file(dir / "config.json", ec)) {
-    const std::string head = read_small_text_prefix(dir / "config.json", 65536);
-    if (head.find("engram_layer_ids") != std::string::npos ||
-        head.find("csa_kv_source_layer_ids") != std::string::npos ||
-        contains_ci(head, "deepseek_v41") ||
-        contains_ci(head, "deepseekv4") ||
-        contains_ci(head, "deepseek_v3") ||
-        contains_ci(head, "ds41")) {
-      if (fs::is_regular_file(dir / "model.safetensors.index.json", ec) ||
-          fs::is_regular_file(dir / "model.safetensors", ec)) {
-        return true;
-      }
-      for (const auto& ent : fs::directory_iterator(dir, ec)) {
-        if (!ent.is_regular_file(ec)) continue;
-        const std::string fn = to_lower_ascii(vx::platform::path_to_utf8(ent.path().filename()));
-        if (ends_with_ci(fn, ".vxds") || (ends_with_ci(fn, ".gguf") && !is_ds41_aux_gguf_filename(fn))) {
-          return true;
-        }
-      }
-    }
+  return false;
+}
+
+bool is_ds41_core_gguf_file(const fs::path& p) {
+  const std::string fn = to_lower_ascii(vx::platform::path_to_utf8(p.filename()));
+  if (!ends_with_ci(fn, ".gguf") || is_ds41_aux_gguf_filename(fn)) return false;
+  const std::string arch = peek_gguf_kv_string(p, "general.architecture");
+  return arch.rfind("deepseek_v41", 0) == 0;
+}
+
+// P1-8: A directory qualifies as a directory-level DS41 checkpoint ONLY when it has explicit DS41 directory
+// checkpoint structure (`ds41_manifest.json`, DS41 `manifest.json`, DS41 `config.json` + safetensors/vxds,
+// or `.vxds` core shards). A standalone `deepseek_v41.gguf` sitting in a mixed `--models-dir` root is
+// discovered as an individual GGUF entry alongside Qwen/other models and nested subdirectories!
+bool has_ds41_dir_checkpoint(const fs::path& dir) {
+  std::error_code ec;
+  if (!fs::is_directory(dir, ec)) return false;
+  if (dir_has_ds41_manifest_json(dir)) return true;
+  const bool ds_cfg = dir_has_ds41_config_json(dir);
+  if (ds_cfg && (fs::is_regular_file(dir / "model.safetensors.index.json", ec) ||
+                 fs::is_regular_file(dir / "model.safetensors", ec))) {
+    return true;
   }
   for (const auto& ent : fs::directory_iterator(dir, ec)) {
     if (!ent.is_regular_file(ec)) continue;
     const std::string fn = to_lower_ascii(vx::platform::path_to_utf8(ent.path().filename()));
     if (ends_with_ci(fn, ".vxds") && fn.find("dspark") == std::string::npos) return true;
-    if (ends_with_ci(fn, ".gguf") && !is_ds41_aux_gguf_filename(fn)) {
-      const std::string arch = peek_gguf_kv_string(ent.path(), "general.architecture");
-      if (arch.rfind("deepseek_v41", 0) == 0) return true;
+  }
+  return false;
+}
+
+// Check whether `dir` contains any unrelated non-DS41 standalone model files (e.g. `qwen.gguf`, `*.fitq`).
+bool dir_has_non_ds41_models(const fs::path& dir, const fs::path* enforce_canon_root = nullptr) {
+  std::error_code ec;
+  for (const auto& ent : fs::directory_iterator(dir, ec)) {
+    if (enforce_canon_root && is_symlink_or_reparse_point(ent.path())) continue;
+    if (!ent.is_regular_file(ec)) continue;
+    const std::string fn = vx::platform::path_to_utf8(ent.path().filename());
+    if (is_vision_filename(fn) || is_drafter_filename(fn) || is_ds41_aux_gguf_filename(fn)) continue;
+    if (ends_with_ci(fn, ".fitq")) return true;
+    if (ends_with_ci(fn, ".gguf") && !is_lora_filename_or_header(ent.path(), fn) && !is_ds41_core_gguf_file(ent.path())) {
+      return true;
     }
   }
   return false;
 }
 
-bool is_ds41_bundle_owned_file(std::string_view fname) {
-  const std::string lo = to_lower_ascii(fname);
-  if (ends_with_ci(lo, ".vxds") || ends_with_ci(lo, ".vxengram") || ends_with_ci(lo, ".vxvis") ||
-      ends_with_ci(lo, ".safetensors") || ends_with_ci(lo, ".gguf") ||
-      ends_with_ci(lo, ".vx_rev") || ends_with_ci(lo, ".bxd_rev")) {
-    return true;
+// P0-2: Build the EXACT set of filenames owned by a DS41 checkpoint directory from its manifest,
+// `model.safetensors.index.json` `weight_map`, exclusive VXDS files, and verified `deepseek_v41` GGUFs.
+// Unreferenced `.safetensors` (e.g. `adapter_model.safetensors`) and unrelated `.gguf` (e.g. `qwen.gguf`)
+// are NEVER treated as owned!
+std::vector<fs::path> collect_ds41_owned_files(const fs::path& dir,
+                                               const fs::path* enforce_canon_root = nullptr,
+                                               bool* security_violation = nullptr) {
+  std::vector<fs::path> result;
+  std::error_code ec;
+  if (!fs::is_directory(dir, ec)) return result;
+
+  std::set<std::string> dir_files_exact;
+  std::unordered_map<std::string, std::string> dir_files_lower;
+  for (const auto& ent : fs::directory_iterator(dir, ec)) {
+    if (!ent.is_regular_file(ec)) continue;
+    const std::string fn = vx::platform::path_to_utf8(ent.path().filename());
+    dir_files_exact.insert(fn);
+    dir_files_lower.emplace(to_lower_ascii(fn), fn);
   }
-  static const char* kMetaFiles[] = {
-      "ds41_manifest.json", "manifest.json", "config.json", "model.safetensors.index.json",
-      "tokenizer.json", "tokenizer_config.json", "tokenizer.model", "special_tokens_map.json",
-      "generation_config.json", "chat_template.jinja"};
-  for (const char* mf : kMetaFiles) {
-    if (lo == mf) return true;
+
+  std::set<std::string> owned;
+  auto mark_if_present = [&](const std::string& name) {
+    if (name.empty()) return;
+    const fs::path p = vx::platform::utf8_path(name);
+    const std::string leaf = vx::platform::path_to_utf8(p.filename());
+    if (dir_files_exact.count(leaf)) {
+      owned.insert(leaf);
+    } else if (auto it = dir_files_lower.find(to_lower_ascii(leaf)); it != dir_files_lower.end()) {
+      owned.insert(it->second);
+    }
+  };
+
+  auto extract_json_file_refs = [&](const fs::path& jp) {
+    const std::string raw = read_small_text_prefix(jp, 4 * 1024 * 1024);
+    if (raw.empty()) return;
+    try {
+      const auto j = nlohmann::json::parse(raw);
+      auto walk = [&](const nlohmann::json& node, auto&& self) -> void {
+        if (node.is_string()) {
+          mark_if_present(node.get<std::string>());
+        } else if (node.is_array()) {
+          for (const auto& el : node) self(el, self);
+        } else if (node.is_object()) {
+          for (const auto& [k, v] : node.items()) {
+            (void)k;
+            self(v, self);
+          }
+        }
+      };
+      walk(j, walk);
+    } catch (const std::exception&) {
+    }
+  };
+
+  const bool has_ds_manifest = dir_has_ds41_manifest_json(dir);
+  const bool has_ds_cfg = dir_has_ds41_config_json(dir);
+  if (fs::is_regular_file(dir / "ds41_manifest.json", ec)) {
+    owned.insert("ds41_manifest.json");
+    extract_json_file_refs(dir / "ds41_manifest.json");
   }
-  return false;
+  if (fs::is_regular_file(dir / "manifest.json", ec)) {
+    const std::string man = read_small_text_prefix(dir / "manifest.json", 65536);
+    if (contains_ci(man, "deepseek_v41")) {
+      owned.insert("manifest.json");
+      extract_json_file_refs(dir / "manifest.json");
+    }
+  }
+
+  // RawSafetensors index: own ONLY shards explicitly listed in `weight_map`, NEVER arbitrary `.safetensors`!
+  if ((has_ds_cfg || has_ds_manifest) && fs::is_regular_file(dir / "model.safetensors.index.json", ec)) {
+    owned.insert("model.safetensors.index.json");
+    const std::string raw = read_small_text_prefix(dir / "model.safetensors.index.json", 16 * 1024 * 1024);
+    try {
+      const auto j = nlohmann::json::parse(raw);
+      if (j.is_object() && j.contains("weight_map") && j["weight_map"].is_object()) {
+        for (const auto& [k, v] : j["weight_map"].items()) {
+          (void)k;
+          if (v.is_string()) mark_if_present(v.get<std::string>());
+        }
+      }
+    } catch (const std::exception&) {
+    }
+  } else if ((has_ds_cfg || has_ds_manifest) && fs::is_regular_file(dir / "model.safetensors", ec)) {
+    owned.insert("model.safetensors");
+  }
+
+  // Exclusive VXDS binary shards + verified deepseek_v41 GGUFs (never unreferenced unrelated `.gguf` like `qwen.gguf`).
+  bool has_ds_core = !owned.empty();
+  for (const auto& fn : dir_files_exact) {
+    const std::string lo = to_lower_ascii(fn);
+    if (ends_with_ci(lo, ".vxds") || ends_with_ci(lo, ".vxengram") || ends_with_ci(lo, ".vxvis")) {
+      owned.insert(fn);
+      has_ds_core = true;
+    } else if (ends_with_ci(lo, ".gguf")) {
+      const fs::path fp = dir / vx::platform::utf8_path(fn);
+      if (is_ds41_core_gguf_file(fp)) {
+        owned.insert(fn);
+        has_ds_core = true;
+      }
+    }
+  }
+  if (has_ds_core) {
+    for (const auto& fn : dir_files_exact) {
+      if (is_ds41_aux_gguf_filename(fn)) owned.insert(fn);
+    }
+  }
+
+  if (has_ds_cfg) owned.insert("config.json");
+  const bool mixed_models = dir_has_non_ds41_models(dir, enforce_canon_root);
+  if (!mixed_models) {
+    static const char* kSharedMeta[] = {
+        "tokenizer.json", "tokenizer_config.json", "tokenizer.model",
+        "special_tokens_map.json", "generation_config.json", "chat_template.jinja"};
+    for (const char* mf : kSharedMeta) mark_if_present(mf);
+  }
+
+  // Include revision markers (`.vx_rev`, `.bxd_rev`) ONLY for files already verified as owned.
+  std::vector<std::string> rev_add;
+  for (const auto& fn : owned) {
+    for (const char* ext : {".vx_rev", ".bxd_rev"}) {
+      const std::string cand = fn + ext;
+      if (dir_files_exact.count(cand)) rev_add.push_back(cand);
+    }
+  }
+  for (const auto& r : rev_add) owned.insert(r);
+
+  for (const auto& fn : owned) {
+    const fs::path ep = dir / vx::platform::utf8_path(fn);
+    if (enforce_canon_root) {
+      if (is_symlink_or_reparse_point(ep) || !is_strictly_inside_canonical_root(ep, *enforce_canon_root)) {
+        if (security_violation) *security_violation = true;
+        return {};
+      }
+    }
+    result.push_back(ep);
+  }
+  return result;
+}
+
+bool is_ds41_bundle_dir(const fs::path& dir) {
+  return has_ds41_dir_checkpoint(dir);
 }
 
 std::string infer_quant_tag(std::string_view stem) {
@@ -555,27 +716,43 @@ void attach_siblings(const fs::path& dir,
   std::error_code ec;
   if (dir.empty() || !fs::is_directory(dir, ec)) return;
   const std::string main_arch = detect_main_model_arch_hint(main_model);
+  const bool main_is_gemma = (main_arch.find("gemma") != std::string::npos);
   std::vector<fs::path> entries;
   for (const auto& e : fs::directory_iterator(dir, ec)) entries.push_back(e.path());
   std::sort(entries.begin(), entries.end());
 
+  bool saw_external_vision_candidate = false;
   for (const auto& p : entries) {
     if (p == main_model) continue;
     const std::string fname = vx::platform::path_to_utf8(p.filename());
     if (fs::is_regular_file(p, ec)) {
-      if (!no_vision && out.vision_path.empty() && is_vision_filename(fname) &&
-          is_vision_compatible_with_main(main_model, main_arch, p, main_model_count_in_dir)) {
-        out.vision_path = p;
+      if (!no_vision && is_vision_filename(fname)) {
+        saw_external_vision_candidate = true;
+        if (out.vision_path.empty() &&
+            is_vision_compatible_with_main(main_model, main_arch, p, main_model_count_in_dir)) {
+          out.vision_path = p;
+        }
       } else if (!no_drafter && out.drafter_path.empty() && is_drafter_filename(fname) &&
                  is_drafter_compatible_with_main(main_model, main_arch, p, /*is_hf_dflash=*/false, main_model_count_in_dir)) {
         out.drafter_path = p;
       }
     } else if (fs::is_directory(p, ec) && !is_symlink_or_reparse_point(p)) {
-      if (!no_drafter && out.drafter_path.empty() && is_hf_dflash_dir(p) &&
+      if (!no_drafter && is_hf_dflash_dir(p) &&
           is_drafter_compatible_with_main(main_model, main_arch, p, /*is_hf_dflash=*/true, main_model_count_in_dir)) {
-        out.drafter_path = p;
+        // P1-7: Gemma 4 HF SafeTensors DFlash dirs go into `drafter_path` (loaded by gemma4_engine.cu:744);
+        // Qwen HF DFlash2 dirs go strictly into `dflash_dir` (NEVER into GGUF/MTP `drafter_path`).
+        if (main_is_gemma) {
+          if (out.drafter_path.empty()) out.drafter_path = p;
+        } else {
+          if (out.dflash_dir.empty()) out.dflash_dir = p;
+        }
       }
     }
+  }
+  if (!no_vision && out.vision_path.empty() && saw_external_vision_candidate) {
+    // P1-6: Prevent `gpu_backend.cpp` -> `vision::discover_mmproj_path()` from blindly re-attaching an
+    // external mmproj file that failed architecture compatibility checks here, while keeping built-in ViT intact!
+    out.vision_external_suppressed = true;
   }
 }
 
@@ -600,18 +777,16 @@ std::vector<ScannedServeEntry> scan_runnable_entries_in_dir(const fs::path& dir,
   std::error_code ec;
   if (dir.empty() || !fs::is_directory(dir, ec)) return out;
 
-  // P1-16: Detect DeepSeek-V4.1 checkpoint directories (manifest.json + .vxds core shards, ds41_manifest.json,
-  // or DS41 safetensors/VTQ) BEFORE scanning flat GGUFs so DS41 auxiliary GGUFs (DSpark/Engram/Vision)
-  // are never mistaken for standalone models!
-  if (is_ds41_bundle_dir(dir)) {
+  // P1-16 + P1-8: Detect directory-level DeepSeek-V4.1 checkpoints (`manifest.json` + `.vxds`, `ds41_manifest.json`,
+  // DS41 `config.json` + safetensors, or `.vxds` core shards). If unrelated non-DS41 `.gguf`/`.fitq` models also
+  // coexist in the same directory, emit the DS41 bundle AND continue scanning the unrelated models instead of hiding them!
+  std::set<std::string> ds41_claimed_files;
+  if (has_ds41_dir_checkpoint(dir)) {
+    const auto owned_ds = collect_ds41_owned_files(dir, enforce_canon_root);
     uint64_t sum = 0;
-    for (const auto& e : fs::directory_iterator(dir, ec)) {
-      if (enforce_canon_root && is_symlink_or_reparse_point(e.path())) continue;
-      if (!e.is_regular_file(ec)) continue;
-      if (enforce_canon_root && !is_strictly_inside_canonical_root(e.path(), *enforce_canon_root)) continue;
-      const std::string fn = vx::platform::path_to_utf8(e.path().filename());
-      if (!is_ds41_bundle_owned_file(fn)) continue;
-      const auto sz = fs::file_size(e.path(), ec);
+    for (const auto& fp : owned_ds) {
+      ds41_claimed_files.insert(vx::platform::path_to_utf8(fp.filename()));
+      const auto sz = fs::file_size(fp, ec);
       if (!ec) sum += sz;
     }
     ScannedServeEntry ds;
@@ -621,7 +796,9 @@ std::vector<ScannedServeEntry> scan_runnable_entries_in_dir(const fs::path& dir,
     ds.shard_count = 1;
     ds.is_ds41_dir = true;
     out.push_back(std::move(ds));
-    return out;
+    if (!dir_has_non_ds41_models(dir, enforce_canon_root)) {
+      return out;
+    }
   }
 
   struct SplitGroup {
@@ -638,6 +815,7 @@ std::vector<ScannedServeEntry> scan_runnable_entries_in_dir(const fs::path& dir,
     if (!e.is_regular_file(ec)) continue;
     if (enforce_canon_root && !is_strictly_inside_canonical_root(e.path(), *enforce_canon_root)) continue;
     const std::string fname = vx::platform::path_to_utf8(e.path().filename());
+    if (ds41_claimed_files.count(fname)) continue;
     if (is_vision_filename(fname) || is_drafter_filename(fname) || is_ds41_aux_gguf_filename(fname)) continue;
     if (ends_with_ci(fname, ".fitq")) {
       single_files.push_back(e.path());
@@ -897,27 +1075,28 @@ std::vector<DiscoveredServeBundle> scan_serve_models_dir(const std::filesystem::
 
   // Level 0: direct files in `root`
   collect_dir(root, /*is_root_dir=*/true);
-  if (is_ds41_bundle_dir(root)) return out;
 
-  // Level 1 & Level 2 subdirectories (sorted deterministically; NEVER traverse symlinks/junctions!)
-  // P1-19: Always traverse Level 2 subdirs unless Level 1 is a confirmed self-contained DS41 bundle dir,
-  // so `org/a.gguf` and `org/repo/b.gguf` are BOTH discovered.
+  // Level 1 & Level 2 subdirectories (sorted deterministically; NEVER traverse symlinks/junctions or internal dot-dirs!).
+  // P1-8 & P1-19: Always traverse subdirectories even if `root` or a Level-1 dir contains a DS41 bundle or flat models,
+  // skipping only internal hidden dirs (`.vx_trash`, `.vx_rm_stage_*`) and HF DFlash drafter dirs.
+  auto is_hidden_internal_dir = [](const fs::path& p) {
+    const std::string fn = vx::platform::path_to_utf8(p.filename());
+    return !fn.empty() && fn[0] == '.';
+  };
   std::vector<fs::path> level1;
   for (const auto& e : fs::directory_iterator(root, ec)) {
     const fs::path ep = root / e.path().filename();
-    if (is_symlink_or_reparse_point(ep)) continue;
+    if (is_hidden_internal_dir(ep) || is_symlink_or_reparse_point(ep)) continue;
     if (e.is_directory(ec)) level1.push_back(ep);
   }
   std::sort(level1.begin(), level1.end());
   for (const auto& sub : level1) {
     if (is_hf_dflash_dir(sub)) continue;
-    const bool sub_is_ds41 = is_ds41_bundle_dir(sub);
     collect_dir(sub, /*is_root_dir=*/false);
-    if (sub_is_ds41) continue;
     std::vector<fs::path> level2;
     for (const auto& e2 : fs::directory_iterator(sub, ec)) {
       const fs::path ep2 = sub / e2.path().filename();
-      if (is_symlink_or_reparse_point(ep2)) continue;
+      if (is_hidden_internal_dir(ep2) || is_symlink_or_reparse_point(ep2)) continue;
       if (e2.is_directory(ec)) level2.push_back(ep2);
     }
     std::sort(level2.begin(), level2.end());
@@ -930,12 +1109,25 @@ std::vector<DiscoveredServeBundle> scan_serve_models_dir(const std::filesystem::
   return out;
 }
 
-std::vector<DiscoveredServeBundle> scan_serve_models_dirs(const std::vector<std::filesystem::path>& dirs,
-                                                          bool no_drafter,
-                                                          bool no_vision) {
+namespace {
+struct UnifiedModelEntry {
+  std::string final_id;      // Final ID displayed by `vx list` (post multi-root disambiguation)
+  std::string raw_id;        // Per-root ID prior to multi-root disambiguation
+  fs::path root_dir;         // Canonical root directory owning this entry
+  bool is_cache = false;     // True ONLY when belonging to `cache_root` (root index 0)
+  DiscoveredServeBundle bundle;
+};
+
+// Shared single source of truth used by `scan_serve_models_dirs`, `list_cached_serve_models`,
+// AND `remove_cached_serve_model` (P0-1) so `vx list` and `vx rm` ALWAYS operate on the exact same final ID index!
+std::vector<UnifiedModelEntry> build_unified_model_index(const std::vector<fs::path>& dirs,
+                                                         bool first_is_cache,
+                                                         bool no_drafter,
+                                                         bool no_vision) {
   struct TaggedBundle {
     std::string root_label;
-    size_t root_idx = 0;
+    fs::path root_dir;
+    bool is_cache = false;
     DiscoveredServeBundle b;
   };
   std::vector<TaggedBundle> collected;
@@ -944,11 +1136,12 @@ std::vector<DiscoveredServeBundle> scan_serve_models_dirs(const std::vector<std:
   std::unordered_map<std::string, int> id_counts;
 
   size_t root_idx = 0;
-  for (const auto& raw_root : dirs) {
-    const fs::path root = resolve_existing_dir_canonical(raw_root);
+  for (size_t i = 0; i < dirs.size(); ++i) {
+    const fs::path root = resolve_existing_dir_canonical(dirs[i]);
     if (root.empty()) continue;
     const std::string rkey = vx::platform::path_to_utf8(root);
     if (!seen_roots.insert(rkey).second) continue;
+    const bool is_cache_root = first_is_cache && (i == 0);
     std::string rlbl = dir_label_for_model_id(root);
     if (rlbl.empty()) rlbl = "root" + std::to_string(root_idx + 1);
     auto found = scan_serve_models_dir(root, no_drafter, no_vision);
@@ -958,32 +1151,173 @@ std::vector<DiscoveredServeBundle> scan_serve_models_dirs(const std::vector<std:
       const std::string ckey = vx::platform::path_to_utf8(cec ? b.model_path : canon);
       if (!seen_paths.insert(ckey).second) continue;
       id_counts[b.model_id]++;
-      collected.push_back(TaggedBundle{rlbl, root_idx, std::move(b)});
+      collected.push_back(TaggedBundle{rlbl, root, is_cache_root, std::move(b)});
     }
     ++root_idx;
   }
 
-  // P1-18: Disambiguate colliding IDs across multiple roots deterministically via `<root_label>/<model_id>`
-  // so no model from a second `--models-dir` root is ever silently shadowed!
   std::set<std::string> final_ids;
   for (const auto& tb : collected) {
     if (id_counts[tb.b.model_id] == 1) final_ids.insert(tb.b.model_id);
   }
-  std::vector<DiscoveredServeBundle> out;
+  std::vector<UnifiedModelEntry> out;
   out.reserve(collected.size());
   for (auto& tb : collected) {
-    if (id_counts[tb.b.model_id] > 1) {
-      std::string cand = tb.root_label + "/" + tb.b.model_id;
+    const std::string raw_id = tb.b.model_id;
+    if (id_counts[raw_id] > 1) {
+      std::string cand = tb.root_label + "/" + raw_id;
       if (!final_ids.insert(cand).second) {
         int suf = 2;
         do {
-          cand = tb.root_label + "-" + std::to_string(suf++) + "/" + tb.b.model_id;
+          cand = tb.root_label + "-" + std::to_string(suf++) + "/" + raw_id;
         } while (!final_ids.insert(cand).second);
       }
       tb.b.model_id = std::move(cand);
     }
-    out.push_back(std::move(tb.b));
+    UnifiedModelEntry ue;
+    ue.final_id = tb.b.model_id;
+    ue.raw_id = raw_id;
+    ue.root_dir = std::move(tb.root_dir);
+    ue.is_cache = tb.is_cache;
+    ue.bundle = std::move(tb.b);
+    out.push_back(std::move(ue));
   }
+  return out;
+}
+}  // namespace
+
+namespace detail {
+bool transactional_delete_files_in_root(const std::vector<std::filesystem::path>& files,
+                                        const std::filesystem::path& parent_dir,
+                                        const std::filesystem::path& canon_cache_root,
+                                        const std::string& label,
+                                        std::string& err_out,
+                                        const std::function<void(const std::filesystem::path&)>& on_file_removed,
+                                        const DeleteTxOps* ops) {
+  err_out.clear();
+  if (files.empty()) {
+    err_out = "no deletable files for '" + label + "'";
+    return false;
+  }
+  auto do_rename = [&](const fs::path& src, const fs::path& dst, std::error_code& ec) {
+    if (ops && ops->rename_fn) ops->rename_fn(src, dst, ec);
+    else fs::rename(src, dst, ec);
+  };
+  auto do_remove = [&](const fs::path& p, std::error_code& ec) -> bool {
+    if (ops && ops->remove_fn) return ops->remove_fn(p, ec);
+    return fs::remove(p, ec);
+  };
+
+  std::error_code ec;
+  const auto nonce = static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count());
+  const std::string tag = std::to_string(nonce);
+  const fs::path stage_dir = parent_dir / (".vx_rm_stage_" + tag);
+  if (!fs::create_directory(stage_dir, ec) || ec) {
+    err_out = "failed creating staging directory for '" + label + "': " + ec.message();
+    return false;
+  }
+
+  // Phase 1: Move ALL verified files into same-FS staging dir; on ANY failure, roll back ALL staged files
+  // checking EVERY rollback rename error (`rbec`)!
+  std::vector<std::pair<fs::path, fs::path>> staged;
+  staged.reserve(files.size());
+  auto rollback_staged = [&](const std::string& cause) -> bool {
+    std::vector<std::string> rb_failures;
+    for (auto it = staged.rbegin(); it != staged.rend(); ++it) {
+      std::error_code rbec;
+      do_rename(it->second, it->first, rbec);
+      if (rbec) {
+        rb_failures.push_back(vx::platform::path_to_utf8(it->first.filename()) + " (" + rbec.message() + ")");
+      }
+    }
+    if (rb_failures.empty()) {
+      std::error_code cec;
+      (void)fs::remove(stage_dir, cec);
+      err_out = cause + "; restored all " + std::to_string(staged.size()) + " staged file(s) cleanly";
+    } else {
+      std::string joined;
+      for (size_t i = 0; i < rb_failures.size(); ++i) {
+        if (i) joined += ", ";
+        joined += rb_failures[i];
+      }
+      err_out = cause + "; rollback FAILED for [" + joined + "] (staged files remain in '" +
+                vx::platform::path_to_utf8(stage_dir) + "')";
+    }
+    return false;
+  };
+
+  for (const auto& fp : files) {
+    std::error_code rec;
+    const fs::path dst = stage_dir / fp.filename();
+    do_rename(fp, dst, rec);
+    if (rec) {
+      return rollback_staged("failed staging '" + vx::platform::path_to_utf8(fp.filename()) +
+                             "' for '" + label + "' (" + rec.message() + ")");
+    }
+    staged.emplace_back(fp, dst);
+  }
+
+  // Phase 2: Atomic logical commit — move the complete staging bundle as ONE directory into
+  // `<canon_cache_root>/.vx_trash/<tag>` (ignored by all model scanners so zero broken shards can ever
+  // appear in active cache directories even if physical unlink fails!).
+  const fs::path trash_root = canon_cache_root / ".vx_trash";
+  std::error_code tec;
+  fs::create_directories(trash_root, tec);
+  fs::path committed_dir = stage_dir;
+  if (!tec) {
+    const fs::path trash_bundle = trash_root / tag;
+    std::error_code cmec;
+    do_rename(stage_dir, trash_bundle, cmec);
+    if (!cmec) {
+      committed_dir = trash_bundle;
+    } else {
+      return rollback_staged("failed committing logical delete for '" + label + "' (" + cmec.message() + ")");
+    }
+  }
+
+  // Phase 3: Physical cleanup of the logically-deleted bundle in `committed_dir`.
+  size_t deleted_cnt = 0;
+  std::vector<std::string> del_failures;
+  for (const auto& [orig, old_dst] : staged) {
+    const fs::path phys = committed_dir / old_dst.filename();
+    std::error_code rec;
+    if (do_remove(phys, rec) && !rec) {
+      ++deleted_cnt;
+      if (on_file_removed) on_file_removed(orig);
+    } else {
+      del_failures.push_back(vx::platform::path_to_utf8(orig.filename()) +
+                             " (" + (rec ? rec.message() : "not removed") + ")");
+    }
+  }
+  std::error_code cec;
+  (void)fs::remove(committed_dir, cec);
+  if (committed_dir != stage_dir) {
+    std::error_code trec;
+    if (fs::is_empty(trash_root, trec) && !trec) (void)fs::remove(trash_root, trec);
+  }
+
+  if (deleted_cnt != staged.size() || !del_failures.empty()) {
+    std::string joined;
+    for (size_t i = 0; i < del_failures.size(); ++i) {
+      if (i) joined += ", ";
+      joined += del_failures[i];
+    }
+    err_out = "logical delete committed for '" + label + "' but physical cleanup failed (" +
+              std::to_string(deleted_cnt) + "/" + std::to_string(staged.size()) + " unlinked): [" + joined +
+              "]; remaining files quarantined in '" + vx::platform::path_to_utf8(committed_dir) + "'";
+    return false;
+  }
+  return true;
+}
+}  // namespace detail
+
+std::vector<DiscoveredServeBundle> scan_serve_models_dirs(const std::vector<std::filesystem::path>& dirs,
+                                                          bool no_drafter,
+                                                          bool no_vision) {
+  auto unified = build_unified_model_index(dirs, /*first_is_cache=*/false, no_drafter, no_vision);
+  std::vector<DiscoveredServeBundle> out;
+  out.reserve(unified.size());
+  for (auto& ue : unified) out.push_back(std::move(ue.bundle));
   return out;
 }
 
@@ -996,15 +1330,15 @@ std::vector<CachedServeModelInfo> list_cached_serve_models(
     if (!d.empty()) roots.push_back(d);
   }
 
-  const auto bundles = scan_serve_models_dirs(roots, false, false);
+  auto unified = build_unified_model_index(roots, /*first_is_cache=*/true, false, false);
   std::vector<CachedServeModelInfo> out;
-  out.reserve(bundles.size());
-  for (const auto& b : bundles) {
+  out.reserve(unified.size());
+  for (auto& ue : unified) {
     CachedServeModelInfo info;
-    info.id = b.model_id;
-    info.entry_path = b.model_path;
-    info.bundle = b;
-    info.modified_unix = file_mtime_unix(b.model_path);
+    info.id = ue.final_id;
+    info.entry_path = ue.bundle.model_path;
+    info.modified_unix = file_mtime_unix(ue.bundle.model_path);
+    info.bundle = std::move(ue.bundle);
     out.push_back(std::move(info));
   }
 
@@ -1062,11 +1396,12 @@ bool remove_cached_serve_model(std::string_view query,
   if (is_hf_prefix || q.find('/') != std::string::npos || q.find("__") != std::string::npos) {
     for (const auto& ent : fs::directory_iterator(root, ec)) {
       const fs::path ep = root / ent.path().filename();
+      const std::string dn_exact = vx::platform::path_to_utf8(ep.filename());
+      if (!dn_exact.empty() && dn_exact[0] == '.') continue;
       // Include reparse-point directories in repo matching so `dir_tree_safe_to_remove` emits
       // an explicit security refusal rather than silently falling through!
       const bool looks_dir = ent.is_directory(ec) || is_symlink_or_reparse_point(ep);
       if (!looks_dir) continue;
-      const std::string dn_exact = vx::platform::path_to_utf8(ep.filename());
       const std::string dn_low = to_lower_ascii(dn_exact);
       if (dn_exact == q || dn_exact == q_slug) repo_exact_matches.push_back(ep);
       if (dn_low == q_low || dn_low == q_slug_low) repo_ci_matches.push_back(ep);
@@ -1087,6 +1422,7 @@ bool remove_cached_serve_model(std::string_view query,
     return {};
   };
 
+  // Whole-repository deletion is strictly limited to explicit `hf:org/repo` / `hf://org/repo` queries!
   if (is_hf_prefix) {
     const fs::path rd = resolve_unique_repo_dir(err_out);
     if (!err_out.empty()) return false;
@@ -1107,221 +1443,170 @@ bool remove_cached_serve_model(std::string_view query,
     return true;
   }
 
-  const auto bundles = scan_serve_models_dir(root, false, false);
-
-  // Also scan any external directories visible in `vx list` (e.g. `./models`) so bare short-stem queries
-  // never silently delete a cache entry when an external listed entry shares the same bare stem!
-  std::vector<DiscoveredServeBundle> external_bundles;
-  if (!extra_list_dirs.empty()) {
-    std::set<std::string> seen_ext_paths;
-    for (const auto& b : bundles) {
-      std::error_code cec;
-      const fs::path c = fs::weakly_canonical(b.model_path, cec);
-      seen_ext_paths.insert(vx::platform::path_to_utf8(cec ? b.model_path : c));
-    }
-    for (const auto& ed : extra_list_dirs) {
-      const fs::path er = resolve_existing_dir_canonical(ed);
-      if (er.empty()) continue;
-      std::error_code eq_ec;
-      if (er == root || (fs::equivalent(er, root, eq_ec) && !eq_ec)) continue;
-      for (auto& eb : scan_serve_models_dir(er, false, false)) {
-        std::error_code cec;
-        const fs::path c = fs::weakly_canonical(eb.model_path, cec);
-        if (seen_ext_paths.insert(vx::platform::path_to_utf8(cec ? eb.model_path : c)).second) {
-          external_bundles.push_back(std::move(eb));
-        }
-      }
-    }
+  // P0-1: Resolve against the EXACT SAME unified final ID index produced by `list_cached_serve_models`
+  // (cache_root + all external `extra_list_dirs` such as `./models`)!
+  std::vector<fs::path> all_roots;
+  all_roots.push_back(root);
+  for (const auto& ed : extra_list_dirs) {
+    if (!ed.empty()) all_roots.push_back(ed);
   }
+  const auto unified = build_unified_model_index(all_roots, /*first_is_cache=*/true, false, false);
 
-  // Two-pass ID/alias resolution (P0-1 + P0-2 + Codex R4-R12):
-  // Pass 1 finalizes ALL display IDs and unified display_name/stem counts across ALL bundles
-  // (single, dup-ext, split, DS41, and external `vx list` dirs) so bare `m` is ALWAYS refused when
-  // colliding with ANY other bundle!
-  std::set<std::string> all_display_ids_exact;
-  std::set<std::string> all_display_ids_ci;
   std::map<std::pair<std::string, std::string>, int> dir_stem_counts;
-  for (const auto& b : bundles) {
-    all_display_ids_exact.insert(b.model_id);
-    all_display_ids_ci.insert(to_lower_ascii(b.model_id));
-    dir_stem_counts[{b.source_dir, b.display_name}]++;
+  for (const auto& ue : unified) {
+    dir_stem_counts[{ue.bundle.source_dir, ue.bundle.display_name}]++;
   }
 
-  std::vector<const DiscoveredServeBundle*> display_exact_matches;
-  std::vector<const DiscoveredServeBundle*> alias_exact_matches;
-  std::vector<const DiscoveredServeBundle*> combined_ci_matches;
-  bool has_repo_conflict_model = false;
-
-  for (const auto& b : bundles) {
+  auto build_aliases = [&](const UnifiedModelEntry& ue,
+                           std::set<std::string>& exact_aliases,
+                           std::set<std::string>& ci_aliases) {
+    const auto& b = ue.bundle;
     const fs::path sd = strip_trailing_separators(vx::platform::utf8_path(b.source_dir));
-    const std::string rel_dir = relative_dir_label(sd, root);
+    const std::string rel_dir = relative_dir_label(sd, ue.root_dir);
     const bool in_subdir = !rel_dir.empty();
     const std::string shard1_stem = b.is_ds41_dir ? b.display_name : vx::platform::path_to_utf8(b.model_path.stem());
     const std::string raw_filename = b.is_ds41_dir ? b.display_name : vx::platform::path_to_utf8(b.model_path.filename());
     const bool stem_unique_in_dir = (dir_stem_counts[{b.source_dir, b.display_name}] == 1);
 
-    if (b.model_id == q) display_exact_matches.push_back(&b);
-
-    std::set<std::string> exact_aliases;
-    std::set<std::string> exact_only_aliases;
-    std::set<std::string> ci_aliases;
-    auto add_alias = [&](const std::string& a, bool allow_exact, bool allow_ci) {
-      if (a.empty() || a == b.model_id) return;
-      if (allow_exact && all_display_ids_exact.count(a) == 0) exact_aliases.insert(a);
-      const std::string al = to_lower_ascii(a);
-      if (allow_ci && all_display_ids_ci.count(al) == 0) ci_aliases.insert(al);
-    };
-    auto add_exact_only_alias = [&](const std::string& a) {
-      if (a.empty() || a == b.model_id) return;
-      if (all_display_ids_exact.count(a) == 0) exact_only_aliases.insert(a);
+    auto add = [&](const std::string& a, bool allow_ci) {
+      if (a.empty() || a == ue.final_id) return;
+      exact_aliases.insert(a);
+      if (allow_ci) ci_aliases.insert(to_lower_ascii(a));
     };
 
-    // P0-1: Register `b.display_name` (bare stem) for ALL bundles — including root dup-ext singles
-    // (`m.gguf` + `m.fitq`), splits, and subdir bundles — so `vx rm m` ALWAYS detects collisions!
-    add_alias(b.display_name, true, true);
+    add(ue.raw_id, true);
+    add(b.display_name, true);
     if (in_subdir) {
-      add_alias(rel_dir + "/" + shard1_stem, true, true);
-      if (stem_unique_in_dir) {
-        add_alias(rel_dir + "/" + b.display_name, true, true);
-      }
+      add(rel_dir + "/" + shard1_stem, true);
+      if (stem_unique_in_dir) add(rel_dir + "/" + b.display_name, true);
       if (b.shard_count == 1 && !b.is_ds41_dir) {
-        add_exact_only_alias(rel_dir + "/" + raw_filename);
-        add_exact_only_alias(raw_filename);
+        add(rel_dir + "/" + raw_filename, false);
+        add(raw_filename, false);
       }
-      if (b.shard_count > 1) {
-        add_alias(shard1_stem, true, true);
-      }
-    } else {
-      if (b.shard_count == 1 && !b.is_ds41_dir) {
-        add_exact_only_alias(raw_filename);
-      }
+      if (b.shard_count > 1) add(shard1_stem, true);
+    } else if (b.shard_count == 1 && !b.is_ds41_dir) {
+      add(raw_filename, false);
     }
+  };
 
-    if (exact_aliases.count(q) > 0 || exact_only_aliases.count(q) > 0) {
-      alias_exact_matches.push_back(&b);
-    }
+  // Pass 1: Exact `final_id` match across the unified list (cache + external).
+  std::vector<const UnifiedModelEntry*> final_exact;
+  for (const auto& ue : unified) {
+    if (ue.final_id == q) final_exact.push_back(&ue);
+  }
 
-    bool hit_ci = (to_lower_ascii(b.model_id) == q_low) || (ci_aliases.count(q_low) > 0);
+  // Pass 2 & 3: Alias exact and case-insensitive matches across ALL unified entries (cache + external).
+  std::vector<const UnifiedModelEntry*> alias_exact;
+  std::vector<const UnifiedModelEntry*> combined_ci;
+  for (const auto& ue : unified) {
+    std::set<std::string> ex, ci;
+    build_aliases(ue, ex, ci);
+    if (ex.count(q) > 0) alias_exact.push_back(&ue);
+    bool hit_ci = (to_lower_ascii(ue.final_id) == q_low) || (ci.count(q_low) > 0);
     if (!hit_ci) {
-      for (const auto& ea : exact_aliases) {
-        if (to_lower_ascii(ea) == q_low) {
+      for (const auto& a : ex) {
+        if (to_lower_ascii(a) == q_low) {
           hit_ci = true;
           break;
         }
       }
     }
-    if (hit_ci) combined_ci_matches.push_back(&b);
+    if (hit_ci) combined_ci.push_back(&ue);
+  }
 
-    // Unified root/subdir repo-conflict protection so bare `org__demo` or `org/m` NEVER wipes a repo directory
-    // when ANY colliding model exists!
-    if (!has_repo_conflict_model) {
-      if (exact_aliases.count(q) > 0 || exact_only_aliases.count(q) > 0 || ci_aliases.count(q_low) > 0) {
-        has_repo_conflict_model = true;
-      } else {
-        std::set<std::string> conflict_ids;
-        conflict_ids.insert(b.model_id);
-        conflict_ids.insert(b.display_name);
-        if (b.shard_count == 1 && !b.is_ds41_dir) conflict_ids.insert(raw_filename);
-        if (!rel_dir.empty()) {
-          conflict_ids.insert(rel_dir + "/" + shard1_stem);
-          conflict_ids.insert(rel_dir + "/" + b.display_name);
-          if (b.shard_count == 1 && !b.is_ds41_dir) conflict_ids.insert(rel_dir + "/" + raw_filename);
-        }
-        for (const auto& cid : conflict_ids) {
-          if (cid == q || to_lower_ascii(cid) == q_low) {
-            has_repo_conflict_model = true;
-            break;
+  auto check_repo_conflict_for_target = [&](const UnifiedModelEntry* cand) -> bool {
+    if (repo_exact_matches.empty() && repo_ci_matches.empty()) return false;
+    // A DS41 bundle dir whose own path IS the matched dir is not a conflicting repo dir.
+    auto check_list = [&](const std::vector<fs::path>& rds) -> bool {
+      for (const auto& rd : rds) {
+        if (cand && cand->bundle.is_ds41_dir) {
+          std::error_code eqec;
+          if (rd == cand->bundle.model_path || (fs::equivalent(rd, cand->bundle.model_path, eqec) && !eqec)) {
+            continue;
           }
         }
+        return true;
       }
-    }
-  }
-
-  const bool has_repo_candidate = (!repo_exact_matches.empty() || !repo_ci_matches.empty());
-  if (has_repo_candidate && has_repo_conflict_model) {
-    err_out = "'" + std::string(query) +
-              "' matches both a cached repository directory and a model ID; "
-              "use explicit 'hf:org/repo' to delete the entire repository";
-    return false;
-  }
-
-  auto count_external_bare_conflicts = [&](std::string_view qv, bool ci) -> size_t {
-    if (external_bundles.empty() || qv.find('/') != std::string_view::npos) return 0;
-    const std::string ql = to_lower_ascii(qv);
-    size_t cnt = 0;
-    for (const auto& eb : external_bundles) {
-      const std::string efn = eb.is_ds41_dir ? eb.display_name : vx::platform::path_to_utf8(eb.model_path.filename());
-      const bool hit = ci
-          ? (to_lower_ascii(eb.model_id) == ql || to_lower_ascii(eb.display_name) == ql || to_lower_ascii(efn) == ql)
-          : (eb.model_id == qv || eb.display_name == qv || efn == qv);
-      if (hit) ++cnt;
-    }
-    return cnt;
+      return false;
+    };
+    return check_list(repo_exact_matches) || check_list(repo_ci_matches);
   };
 
-  const DiscoveredServeBundle* target = nullptr;
-  if (display_exact_matches.size() == 1) {
-    target = display_exact_matches[0];
-  } else if (display_exact_matches.size() > 1) {
-    err_out = "ambiguous model ID '" + std::string(query) + "' matches " +
-              std::to_string(display_exact_matches.size()) +
-              " cached models; use the exact listed ID or 'hf:org/repo'";
-    return false;
-  } else if (alias_exact_matches.size() == 1) {
-    const DiscoveredServeBundle* cand = alias_exact_matches[0];
-    if (q.find('/') == std::string::npos) {
-      size_t stem_conflicts = count_external_bare_conflicts(q, /*ci=*/false);
-      for (const auto& other : bundles) {
-        if (&other == cand) continue;
-        const std::string ofn = other.is_ds41_dir ? other.display_name : vx::platform::path_to_utf8(other.model_path.filename());
-        if (other.display_name == q || other.model_id == q || ofn == q) {
-          ++stem_conflicts;
+  auto format_candidates = [](const std::vector<const UnifiedModelEntry*>& list) -> std::string {
+    std::string s;
+    for (size_t i = 0; i < list.size(); ++i) {
+      if (i) s += ", ";
+      s += "'" + list[i]->final_id + "'";
+      if (!list[i]->is_cache) s += " (external)";
+    }
+    return s;
+  };
+
+  const UnifiedModelEntry* target_entry = nullptr;
+  if (final_exact.size() == 1) {
+    if (!final_exact[0]->is_cache) {
+      err_out = "model '" + final_exact[0]->final_id +
+                "' is in an external directory (not cache); vx rm only removes cached models";
+      return false;
+    }
+    // Check if an alias of another entry (e.g. root m.gguf colliding with split m.gguf-00001-of-00002) also matches!
+    if (!alias_exact.empty()) {
+      std::vector<const UnifiedModelEntry*> all_m = final_exact;
+      for (const auto* ae : alias_exact) {
+        if (ae != final_exact[0]) all_m.push_back(ae);
+      }
+      // Note: allow exact root model `m` to match `m.gguf` over subdir `org/m` ONLY when no same-dir split/dup-ext collides,
+      // matching P0-2 rule: bare `m` succeeds on exact root match `final_id == "m"` UNLESS a split short-stem collides (`m.gguf` vs `m.gguf-00001-of-00002`)!
+      bool split_short_stem_collision = false;
+      for (const auto* ae : alias_exact) {
+        if (ae != final_exact[0] && ae->bundle.shard_count > 1 && ae->bundle.display_name == q) {
+          split_short_stem_collision = true;
+          break;
         }
       }
-      if (stem_conflicts > 0) {
-        err_out = "ambiguous model ID '" + std::string(query) + "' matches " +
-                  std::to_string(stem_conflicts + 1) +
-                  " models (including duplicate/external entries); use the exact listed ID '" + cand->model_id +
-                  "' or 'hf:org/repo'";
+      if (split_short_stem_collision) {
+        err_out = "ambiguous model ID '" + std::string(query) + "' matches " + format_candidates(all_m) +
+                  "; use the exact listed ID or 'hf:org/repo'";
         return false;
       }
     }
-    target = cand;
-  } else if (alias_exact_matches.size() > 1) {
-    err_out = "ambiguous model ID '" + std::string(query) + "' matches " +
-              std::to_string(alias_exact_matches.size()) +
-              " cached models; use the exact listed ID or 'hf:org/repo'";
+    target_entry = final_exact[0];
+  } else if (final_exact.size() > 1) {
+    err_out = "ambiguous model ID '" + std::string(query) + "' matches " + format_candidates(final_exact) +
+              "; use the exact listed ID or 'hf:org/repo'";
     return false;
-  } else if (combined_ci_matches.size() == 1) {
-    const DiscoveredServeBundle* cand = combined_ci_matches[0];
-    size_t ci_conflicts = count_external_bare_conflicts(q, /*ci=*/true);
-    for (const auto& other : bundles) {
-      if (&other == cand) continue;
-      const fs::path osd = strip_trailing_separators(vx::platform::utf8_path(other.source_dir));
-      const std::string odir = relative_dir_label(osd, root);
-      const std::string ofn = other.is_ds41_dir ? other.display_name : vx::platform::path_to_utf8(other.model_path.filename());
-      bool collides = (to_lower_ascii(other.display_name) == q_low) || (to_lower_ascii(ofn) == q_low);
-      if (!collides && !odir.empty()) {
-        collides = (to_lower_ascii(odir + "/" + other.display_name) == q_low) ||
-                   (to_lower_ascii(odir + "/" + ofn) == q_low);
-      }
-      if (collides) ++ci_conflicts;
-    }
-    if (ci_conflicts > 0) {
-      err_out = "ambiguous model ID '" + std::string(query) + "' matches " +
-                std::to_string(ci_conflicts + 1) +
-                " models with different casing; specify exact case or 'hf:org/repo'";
+  } else if (alias_exact.size() == 1) {
+    if (!alias_exact[0]->is_cache) {
+      err_out = "model '" + alias_exact[0]->final_id +
+                "' is in an external directory (not cache); vx rm only removes cached models";
       return false;
     }
-    target = cand;
-  } else if (combined_ci_matches.size() > 1) {
-    err_out = "ambiguous model ID '" + std::string(query) + "' matches " +
-              std::to_string(combined_ci_matches.size()) +
-              " cached models with different casing; specify exact case or 'hf:org/repo'";
+    target_entry = alias_exact[0];
+  } else if (alias_exact.size() > 1) {
+    err_out = "ambiguous model ID '" + std::string(query) + "' matches " + format_candidates(alias_exact) +
+              "; use the exact listed ID or 'hf:org/repo'";
+    return false;
+  } else if (combined_ci.size() == 1) {
+    if (!combined_ci[0]->is_cache) {
+      err_out = "model '" + combined_ci[0]->final_id +
+                "' is in an external directory (not cache); vx rm only removes cached models";
+      return false;
+    }
+    target_entry = combined_ci[0];
+  } else if (combined_ci.size() > 1) {
+    err_out = "ambiguous model ID '" + std::string(query) + "' matches " + format_candidates(combined_ci) +
+              " (different casing); specify exact ID or 'hf:org/repo'";
     return false;
   }
 
-  if (target != nullptr) {
+  if (target_entry != nullptr) {
+    if (check_repo_conflict_for_target(target_entry)) {
+      err_out = "'" + std::string(query) +
+                "' matches both a cached repository directory and model '" + target_entry->final_id +
+                "'; use explicit 'hf:org/repo' to delete the entire repository";
+      return false;
+    }
+    const DiscoveredServeBundle* target = &target_entry->bundle;
     if (!is_strictly_inside_canonical_root(target->model_path, root)) {
       err_out = "refusing to delete symlink/junction or path outside cache directory";
       return false;
@@ -1337,73 +1622,23 @@ bool remove_cached_serve_model(std::string_view query,
       }
     };
     if (target->is_ds41_dir) {
-      // P0-1: Delete ONLY files owned by the DS41 checkpoint (NEVER blindly remove_all unrelated notes.txt or other subdirs!).
-      std::vector<fs::path> owned_files;
-      for (const auto& ent : fs::directory_iterator(target->model_path, ec)) {
-        if (ec) {
-          err_out = "failed scanning DS41 bundle directory '" + vx::platform::path_to_utf8(target->model_path) + "'";
-          return false;
-        }
-        const fs::path ep = target->model_path / ent.path().filename();
-        if (is_symlink_or_reparse_point(ep)) continue;
-        if (!ent.is_regular_file(ec)) continue;
-        const std::string fn = vx::platform::path_to_utf8(ep.filename());
-        if (!is_ds41_bundle_owned_file(fn)) continue;
-        if (!is_strictly_inside_canonical_root(ep, root)) {
-          err_out = "refusing to delete symlink/junction or path outside cache directory";
-          return false;
-        }
-        owned_files.push_back(ep);
+      // P0-2 + P0-3: Collect strictly manifest/index/verified owned files and delete transactionally!
+      bool sec_viol = false;
+      const auto owned_files = collect_ds41_owned_files(target->model_path, &root, &sec_viol);
+      if (sec_viol) {
+        err_out = "refusing to delete symlink/junction or path outside cache directory";
+        return false;
       }
       if (owned_files.empty()) {
-        err_out = "no deletable DS41 bundle files found in '" + target->model_id + "'";
+        err_out = "no deletable DS41 bundle files found in '" + target_entry->final_id + "'";
         return false;
       }
-      // Atomic same-FS staging so a locked file restores all DS41 files cleanly.
-      const auto nonce = static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count());
-      const fs::path stage_dir = target->model_path / (".vx_rm_stage_" + std::to_string(nonce));
-      if (!fs::create_directory(stage_dir, ec) || ec) {
-        err_out = "failed creating staging directory for '" + target->model_id + "': " + ec.message();
-        return false;
-      }
-      std::vector<std::pair<fs::path, fs::path>> staged;
-      staged.reserve(owned_files.size());
-      for (const auto& fp : owned_files) {
-        std::error_code rec;
-        const fs::path dst = stage_dir / fp.filename();
-        fs::rename(fp, dst, rec);
-        if (rec) {
-          for (auto it = staged.rbegin(); it != staged.rend(); ++it) {
-            std::error_code rbec;
-            fs::rename(it->second, it->first, rbec);
-          }
-          std::error_code cec;
-          (void)fs::remove(stage_dir, cec);
-          err_out = "failed removing DS41 bundle '" + target->model_id + "' (file locked/in-use: " +
-                    vx::platform::path_to_utf8(fp.filename()) + "): " + rec.message();
-          return false;
-        }
-        staged.emplace_back(fp, dst);
-      }
-      size_t deleted_cnt = 0;
-      std::string del_err;
-      for (const auto& [orig, dst] : staged) {
-        (void)orig;
-        std::error_code rec;
-        if (fs::remove(dst, rec) && !rec) {
-          ++deleted_cnt;
-        } else if (del_err.empty()) {
-          del_err = vx::platform::path_to_utf8(dst.filename()) + ": " + rec.message();
-        }
-      }
-      std::error_code cec;
-      (void)fs::remove(stage_dir, cec);
-      if (deleted_cnt != staged.size() || !del_err.empty()) {
-        err_out = "partial deletion failure for DS41 bundle '" + target->model_id + "': " + del_err;
+      if (!detail::transactional_delete_files_in_root(
+              owned_files, target->model_path, root, target_entry->final_id, err_out)) {
         return false;
       }
       prune_empty_ancestors(target->model_path);
-      removed_id_out = target->model_id;
+      removed_id_out = target_entry->final_id;
       return true;
     }
     const fs::path sd = strip_trailing_separators(vx::platform::utf8_path(target->source_dir));
@@ -1420,12 +1655,10 @@ bool remove_cached_serve_model(std::string_view query,
       }
     };
     if (target_si.is_split) {
-      // P0-3 + P0-2: Re-verify exact 1-per-index split shard paths, then stage ALL shards into a
-      // same-filesystem temp directory (restoring on any staging failure!) before removing ALL of them!
       std::map<int, fs::path> verified_shards;
       for (const auto& ent : fs::directory_iterator(sd, ec)) {
         if (ec) {
-          err_out = "failed scanning directory for split model '" + target->model_id + "'";
+          err_out = "failed scanning directory for split model '" + target_entry->final_id + "'";
           return false;
         }
         const fs::path ep = sd / ent.path().filename();
@@ -1438,11 +1671,11 @@ bool remove_cached_serve_model(std::string_view query,
           return false;
         }
         if (si.shard_idx < 1 || si.shard_idx > si.shard_total) {
-          err_out = "refusing to delete inconsistent split model '" + target->model_id + "'";
+          err_out = "refusing to delete inconsistent split model '" + target_entry->final_id + "'";
           return false;
         }
         if (!verified_shards.emplace(si.shard_idx, ep).second) {
-          err_out = "refusing to delete split model '" + target->model_id + "': duplicate shard index " +
+          err_out = "refusing to delete split model '" + target_entry->final_id + "': duplicate shard index " +
                     std::to_string(si.shard_idx);
           return false;
         }
@@ -1451,91 +1684,42 @@ bool remove_cached_serve_model(std::string_view query,
           verified_shards.empty() || verified_shards.begin()->first != 1 ||
           verified_shards.rbegin()->first != target_si.shard_total ||
           (!target->shard_paths.empty() && verified_shards.size() != target->shard_paths.size())) {
-        err_out = "refusing to delete incomplete or modified split model '" + target->model_id + "'";
+        err_out = "refusing to delete incomplete or modified split model '" + target_entry->final_id + "'";
         return false;
       }
 
-      const auto nonce = static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count());
-      const fs::path stage_dir = sd / (".vx_rm_stage_" + std::to_string(nonce));
-      if (!fs::create_directory(stage_dir, ec) || ec) {
-        err_out = "failed creating staging directory for split model '" + target->model_id + "': " + ec.message();
-        return false;
-      }
-      std::vector<std::pair<fs::path, fs::path>> staged;
-      staged.reserve(verified_shards.size());
+      std::vector<fs::path> shard_vec;
+      shard_vec.reserve(verified_shards.size());
       for (const auto& [idx, spath] : verified_shards) {
         (void)idx;
-        std::error_code rec;
-        const fs::path dst = stage_dir / spath.filename();
-        fs::rename(spath, dst, rec);
-        if (rec) {
-          // Roll back every previously staged shard so no partial broken split is left behind!
-          for (auto it = staged.rbegin(); it != staged.rend(); ++it) {
-            std::error_code rbec;
-            fs::rename(it->second, it->first, rbec);
-          }
-          std::error_code cec;
-          (void)fs::remove(stage_dir, cec);
-          err_out = "failed to stage shard '" + vx::platform::path_to_utf8(spath.filename()) +
-                    "' for split model '" + target->model_id + "' (" + rec.message() + "); restored all shards";
-          return false;
-        }
-        staged.emplace_back(spath, dst);
+        shard_vec.push_back(spath);
       }
-
-      size_t deleted_cnt = 0;
-      std::string del_err;
-      for (const auto& [orig, dst] : staged) {
-        std::error_code rec;
-        if (fs::remove(dst, rec) && !rec) {
-          ++deleted_cnt;
-          remove_sidecars(orig);
-        } else if (del_err.empty()) {
-          del_err = vx::platform::path_to_utf8(orig.filename()) + ": " + rec.message();
-        }
-      }
-      std::error_code cec;
-      (void)fs::remove(stage_dir, cec);
-      if (deleted_cnt != staged.size() || !del_err.empty()) {
-        err_out = "failed deleting all shards for split model '" + target->model_id + "' (" +
-                  std::to_string(deleted_cnt) + "/" + std::to_string(staged.size()) + " removed): " + del_err;
+      if (!detail::transactional_delete_files_in_root(
+              shard_vec, sd, root, target_entry->final_id, err_out, remove_sidecars)) {
         return false;
       }
       prune_empty_ancestors(sd);
-      removed_id_out = target->model_id;
+      removed_id_out = target_entry->final_id;
       return true;
     } else {
       std::error_code rec;
       const bool ok = fs::remove(target->model_path, rec) && !rec;
       if (!ok) {
-        err_out = "failed removing '" + target->model_id + "': " + (rec ? rec.message() : "file not removed");
+        err_out = "failed removing '" + target_entry->final_id + "': " + (rec ? rec.message() : "file not removed");
         return false;
       }
       remove_sidecars(target->model_path);
       prune_empty_ancestors(sd);
-      removed_id_out = target->model_id;
+      removed_id_out = target_entry->final_id;
       return true;
     }
   }
 
-  if (has_repo_candidate) {
-    const fs::path rd = resolve_unique_repo_dir(err_out);
-    if (!err_out.empty()) return false;
-    if (rd.empty()) {
-      err_out = "no cached model matched '" + std::string(query) + "'";
-      return false;
-    }
-    if (!dir_tree_safe_to_remove(rd, root)) {
-      err_out = "refusing to delete symlink/junction or path outside cache directory";
-      return false;
-    }
-    fs::remove_all(rd, ec);
-    if (ec) {
-      err_out = "failed to remove '" + vx::platform::path_to_utf8(rd) + "': " + ec.message();
-      return false;
-    }
-    removed_id_out = vx::platform::path_to_utf8(rd.filename());
-    return true;
+  // Never auto-delete an entire repository directory without explicit `hf:org/repo` prefix!
+  if (!repo_exact_matches.empty() || !repo_ci_matches.empty()) {
+    err_out = "'" + std::string(query) +
+              "' matches a cached repository directory; use explicit 'hf:org/repo' to delete an entire repository";
+    return false;
   }
 
   err_out = "no cached model matched '" + std::string(query) + "'";
@@ -1611,23 +1795,39 @@ bool load_serve_config_file(const std::filesystem::path& path,
     }
   }
 
+  auto strip_toml_comment = [](std::string& s) {
+    bool in_sq = false, in_dq = false, esc = false;
+    for (size_t i = 0; i < s.size(); ++i) {
+      const char c = s[i];
+      if (esc) { esc = false; continue; }
+      if (in_dq && c == '\\') { esc = true; continue; }
+      if (!in_sq && c == '"') { in_dq = !in_dq; continue; }
+      if (!in_dq && c == '\'') { in_sq = !in_sq; continue; }
+      if (!in_sq && !in_dq && c == '#') { s.resize(i); break; }
+    }
+  };
+  auto array_bracket_depth = [](std::string_view s) -> int {
+    int depth = 0;
+    bool in_sq = false, in_dq = false, esc = false;
+    for (char c : s) {
+      if (esc) { esc = false; continue; }
+      if (in_dq && c == '\\') { esc = true; continue; }
+      if (!in_sq && c == '"') { in_dq = !in_dq; continue; }
+      if (!in_dq && c == '\'') { in_sq = !in_sq; continue; }
+      if (!in_sq && !in_dq) {
+        if (c == '[') ++depth;
+        else if (c == ']') --depth;
+      }
+    }
+    return depth;
+  };
   std::istringstream lines(raw);
   std::string line;
   int line_no = 0;
   while (std::getline(lines, line)) {
     ++line_no;
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    bool in_sq = false, in_dq = false, esc = false;
-    size_t comment_pos = std::string::npos;
-    for (size_t i = 0; i < line.size(); ++i) {
-      const char c = line[i];
-      if (esc) { esc = false; continue; }
-      if (in_dq && c == '\\') { esc = true; continue; }
-      if (!in_sq && c == '"') { in_dq = !in_dq; continue; }
-      if (!in_dq && c == '\'') { in_sq = !in_sq; continue; }
-      if (!in_sq && !in_dq && c == '#') { comment_pos = i; break; }
-    }
-    if (comment_pos != std::string::npos) line.resize(comment_pos);
+    strip_toml_comment(line);
     const std::string t = trim_ws(line);
     if (t.empty()) continue;
     if (t.front() == '[' && t.back() == ']') continue;
@@ -1638,6 +1838,24 @@ bool load_serve_config_file(const std::filesystem::path& path,
     }
     const std::string key = normalize_key(trim_ws(std::string_view(t).substr(0, eq)));
     std::string val = trim_ws(std::string_view(t).substr(eq + 1));
+    // Support multi-line TOML arrays (`models_dir = [\n  "dirA",\n  "dirB"\n]`).
+    if (!val.empty() && val.front() == '[') {
+      int depth = array_bracket_depth(val);
+      while (depth > 0 && std::getline(lines, line)) {
+        ++line_no;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        strip_toml_comment(line);
+        const std::string cont = trim_ws(line);
+        if (cont.empty()) continue;
+        val += " ";
+        val += cont;
+        depth = array_bracket_depth(val);
+      }
+      if (depth != 0) {
+        err_out = "TOML syntax error at line " + std::to_string(line_no) + ": unterminated array for key '" + key + "'";
+        return false;
+      }
+    }
     if (key.empty()) {
       err_out = "TOML syntax error at line " + std::to_string(line_no) + ": empty key";
       return false;
@@ -1669,18 +1887,25 @@ bool load_serve_config_file(const std::filesystem::path& path,
       const char sep = (key == "models-dir") ? '\n' : ',';
       std::string inner = val.substr(1, val.size() - 2);
       std::string joined;
-      size_t p = 0;
-      while (p < inner.size()) {
-        size_t q = inner.find(',', p);
-        std::string_view tok = (q == std::string::npos) ? std::string_view(inner).substr(p)
-                                                        : std::string_view(inner).substr(p, q - p);
-        std::string uq = unquote(tok);
-        if (!uq.empty()) {
-          if (!joined.empty()) joined.push_back(sep);
-          joined += uq;
+      bool in_sq = false, in_dq = false, esc = false;
+      size_t start = 0;
+      for (size_t i = 0; i <= inner.size(); ++i) {
+        const bool at_end = (i == inner.size());
+        const char c = at_end ? ',' : inner[i];
+        if (!at_end) {
+          if (esc) { esc = false; continue; }
+          if (in_dq && c == '\\') { esc = true; continue; }
+          if (!in_sq && c == '"') { in_dq = !in_dq; continue; }
+          if (!in_dq && c == '\'') { in_sq = !in_sq; continue; }
         }
-        if (q == std::string::npos) break;
-        p = q + 1;
+        if (at_end || (!in_sq && !in_dq && c == ',')) {
+          std::string uq = unquote(std::string_view(inner).substr(start, i - start));
+          if (!uq.empty()) {
+            if (!joined.empty()) joined.push_back(sep);
+            joined += uq;
+          }
+          start = i + 1;
+        }
       }
       out_kv[key] = std::move(joined);
     } else {

@@ -465,16 +465,25 @@ VisionConfig parse_vision_config(const gguf::ModelFiles& mf) {
   return cfg;
 }
 
-std::string discover_mmproj_path(const std::string& model_path, const std::string& explicit_mmproj) {
+std::string discover_mmproj_path(const std::string& model_path,
+                                 const std::string& explicit_mmproj,
+                                 int expected_llm_hidden) {
   namespace fs = std::filesystem;
   std::error_code ec;
+  auto is_mm_off = [](std::string_view v) {
+    std::string lo;
+    lo.reserve(v.size());
+    for (unsigned char ch : v) lo.push_back(static_cast<char>(std::tolower(ch)));
+    return lo == "0" || lo == "off" || lo == "none" || lo == "false";
+  };
   if (!explicit_mmproj.empty()) {
+    if (is_mm_off(explicit_mmproj)) return {};
     const fs::path p = platform::utf8_path(explicit_mmproj);
     if (!fs::is_regular_file(p, ec)) fail("vision: --mmproj file not found: '{}'", explicit_mmproj);
     return platform::path_to_utf8(p);
   }
   if (const auto env = platform::env_utf8("VX_MMPROJ"); env && !env->empty()) {
-    if (*env == "0" || *env == "off" || *env == "none") return {};
+    if (is_mm_off(*env)) return {};
     const fs::path p = platform::utf8_path(*env);
     if (!fs::is_regular_file(p, ec)) fail("vision: VX_MMPROJ file not found: '{}'", *env);
     return platform::path_to_utf8(p);
@@ -484,10 +493,21 @@ std::string discover_mmproj_path(const std::string& model_path, const std::strin
   const fs::path dir = fs::is_directory(mp, ec) ? mp : mp.parent_path();
   if (dir.empty() || !fs::is_directory(dir, ec)) return {};
 
+  auto candidate_compatible = [&](const fs::path& cand) -> bool {
+    if (expected_llm_hidden <= 0) return true;
+    try {
+      const auto cmf = gguf::ModelFiles::open(cand);
+      const VisionConfig cfg = parse_vision_config(cmf);
+      return cfg.projection_dim == expected_llm_hidden;
+    } catch (const std::exception&) {
+      return false;
+    }
+  };
+
   for (const char* preferred : {"mmproj-F16.gguf", "mmproj-BF16.gguf", "mmproj-F32.gguf",
                                 "mmproj-f16.gguf", "mmproj-bf16.gguf", "mmproj-f32.gguf"}) {
     const fs::path cand = dir / preferred;
-    if (fs::is_regular_file(cand, ec)) return platform::path_to_utf8(cand);
+    if (fs::is_regular_file(cand, ec) && candidate_compatible(cand)) return platform::path_to_utf8(cand);
   }
   std::vector<fs::path> found;
   for (const auto& entry : fs::directory_iterator(dir, ec)) {
@@ -499,7 +519,10 @@ std::string discover_mmproj_path(const std::string& model_path, const std::strin
   }
   if (found.empty()) return {};
   std::sort(found.begin(), found.end());
-  return platform::path_to_utf8(found.front());
+  for (const auto& cand : found) {
+    if (candidate_compatible(cand)) return platform::path_to_utf8(cand);
+  }
+  return {};
 }
 
 std::string format_vision_summary(const VisionConfig& cfg, const std::string& source_path) {

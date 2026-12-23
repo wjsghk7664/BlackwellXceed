@@ -421,13 +421,41 @@ class GpuBackend final : public Backend {
     std::map<int, uint64_t> stage_eff_vram_by_dev;
     std::map<int, uint64_t> phys_vram_by_dev;
     std::map<int, int> cc_major_by_dev;
+    auto is_off_opt = [](std::string_view v) {
+      std::string lo;
+      lo.reserve(v.size());
+      for (unsigned char ch : v) lo.push_back(static_cast<char>(std::tolower(ch)));
+      return lo == "0" || lo == "off" || lo == "none" || lo == "false";
+    };
+    const auto env_drafter_early = platform::env_utf8("VX_DRAFTER");
+    const bool drafter_opt_off = o.count("drafter") > 0 && is_off_opt(get(o, "drafter", ""));
+    const bool drafter_env_off = !o.count("drafter") && env_drafter_early && is_off_opt(*env_drafter_early);
+    const bool draft_enabled_opt = !o.count("no-drafter") && !drafter_opt_off && !drafter_env_off &&
+                                   (!explicit_draft_opt.has_value() || *explicit_draft_opt != 0);
+    // Route Qwen HF DFlash2 directories (`dflash2-dir` from bundle discovery or an explicit HF directory
+    // passed via `--drafter`) to the DFlash2 bridge instead of GGUF/MTP `open_drafter()`.
+    bool drafter_opt_is_dflash2_dir = false;
+    std::string discovered_d2_dir = draft_enabled_opt ? get(o, "dflash2-dir", "") : std::string();
+    if (draft_enabled_opt && o.count("drafter") > 0) {
+      const std::string dr_raw = get(o, "drafter", "");
+      if (!dr_raw.empty() && dr_raw != "@embedded" && dr_raw != "embedded") {
+        std::error_code ec;
+        const std::filesystem::path dp = utf8_path(dr_raw);
+        if (std::filesystem::is_directory(dp, ec) && std::filesystem::is_regular_file(dp / "config.json", ec)) {
+          drafter_opt_is_dflash2_dir = true;
+          if (discovered_d2_dir.empty()) discovered_d2_dir = dr_raw;
+        }
+      }
+    }
+    runtime_dflash2_dir_ = discovered_d2_dir;
+    spec::dflash2::set_runtime_model_dir(runtime_dflash2_dir_);
     const auto dflash2_block_size_hint = [&mb]() -> int {
       if (const char* bse = std::getenv("VX_DFLASH2_BLOCK"); bse && *bse) {
         return std::clamp(std::atoi(bse), 2, 16);
       }
-      const auto d2m = platform::env_utf8("VX_DFLASH2_MODEL");
-      if (d2m && !d2m->empty()) {
-        return std::clamp(spec::dflash2::read_checkpoint_shape(*d2m, mb.hp.n_embd, mb.hp.n_vocab).block_size, 2, 16);
+      const std::string d2m = spec::dflash2::active_model_dir();
+      if (!d2m.empty()) {
+        return std::clamp(spec::dflash2::read_checkpoint_shape(d2m, mb.hp.n_embd, mb.hp.n_vocab).block_size, 2, 16);
       }
       return 8;
     };
@@ -435,8 +463,8 @@ class GpuBackend final : public Backend {
     const auto default_engine_max_rows = [d2_block_hint](bool multi_stages, uint64_t vram_b, int req_slots,
                                                          bool allow_128 = false, bool high_res_single = false) -> int {
       const int cap = allow_128 ? gpu::kMaxWindowRows : std::min(gpu::kMaxWindowRows, 64);
-      const auto d2m = platform::env_utf8("VX_DFLASH2_MODEL");
-      if (spec::dflash2::live_enabled() && d2m && !d2m->empty()) {
+      const std::string d2m = spec::dflash2::active_model_dir();
+      if (spec::dflash2::live_enabled() && !d2m.empty()) {
         if (req_slots >= 2 && (multi_stages || high_res_single || vram_b >= 45'000'000'000ULL)) {
           return std::min(cap, std::max(32, req_slots * 8));
         }
@@ -477,13 +505,15 @@ class GpuBackend final : public Backend {
     spec::parse_lang_guard_spec(lg_opt_early, lp_opt_early, lg_mode_early, lg_profile_early);
     const bool prefer_en_vocab_early =
         (lg_profile_early == spec::LangGuardProfile::En || lg_profile_early == spec::LangGuardProfile::Latin);
-    const auto d2_env = platform::env_utf8("VX_DFLASH2_MODEL");
+    const std::optional<std::string> d2_env = []() -> std::optional<std::string> {
+      const std::string s = spec::dflash2::active_model_dir();
+      return s.empty() ? std::nullopt : std::optional<std::string>(s);
+    }();
     const std::filesystem::path gguf_dir_d2 =
         mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
     const bool is_flash_next_early = (mb.hp.n_layer == 48 && mb.hp.n_expert == 512 && mb.hp.n_vocab == 248320);
     const bool d2_build_session = spec::dflash2::enabled();
     const bool d2_build_live = spec::dflash2::live_enabled();
-    const bool draft_enabled_opt = !o.count("no-drafter") && (!explicit_draft_opt.has_value() || *explicit_draft_opt != 0);
     const bool d2_mode_ok =
         (c.sel.mode == kern::Mode::Default || c.sel.lossless_preset) &&
         !c.sel.require_batch_invariance && !c.sel.verify;
@@ -1408,7 +1438,7 @@ class GpuBackend final : public Backend {
     const bool d2_can_attach_topology =
         spec::dflash2::topology_allows_attach(has_multi_stages, n_planned_stages, planned_tp_ep);
     const bool d2_standalone = d2_model_on && spec::dflash2::live_enabled() && !d2_hybrid_mtp && d2_can_attach_topology;
-    sc.drafter = get(o, "drafter", "");
+    sc.drafter = (draft_enabled_opt && !drafter_opt_is_dflash2_dir) ? get(o, "drafter", "") : std::string();
     sc.draft_vocab = get(o, "draft-vocab", "");
     if (spec::dflash2::is_full_draft_vocab_spec(sc.draft_vocab)) {
       sc.draft_vocab.clear();
@@ -1503,7 +1533,7 @@ class GpuBackend final : public Backend {
       };
       if (sc.drafter.empty() && !o.count("drafter") && draft_enabled_opt) {
         const auto env_drafter = platform::env_utf8("VX_DRAFTER");
-        const bool explicit_env_drafter = (env_drafter && !env_drafter->empty());
+        const bool explicit_env_drafter = (env_drafter && !env_drafter->empty() && !is_off_opt(*env_drafter));
         if (explicit_env_drafter) {
           const std::string_view ev(*env_drafter);
           if (ev == "@embedded" || ev == "embedded") {
@@ -1803,9 +1833,11 @@ class GpuBackend final : public Backend {
         }
       }
       const bool vis_disabled = (o.count("no-vision") > 0) || is_vis_off(explicit_mmproj_res);
+      const bool skip_ext_mmproj_res = explicit_mmproj_res.empty() && (o.count("no-external-mmproj") > 0);
       if (!vis_disabled) {
         const std::string mpath_res = !mf.shards().empty() ? platform::path_to_utf8(mf.shards().front().path) : std::string();
-        const std::string mm_res = vision::discover_mmproj_path(mpath_res, explicit_mmproj_res);
+        const std::string mm_res =
+            skip_ext_mmproj_res ? std::string() : vision::discover_mmproj_path(mpath_res, explicit_mmproj_res, mb.hp.n_embd);
         if (!mm_res.empty() || vision::has_vision_tensors(mf)) {
           const uint64_t ref_vram = has_multi_stages ? min_stage_eff_vram : eff_vram;
           const uint64_t cap_b = (ref_vram > 0) ? std::min<uint64_t>(384ULL << 20, ref_vram / 8ULL) : (256ULL << 20);
@@ -2338,10 +2370,12 @@ class GpuBackend final : public Backend {
         }
       }
       const std::string model_path_str = !mf.shards().empty() ? platform::path_to_utf8(mf.shards().front().path) : std::string();
+      const bool skip_ext_mmproj = explicit_mmproj.empty() && (o.count("no-external-mmproj") > 0);
       if ((o.count("no-vision") > 0) || is_vis_off(explicit_mmproj)) {
         // explicitly disabled (disables both external mmproj auto-discovery and embedded ViT tensors)
       } else {
-        const std::string mm_path = vision::discover_mmproj_path(model_path_str, explicit_mmproj);
+        const std::string mm_path =
+            skip_ext_mmproj ? std::string() : vision::discover_mmproj_path(model_path_str, explicit_mmproj, mb.hp.n_embd);
         if (!mm_path.empty()) {
           vision_enc_ = vision::VisionEncoder::load_file(mm_path, mb.hp.n_embd);
         } else if (vision::has_vision_tensors(mf)) {
@@ -2371,6 +2405,9 @@ class GpuBackend final : public Backend {
 
   ~GpuBackend() override {
     release_all_prefix_checkpoints();
+    if (!runtime_dflash2_dir_.empty()) {
+      spec::dflash2::set_runtime_model_dir("");
+    }
   }
 
   const BackendInfo& info() const override { return info_; }
@@ -3910,6 +3947,7 @@ class GpuBackend final : public Backend {
       if (dev >= 0) spec::dflash2::release_replica_draft_device(dev);
     }
   } dflash2_pin_;
+  std::string runtime_dflash2_dir_;
   std::unique_ptr<spec::SpecEngine> se_;
   std::shared_ptr<vision::VisionEncoder> vision_enc_;
   spec::LangGuardMode lg_mode_ = spec::LangGuardMode::Off;
@@ -4033,8 +4071,14 @@ class GpuBackend final : public Backend {
 };
 
 std::unique_ptr<Backend> make_gpu(const gguf::ModelFiles& mf, const model::ModelBinding& mb, const Opt& o, std::string& notes) {
-  if (mb.hp.is_mistral5()) return mistral5::make_gpu_backend(mf, mb, o, notes);
-  if (mb.hp.is_gemma4()) return gemma4::make_gpu_backend(mf, mb, o, notes);
+  if (mb.hp.is_mistral5()) {
+    spec::dflash2::set_runtime_model_dir("");
+    return mistral5::make_gpu_backend(mf, mb, o, notes);
+  }
+  if (mb.hp.is_gemma4()) {
+    spec::dflash2::set_runtime_model_dir("");
+    return gemma4::make_gpu_backend(mf, mb, o, notes);
+  }
   return std::make_unique<GpuBackend>(mf, mb, o, notes);
 }
 
