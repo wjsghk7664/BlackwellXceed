@@ -414,43 +414,46 @@ inline bool is_verified_ds41_model_type(std::string_view raw, bool allow_vxds_fo
   return allow_vxds_format && lo == "vxds";
 }
 
+inline constexpr size_t kMaxDs41ManifestBytes = 4 * 1024 * 1024;
+inline constexpr size_t kMaxDs41ConfigBytes = 1024 * 1024;
+
 enum class ManifestCheckStatus {
   NotDs41,
   ValidDs41,
   CorruptDs41,
 };
 
-// Validates the ENTIRE JSON document cleanly to closing `}` and trailing whitespace-only EOF (NEVER returning
-// ValidDs41 early on a truncated manifest like `{"model_type":"deepseek_v41","core":"missing.gguf",`!).
-inline ManifestCheckStatus inspect_ds41_manifest_file(const std::filesystem::path& jp) {
-  std::error_code ec;
-  if (!std::filesystem::is_regular_file(jp, ec) || ec) return ManifestCheckStatus::NotDs41;
-  const bool is_explicit_ds41_fname = (to_lower_ascii(jp.filename().string()) == "ds41_manifest.json");
-  std::ifstream in(jp, std::ios::binary);
-  if (!in) return is_explicit_ds41_fname ? ManifestCheckStatus::CorruptDs41 : ManifestCheckStatus::NotDs41;
-  constexpr size_t kMaxBytes = 256 * 1024;
-  std::string raw(kMaxBytes + 1, '\0');
-  in.read(raw.data(), static_cast<std::streamsize>(kMaxBytes + 1));
-  const size_t n_read = static_cast<size_t>(in.gcount());
-  if (n_read == 0 || n_read > kMaxBytes) {
-    return is_explicit_ds41_fname ? ManifestCheckStatus::CorruptDs41 : ManifestCheckStatus::NotDs41;
-  }
-  raw.resize(n_read);
+enum class ConfigCheckStatus {
+  NoneOrUnknown,
+  VerifiedDs41,
+  ExplicitNonDs41,
+};
+
+namespace detail {
+
+struct StrictJsonReader {
+  const std::string& raw;
   size_t pos = 0;
-  if (raw.size() >= 3 &&
-      static_cast<unsigned char>(raw[0]) == 0xEF &&
-      static_cast<unsigned char>(raw[1]) == 0xBB &&
-      static_cast<unsigned char>(raw[2]) == 0xBF) {
-    pos = 3;
+  size_t n = 0;
+
+  explicit StrictJsonReader(const std::string& s) : raw(s), pos(0), n(s.size()) {
+    if (n >= 3 &&
+        static_cast<unsigned char>(raw[0]) == 0xEF &&
+        static_cast<unsigned char>(raw[1]) == 0xBB &&
+        static_cast<unsigned char>(raw[2]) == 0xBF) {
+      pos = 3;
+    }
   }
-  const size_t n = raw.size();
-  auto skip_ws = [&]() {
+
+  void skip_ws() {
     while (pos < n && (raw[pos] == ' ' || raw[pos] == '\t' || raw[pos] == '\r' || raw[pos] == '\n')) ++pos;
-  };
-  auto is_hex = [](char ch) {
+  }
+
+  static bool is_hex(char ch) {
     return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
-  };
-  auto parse_str = [&](std::string& out) -> bool {
+  }
+
+  bool parse_str(std::string& out) {
     skip_ws();
     if (pos >= n || raw[pos] != '"') return false;
     ++pos;
@@ -485,8 +488,9 @@ inline ManifestCheckStatus inspect_ds41_manifest_file(const std::filesystem::pat
       }
     }
     return false;
-  };
-  auto skip_number = [&]() -> bool {
+  }
+
+  bool skip_number() {
     if (pos < n && raw[pos] == '-') ++pos;
     if (pos >= n) return false;
     if (raw[pos] == '0') {
@@ -508,8 +512,9 @@ inline ManifestCheckStatus inspect_ds41_manifest_file(const std::filesystem::pat
       while (pos < n && raw[pos] >= '0' && raw[pos] <= '9') ++pos;
     }
     return true;
-  };
-  auto skip_val = [&](auto&& self, int depth) -> bool {
+  }
+
+  bool skip_val(int depth) {
     if (depth > 32) return false;
     skip_ws();
     if (pos >= n) return false;
@@ -528,7 +533,7 @@ inline ManifestCheckStatus inspect_ds41_manifest_file(const std::filesystem::pat
         skip_ws();
         if (pos >= n || raw[pos] != ':') return false;
         ++pos;
-        if (!self(self, depth + 1)) return false;
+        if (!skip_val(depth + 1)) return false;
         skip_ws();
         if (pos < n && raw[pos] == ',') { ++pos; continue; }
         if (pos < n && raw[pos] == '}') { ++pos; return true; }
@@ -541,7 +546,7 @@ inline ManifestCheckStatus inspect_ds41_manifest_file(const std::filesystem::pat
       skip_ws();
       if (pos < n && raw[pos] == ']') { ++pos; return true; }
       while (pos < n) {
-        if (!self(self, depth + 1)) return false;
+        if (!skip_val(depth + 1)) return false;
         skip_ws();
         if (pos < n && raw[pos] == ',') { ++pos; continue; }
         if (pos < n && raw[pos] == ']') { ++pos; return true; }
@@ -553,48 +558,279 @@ inline ManifestCheckStatus inspect_ds41_manifest_file(const std::filesystem::pat
     if (c == 'f' && pos + 5 <= n && raw.compare(pos, 5, "false") == 0) { pos += 5; return true; }
     if (c == 'n' && pos + 4 <= n && raw.compare(pos, 4, "null") == 0) { pos += 4; return true; }
     return skip_number();
-  };
+  }
+};
 
+// Scans a 64 KiB boundary slice of an oversized (>4 MiB) manifest for structural DS41 identity fields
+// (NEVER triggering on unrelated path strings like `"_name_or_path":"D:/ds41"`!).
+inline bool chunk_has_ds41_manifest_cue(std::string_view chunk) {
+  static constexpr std::string_view kTypeKeys[] = {
+      "\"model_type\"", "\"architecture\"", "\"arch\"", "\"format\""};
+  static constexpr std::string_view kArrayKeys[] = {
+      "\"engram_layer_ids\"", "\"csa_kv_source_layer_ids\""};
+  const size_t n = chunk.size();
+  auto skip_ws = [&](size_t& p) {
+    while (p < n && (chunk[p] == ' ' || chunk[p] == '\t' || chunk[p] == '\r' || chunk[p] == '\n')) ++p;
+  };
+  for (std::string_view kw : kTypeKeys) {
+    size_t off = 0;
+    while ((off = chunk.find(kw, off)) != std::string_view::npos) {
+      size_t p = off + kw.size();
+      off += kw.size();
+      skip_ws(p);
+      if (p >= n || chunk[p] != ':') continue;
+      ++p;
+      skip_ws(p);
+      if (p >= n || chunk[p] != '"') continue;
+      ++p;
+      std::string val;
+      while (p < n && chunk[p] != '"' && val.size() < 128) {
+        if (chunk[p] == '\\' && p + 1 < n) ++p;
+        val.push_back(chunk[p++]);
+      }
+      if (p < n && chunk[p] == '"' && is_verified_ds41_model_type(val, /*allow_vxds_format=*/true)) {
+        return true;
+      }
+    }
+  }
+  for (std::string_view kw : kArrayKeys) {
+    size_t off = 0;
+    while ((off = chunk.find(kw, off)) != std::string_view::npos) {
+      size_t p = off + kw.size();
+      off += kw.size();
+      skip_ws(p);
+      if (p >= n || chunk[p] != ':') continue;
+      ++p;
+      skip_ws(p);
+      if (p < n && chunk[p] == '[') {
+        ++p;
+        skip_ws(p);
+        if (p < n && chunk[p] != ']') return true;
+      }
+    }
+  }
+  return false;
+}
+
+}  // namespace detail
+
+// P0-2 (R19): Validates the ENTIRE JSON manifest cleanly up to `kMaxDs41ManifestBytes` (4 MiB, unified with
+// `bundle_discovery.cpp` file-ref extraction!), and fails closed (`CorruptDs41`) on oversized DS41 manifests!
+inline ManifestCheckStatus inspect_ds41_manifest_file(const std::filesystem::path& jp) {
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(jp, ec) || ec) return ManifestCheckStatus::NotDs41;
+  const bool is_explicit_ds41_fname = (to_lower_ascii(jp.filename().string()) == "ds41_manifest.json");
+  std::ifstream in(jp, std::ios::binary);
+  if (!in) return is_explicit_ds41_fname ? ManifestCheckStatus::CorruptDs41 : ManifestCheckStatus::NotDs41;
+
+  std::error_code szec;
+  const uintmax_t fsz = std::filesystem::file_size(jp, szec);
+  auto inspect_oversized = [&]() -> ManifestCheckStatus {
+    if (is_explicit_ds41_fname) return ManifestCheckStatus::CorruptDs41;
+    constexpr size_t kProbeBytes = 64 * 1024;
+    in.clear();
+    in.seekg(0, std::ios::beg);
+    std::string head(kProbeBytes, '\0');
+    in.read(head.data(), static_cast<std::streamsize>(head.size()));
+    head.resize(static_cast<size_t>(in.gcount()));
+    if (detail::chunk_has_ds41_manifest_cue(head)) return ManifestCheckStatus::CorruptDs41;
+    if (!szec && fsz > kProbeBytes) {
+      in.clear();
+      in.seekg(static_cast<std::streamoff>(fsz - kProbeBytes), std::ios::beg);
+      std::string tail(kProbeBytes, '\0');
+      in.read(tail.data(), static_cast<std::streamsize>(tail.size()));
+      tail.resize(static_cast<size_t>(in.gcount()));
+      if (detail::chunk_has_ds41_manifest_cue(tail)) return ManifestCheckStatus::CorruptDs41;
+    }
+    return ManifestCheckStatus::NotDs41;
+  };
+  if (!szec && fsz > kMaxDs41ManifestBytes) {
+    return inspect_oversized();
+  }
+
+  const size_t read_cap = (!szec && fsz > 0 && fsz <= kMaxDs41ManifestBytes)
+      ? static_cast<size_t>(fsz)
+      : kMaxDs41ManifestBytes;
+  std::string raw(read_cap + 1, '\0');
+  in.read(raw.data(), static_cast<std::streamsize>(raw.size()));
+  const size_t n_read = static_cast<size_t>(in.gcount());
+  if (n_read == 0) {
+    return is_explicit_ds41_fname ? ManifestCheckStatus::CorruptDs41 : ManifestCheckStatus::NotDs41;
+  }
+  if (n_read > kMaxDs41ManifestBytes) {
+    return inspect_oversized();
+  }
+  raw.resize(n_read);
+
+  detail::StrictJsonReader jr(raw);
   bool saw_ds41_type = false;
   auto fail_status = [&]() {
     return (saw_ds41_type || is_explicit_ds41_fname) ? ManifestCheckStatus::CorruptDs41 : ManifestCheckStatus::NotDs41;
   };
 
-  skip_ws();
-  if (pos >= n || raw[pos] != '{') return fail_status();
-  ++pos;
-  skip_ws();
-  if (pos < n && raw[pos] == '}') {
-    ++pos;
-    skip_ws();
-    return (pos == n) ? ManifestCheckStatus::NotDs41 : fail_status();
+  jr.skip_ws();
+  if (jr.pos >= jr.n || raw[jr.pos] != '{') return fail_status();
+  ++jr.pos;
+  jr.skip_ws();
+  if (jr.pos < jr.n && raw[jr.pos] == '}') {
+    ++jr.pos;
+    jr.skip_ws();
+    return (jr.pos == jr.n) ? ManifestCheckStatus::NotDs41 : fail_status();
   }
-  while (pos < n) {
+  while (jr.pos < jr.n) {
     std::string key;
-    if (!parse_str(key)) return fail_status();
-    skip_ws();
-    if (pos >= n || raw[pos] != ':') return fail_status();
-    ++pos;
-    skip_ws();
+    if (!jr.parse_str(key)) return fail_status();
+    jr.skip_ws();
+    if (jr.pos >= jr.n || raw[jr.pos] != ':') return fail_status();
+    ++jr.pos;
+    jr.skip_ws();
     const bool is_type_key = (key == "model_type" || key == "architecture" || key == "arch" || key == "format");
-    if (is_type_key && pos < n && raw[pos] == '"') {
+    if (is_type_key && jr.pos < jr.n && raw[jr.pos] == '"') {
       std::string val;
-      if (!parse_str(val)) return fail_status();
+      if (!jr.parse_str(val)) return fail_status();
       if (is_verified_ds41_model_type(val, /*allow_vxds_format=*/true)) saw_ds41_type = true;
     } else {
-      if (!skip_val(skip_val, 0)) return fail_status();
+      if (!jr.skip_val(0)) return fail_status();
     }
-    skip_ws();
-    if (pos < n && raw[pos] == ',') { ++pos; continue; }
-    if (pos < n && raw[pos] == '}') {
-      ++pos;
-      skip_ws();
-      if (pos != n) return fail_status();
+    jr.skip_ws();
+    if (jr.pos < jr.n && raw[jr.pos] == ',') { ++jr.pos; continue; }
+    if (jr.pos < jr.n && raw[jr.pos] == '}') {
+      ++jr.pos;
+      jr.skip_ws();
+      if (jr.pos != jr.n) return fail_status();
       return saw_ds41_type ? ManifestCheckStatus::ValidDs41 : ManifestCheckStatus::NotDs41;
     }
     return fail_status();
   }
   return fail_status();
+}
+
+// P1-1 (R19): Single canonical structural `config.json` classifier shared by BOTH `bundle_discovery.cpp`
+// AND `vxds_format.cpp` (`is_deepseek_v41_model_path()` + `dir_has_explicit_non_ds41_config_json()`),
+// eliminating ad-hoc substring checks so every DS41 alias (`deepseek-v41`, `ds41`, `deepseek-v4`,
+// `deepseek-v4.1`, etc.) agrees 100% between discovery and serving!
+inline ConfigCheckStatus inspect_ds41_config_file(const std::filesystem::path& cfg) {
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(cfg, ec) || ec) return ConfigCheckStatus::NoneOrUnknown;
+  std::error_code szec;
+  const uintmax_t fsz = std::filesystem::file_size(cfg, szec);
+  if (!szec && (fsz == 0 || fsz > kMaxDs41ConfigBytes)) return ConfigCheckStatus::NoneOrUnknown;
+  std::ifstream in(cfg, std::ios::binary);
+  if (!in) return ConfigCheckStatus::NoneOrUnknown;
+  const size_t read_cap = (!szec && fsz > 0) ? static_cast<size_t>(fsz) : kMaxDs41ConfigBytes;
+  std::string raw(read_cap + 1, '\0');
+  in.read(raw.data(), static_cast<std::streamsize>(raw.size()));
+  const size_t n_read = static_cast<size_t>(in.gcount());
+  if (n_read == 0 || n_read > kMaxDs41ConfigBytes) return ConfigCheckStatus::NoneOrUnknown;
+  raw.resize(n_read);
+
+  detail::StrictJsonReader jr(raw);
+  bool has_ds41 = false;
+  bool has_non_ds41 = false;
+
+  auto parse_cfg_obj = [&](bool allow_text_config, int depth, auto&& self) -> bool {
+    if (depth > 4) return false;
+    jr.skip_ws();
+    if (jr.pos >= jr.n || raw[jr.pos] != '{') return false;
+    ++jr.pos;
+    jr.skip_ws();
+    if (jr.pos < jr.n && raw[jr.pos] == '}') { ++jr.pos; return true; }
+    while (jr.pos < jr.n) {
+      std::string key;
+      if (!jr.parse_str(key)) return false;
+      jr.skip_ws();
+      if (jr.pos >= jr.n || raw[jr.pos] != ':') return false;
+      ++jr.pos;
+      jr.skip_ws();
+      if (key == "engram_layer_ids" || key == "csa_kv_source_layer_ids") {
+        if (jr.pos < jr.n && raw[jr.pos] == '[') {
+          ++jr.pos;
+          jr.skip_ws();
+          if (jr.pos < jr.n && raw[jr.pos] == ']') {
+            ++jr.pos;
+          } else {
+            has_ds41 = true;
+            while (jr.pos < jr.n) {
+              if (!jr.skip_val(depth + 1)) return false;
+              jr.skip_ws();
+              if (jr.pos < jr.n && raw[jr.pos] == ',') { ++jr.pos; continue; }
+              if (jr.pos < jr.n && raw[jr.pos] == ']') { ++jr.pos; break; }
+              return false;
+            }
+          }
+        } else if (!jr.skip_val(depth + 1)) {
+          return false;
+        }
+      } else if (key == "model_type") {
+        if (jr.pos < jr.n && raw[jr.pos] == '"') {
+          std::string mt;
+          if (!jr.parse_str(mt)) return false;
+          if (!mt.empty()) {
+            if (is_verified_ds41_model_type(mt, /*allow_vxds_format=*/false)) has_ds41 = true;
+            else has_non_ds41 = true;
+          }
+        } else if (!jr.skip_val(depth + 1)) {
+          return false;
+        }
+      } else if (key == "architectures") {
+        if (jr.pos < jr.n && raw[jr.pos] == '[') {
+          ++jr.pos;
+          jr.skip_ws();
+          if (jr.pos < jr.n && raw[jr.pos] == ']') {
+            ++jr.pos;
+          } else {
+            while (jr.pos < jr.n) {
+              jr.skip_ws();
+              if (jr.pos < jr.n && raw[jr.pos] == '"') {
+                std::string arch;
+                if (!jr.parse_str(arch)) return false;
+                const std::string lo = to_lower_ascii(arch);
+                if (starts_with(lo, "deepseekv4") || starts_with(lo, "deepseek_v4") || starts_with(lo, "deepseek-v4")) {
+                  has_ds41 = true;
+                } else if (!lo.empty()) {
+                  has_non_ds41 = true;
+                }
+              } else if (!jr.skip_val(depth + 1)) {
+                return false;
+              }
+              jr.skip_ws();
+              if (jr.pos < jr.n && raw[jr.pos] == ',') { ++jr.pos; continue; }
+              if (jr.pos < jr.n && raw[jr.pos] == ']') { ++jr.pos; break; }
+              return false;
+            }
+          }
+        } else if (!jr.skip_val(depth + 1)) {
+          return false;
+        }
+      } else if (allow_text_config && key == "text_config" && jr.pos < jr.n && raw[jr.pos] == '{') {
+        if (!self(false, depth + 1, self)) return false;
+      } else {
+        if (!jr.skip_val(depth + 1)) return false;
+      }
+      jr.skip_ws();
+      if (jr.pos < jr.n && raw[jr.pos] == ',') { ++jr.pos; continue; }
+      if (jr.pos < jr.n && raw[jr.pos] == '}') { ++jr.pos; return true; }
+      return false;
+    }
+    return false;
+  };
+
+  if (!parse_cfg_obj(/*allow_text_config=*/true, 0, parse_cfg_obj)) {
+    return ConfigCheckStatus::NoneOrUnknown;
+  }
+  jr.skip_ws();
+  if (jr.pos != jr.n) return ConfigCheckStatus::NoneOrUnknown;
+  if (has_ds41) return ConfigCheckStatus::VerifiedDs41;
+  if (has_non_ds41) return ConfigCheckStatus::ExplicitNonDs41;
+  return ConfigCheckStatus::NoneOrUnknown;
+}
+
+inline bool dir_has_verified_ds41_config(const std::filesystem::path& dir) {
+  return inspect_ds41_config_file(dir / "config.json") == ConfigCheckStatus::VerifiedDs41;
+}
+
+inline bool dir_has_explicit_non_ds41_config(const std::filesystem::path& dir) {
+  return inspect_ds41_config_file(dir / "config.json") == ConfigCheckStatus::ExplicitNonDs41;
 }
 
 inline bool is_verified_ds41_manifest_file(const std::filesystem::path& jp) {

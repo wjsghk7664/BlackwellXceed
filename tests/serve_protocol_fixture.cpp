@@ -11497,6 +11497,262 @@ void test_v040_usability_suite() {
               "r18-p1-2: explicit `vx rm m-2` (exact vx list ID) deletes ONLY m/core.vxds while m.fitq survives");
         fs::remove_all(r18e, ec);
       }
+
+      // ---- 22. Codex Round 19 Regression Tests (unconditional in BOTH CX_ENABLE_DS41=ON and OFF!) ----
+      // 22a. R19 P0-1: Overlapping `--cache-dir cache --models-dir cache/org` with
+      //      `cache/org/repo/{ds-00001-of-00002.gguf, ds-00002-of-00002.gguf, ds/core.vxds}` ->
+      //      `vx rm org/repo/ds` MUST refuse (preserving BOTH split shards & DS41 dir!), while explicit
+      //      `vx rm org/repo/ds-00001-of-00002` deletes ONLY the split GGUF shards!
+      {
+        const fs::path r19a = fs::temp_directory_path() / "vx_codex_r19_p01_overlap_split_ds41";
+        fs::remove_all(r19a, ec);
+        const fs::path d_repo = r19a / "org" / "repo";
+        fs::create_directories(d_repo / "ds", ec);
+        write_synth_gguf6(d_repo / "ds-00001-of-00002.gguf", {{"general.architecture", "qwen35moe"}});
+        write_synth_gguf6(d_repo / "ds-00002-of-00002.gguf", {});
+        std::ofstream(d_repo / "ds" / "core.vxds", std::ios::binary) << "DS41_OVERLAP_19A";
+        const std::vector<fs::path> extra19a = {r19a / "org"};
+        check(!vx::serve::remove_cached_serve_model("org/repo/ds", rid, rerr, r19a, extra19a) &&
+                  fs::exists(d_repo / "ds-00001-of-00002.gguf", ec) &&
+                  fs::exists(d_repo / "ds-00002-of-00002.gguf", ec) &&
+                  fs::exists(d_repo / "ds" / "core.vxds", ec),
+              "r19-p0-1: `vx rm org/repo/ds` refuses under overlapping roots preserving both split shards & ds/core.vxds");
+        check(vx::serve::remove_cached_serve_model("org/repo/ds-00001-of-00002", rid, rerr, r19a, extra19a) &&
+                  !fs::exists(d_repo / "ds-00001-of-00002.gguf", ec) &&
+                  !fs::exists(d_repo / "ds-00002-of-00002.gguf", ec) &&
+                  fs::exists(d_repo / "ds" / "core.vxds", ec),
+              "r19-p0-1: explicit `vx rm org/repo/ds-00001-of-00002` deletes ONLY split shards preserving ds/core.vxds");
+        fs::remove_all(r19a, ec);
+      }
+
+      // 22b. R19 P0-2: Large valid DS41 `manifest.json` (~384 KB, >256 KiB, <=4 MiB) MUST be accepted identically
+      //      by discovery, serving, and deletion (NEVER falling through to `backup/ds.gguf`); AND oversized (>4 MiB)
+      //      DS41 `manifest.json` (cue at head OR tail) MUST fail closed (`CorruptDs41`), reserving `ds` and refusing!
+      {
+        const fs::path r19b = fs::temp_directory_path() / "vx_codex_r19_p02_large_manifest";
+        fs::remove_all(r19b, ec);
+        const fs::path d_ds = r19b / "ds";
+        const fs::path d_bak = r19b / "backup";
+        fs::create_directories(d_ds, ec);
+        fs::create_directories(d_bak, ec);
+        {
+          std::ofstream mf(d_ds / "manifest.json", std::ios::binary);
+          mf << R"({"model_type":"deepseek_v41","core":"model.safetensors","weight_map":{)";
+          bool first_w = true;
+          for (int lyr = 0; lyr < 32; ++lyr) {
+            for (int exp = 0; exp < 64; ++exp) {
+              for (const char* proj : {"gate_proj", "up_proj", "down_proj"}) {
+                if (!first_w) mf << ",";
+                first_w = false;
+                mf << "\"model.layers." << lyr << ".mlp.experts." << exp << "." << proj
+                   << ".weight\":\"model.safetensors\"";
+              }
+            }
+          }
+          mf << "}}";
+        }
+        const auto mf_sz = fs::file_size(d_ds / "manifest.json", ec);
+        write_min_safetensors(d_ds / "model.safetensors",
+                              R"({"w":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})", 4);
+        std::ofstream(d_ds / "tokenizer.json", std::ios::binary) << R"({"version":"1.0"})";
+        write_synth_gguf6(d_bak / "ds.gguf", {{"general.architecture", "qwen35moe"}});
+        const auto l19b = vx::serve::list_cached_serve_models({}, r19b);
+        const bool listed_large_ds = std::any_of(l19b.begin(), l19b.end(),
+                                                 [](const auto& m) { return m.id == "ds" && m.bundle.is_ds41_dir; });
+        check(mf_sz > 256u * 1024u && listed_large_ds && vx::ds41::sidecar::dir_has_verified_ds41_manifest(d_ds),
+              "r19-p0-2: 384 KB valid DS41 manifest.json (>256 KiB, <=4 MiB) discovered as runnable DS41 bundle");
+#if defined(CX_ENABLE_DS41)
+        check(vx::ds41::is_deepseek_v41_model_path(d_ds),
+              "r19-p0-2: serving is_deepseek_v41_model_path() accepts 384 KB valid DS41 manifest.json");
+#endif
+        check(vx::serve::remove_cached_serve_model("ds", rid, rerr, r19b) &&
+                  rid == "ds" && !fs::exists(d_ds / "model.safetensors", ec) &&
+                  fs::exists(d_bak / "ds.gguf", ec),
+              "r19-p0-2: `vx rm ds` removes 384 KB DS41 bundle and NEVER touches backup/ds.gguf");
+
+        // Oversized (>4 MiB) DS41 manifest (cue placed at TAIL after >4 MiB payload!) -> fail-closed `CorruptDs41`!
+        fs::create_directories(d_ds, ec);
+        {
+          std::ofstream mf(d_ds / "manifest.json", std::ios::binary);
+          mf << R"({"padding":")";
+          const std::string chunk(65536, 'a');
+          for (int k = 0; k < 66; ++k) mf << chunk;  // >4.1 MiB
+          mf << R"(","model_type":"deepseek_v41","core":"model.safetensors"})";
+        }
+        write_min_safetensors(d_ds / "model.safetensors",
+                              R"({"w":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})", 4);
+        check(vx::ds41::sidecar::inspect_ds41_manifest_file(d_ds / "manifest.json") ==
+                  vx::ds41::sidecar::ManifestCheckStatus::CorruptDs41,
+              "r19-p0-2: oversized (>4 MiB) DS41 manifest.json fails closed as CorruptDs41");
+        check(!vx::serve::remove_cached_serve_model("ds", rid, rerr, r19b) &&
+                  fs::exists(d_ds / "model.safetensors", ec) &&
+                  fs::exists(d_bak / "ds.gguf", ec),
+              "r19-p0-2: oversized (>4 MiB) DS41 manifest refuses `vx rm ds` preserving ds/ and backup/ds.gguf");
+        fs::remove_all(r19b, ec);
+      }
+
+      // 22c. R19 P0-3: Corrupt sibling `ds41_manifest.json` alongside valid `manifest.json` referencing missing
+      //      `core.gguf` MUST still collect missing-ref blocked alias `core` so `core.fitq` is disambiguated as
+      //      `ds/core.fitq` and `vx rm ds/core` refuses!
+      {
+        const fs::path r19c = fs::temp_directory_path() / "vx_codex_r19_p03_sibling_corrupt_manifest";
+        fs::remove_all(r19c, ec);
+        const fs::path d_ds = r19c / "ds";
+        fs::create_directories(d_ds, ec);
+        std::ofstream(d_ds / "manifest.json", std::ios::binary)
+            << R"({"model_type":"deepseek_v41","core":"core.gguf"})";
+        std::ofstream(d_ds / "ds41_manifest.json", std::ios::binary)
+            << R"({"model_type":"deepseek_v41","core":"core.gguf",)";
+        std::ofstream(d_ds / "core.fitq", std::ios::binary) << "VALID_FITQ_19C";
+        const auto l19c = vx::serve::list_cached_serve_models({}, r19c);
+        const bool has_fitq_id = std::any_of(l19c.begin(), l19c.end(),
+                                             [](const auto& m) { return m.id == "ds/core.fitq"; });
+        const bool has_bare_core = std::any_of(l19c.begin(), l19c.end(),
+                                               [](const auto& m) { return m.id == "ds/core"; });
+        check(has_fitq_id && !has_bare_core,
+              "r19-p0-3: valid sibling manifest missing core.gguf disambiguates ds/core.fitq despite corrupt ds41_manifest.json");
+        check(!vx::serve::remove_cached_serve_model("ds/core", rid, rerr, r19c) &&
+                  !vx::serve::remove_cached_serve_model("ds", rid, rerr, r19c) &&
+                  fs::exists(d_ds / "core.fitq", ec),
+              "r19-p0-3: `vx rm ds/core` & `vx rm ds` refuse preserving ds/core.fitq");
+        check(vx::serve::remove_cached_serve_model("ds/core.fitq", rid, rerr, r19c) &&
+                  rid == "ds/core.fitq" && !fs::exists(d_ds / "core.fitq", ec),
+              "r19-p0-3: explicit `vx rm ds/core.fitq` deletes ONLY core.fitq cleanly");
+        fs::remove_all(r19c, ec);
+      }
+
+      // 22d. R19 P1-1: `config.json`-only SafeTensors DS41 dir with alias `model_type` (`deepseek-v41`, `ds41`,
+      //      `deepseek-v4`, `deepseek-v4.1`) MUST agree 100% between discovery (`vx list`), shared structural
+      //      helper, AND serving `is_deepseek_v41_model_path()` / `resolve_deepseek_v41_paths()`, while rejecting
+      //      foreign Qwen `config.json` that only mentions `deepseek_v41` inside `_name_or_path`!
+      {
+        const fs::path r19d = fs::temp_directory_path() / "vx_codex_r19_p11_config_alias_parity";
+        fs::remove_all(r19d, ec);
+        for (const char* cfg_mt : {"deepseek-v41", "ds41", "deepseek-v4", "deepseek-v4.1"}) {
+          const fs::path d_sub = r19d / cfg_mt;
+          const fs::path d_ds = d_sub / "ds";
+          fs::create_directories(d_ds, ec);
+          std::ofstream(d_ds / "config.json", std::ios::binary)
+              << R"({"model_type":")" << cfg_mt << R"("})";
+          write_min_safetensors(d_ds / "model.safetensors",
+                                R"({"w":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})", 4);
+          std::ofstream(d_ds / "tokenizer.json", std::ios::binary) << R"({"version":"1.0"})";
+          const auto l19d = vx::serve::list_cached_serve_models({}, d_sub);
+          const bool listed_cfg = std::any_of(l19d.begin(), l19d.end(),
+                                              [](const auto& m) { return m.id == "ds" && m.bundle.is_ds41_dir; });
+          const std::string md = std::string("r19-p1-1: config.json-only alias '") + cfg_mt + "' discovered as DS41";
+          check(listed_cfg && vx::ds41::sidecar::dir_has_verified_ds41_config(d_ds), md.c_str());
+#if defined(CX_ENABLE_DS41)
+          const std::string ms =
+              std::string("r19-p1-1: serving is_deepseek_v41_model_path() accepts config.json-only alias '") + cfg_mt + "'";
+          check(vx::ds41::is_deepseek_v41_model_path(d_ds), ms.c_str());
+          vx::ds41::ResolvedDs41Paths rp19;
+          std::string rerr19;
+          const vx::ds41::ResolveDs41Options core_only{/*discover_dspark=*/false, /*discover_engram=*/false,
+                                                       /*discover_vision=*/false};
+          const std::string mr =
+              std::string("r19-p1-1: resolve_deepseek_v41_paths() resolves config.json-only alias '") + cfg_mt + "' to RawSafetensors";
+          check(vx::ds41::resolve_deepseek_v41_paths(d_ds, &rp19, &rerr19, core_only) &&
+                    rp19.format == vx::ds41::SourceFormat::RawSafetensors,
+                mr.c_str());
+#endif
+        }
+        // Negative control: Qwen config.json mentioning `deepseek_v41` only in `_name_or_path` MUST be rejected!
+        const fs::path d_qwen = r19d / "qwen_neg";
+        fs::create_directories(d_qwen, ec);
+        std::ofstream(d_qwen / "config.json", std::ios::binary)
+            << R"({"model_type":"qwen3_5_moe","_name_or_path":"D:/models/deepseek_v41"})";
+        write_min_safetensors(d_qwen / "model.safetensors",
+                              R"({"w":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})", 4);
+        check(!vx::ds41::sidecar::dir_has_verified_ds41_config(d_qwen) &&
+                  vx::ds41::sidecar::dir_has_explicit_non_ds41_config(d_qwen),
+              "r19-p1-1: structural config check rejects Qwen config mentioning deepseek_v41 only in _name_or_path");
+#if defined(CX_ENABLE_DS41)
+        check(!vx::ds41::is_deepseek_v41_model_path(d_qwen),
+              "r19-p1-1: serving is_deepseek_v41_model_path() rejects Qwen config mentioning deepseek_v41 only in _name_or_path");
+#endif
+        fs::remove_all(r19d, ec);
+      }
+
+      // 22e. R19 P1-2: DS41 directory colliding with split GGUF (`org/ds/core.vxds` + `org/ds-00001-of-00002.gguf`)
+      //      AND Windows case-varied (`m.fitq` + `M/core.vxds`) MUST assign unique deletable `-2` listing IDs
+      //      (`org/ds-2`, `M-2`) while continuing to refuse bare/ambiguous `org/ds`, `m`, `M`!
+      {
+        const fs::path r19e = fs::temp_directory_path() / "vx_codex_r19_p12_ds41_disambig_id";
+        fs::remove_all(r19e, ec);
+        const fs::path d_org_ds = r19e / "org" / "ds";
+        fs::create_directories(d_org_ds, ec);
+        std::ofstream(d_org_ds / "core.vxds", std::ios::binary) << "DS41_19E";
+        write_synth_gguf6(r19e / "org" / "ds-00001-of-00002.gguf", {{"general.architecture", "qwen35moe"}});
+        write_synth_gguf6(r19e / "org" / "ds-00002-of-00002.gguf", {});
+        const auto l19e = vx::serve::list_cached_serve_models({}, r19e);
+        const bool has_org_ds2 = std::any_of(l19e.begin(), l19e.end(),
+                                             [](const auto& m) { return m.id == "org/ds-2" && m.bundle.is_ds41_dir; });
+        const bool has_bare_org_ds = std::any_of(l19e.begin(), l19e.end(),
+                                                 [](const auto& m) { return m.id == "org/ds"; });
+        check(has_org_ds2 && !has_bare_org_ds,
+              "r19-p1-2: colliding org/ds/core.vxds gets disambiguated `org/ds-2` in vx list (never undeletable `org/ds`)");
+        check(!vx::serve::remove_cached_serve_model("org/ds", rid, rerr, r19e) &&
+                  !vx::serve::remove_cached_serve_model("org/DS", rid, rerr, r19e) &&
+                  fs::exists(d_org_ds / "core.vxds", ec),
+              "r19-p1-2: ambiguous `vx rm org/ds` & `vx rm org/DS` remain refused");
+        check(vx::serve::remove_cached_serve_model("org/ds-2", rid, rerr, r19e) &&
+                  rid == "org/ds-2" && !fs::exists(d_org_ds / "core.vxds", ec) &&
+                  fs::exists(r19e / "org" / "ds-00001-of-00002.gguf", ec),
+              "r19-p1-2: explicit listed ID `vx rm org/ds-2` deletes ONLY org/ds/core.vxds preserving split GGUF");
+#if defined(_WIN32)
+        const fs::path r19e_w = r19e / "win_case";
+        fs::create_directories(r19e_w / "M", ec);
+        std::ofstream(r19e_w / "m.fitq", std::ios::binary) << "FITQ_19E_WIN";
+        std::ofstream(r19e_w / "M" / "core.vxds", std::ios::binary) << "DS41_19E_WIN";
+        const auto l19ew = vx::serve::list_cached_serve_models({}, r19e_w);
+        const bool has_mf = std::any_of(l19ew.begin(), l19ew.end(), [](const auto& m) { return m.id == "m.fitq"; });
+        const bool has_M2 = std::any_of(l19ew.begin(), l19ew.end(), [](const auto& m) { return m.id == "M-2" && m.bundle.is_ds41_dir; });
+        const bool has_bare_M = std::any_of(l19ew.begin(), l19ew.end(), [](const auto& m) { return m.id == "M" || m.id == "m"; });
+        check(has_mf && has_M2 && !has_bare_M,
+              "r19-p1-2 (Win): m.fitq + M/core.vxds disambiguates as `m.fitq` and `M-2` (never bare `m`/`M`)");
+        check(!vx::serve::remove_cached_serve_model("m", rid, rerr, r19e_w) &&
+                  !vx::serve::remove_cached_serve_model("M", rid, rerr, r19e_w),
+              "r19-p1-2 (Win): ambiguous `vx rm m` & `vx rm M` refused");
+        check(vx::serve::remove_cached_serve_model("M-2", rid, rerr, r19e_w) &&
+                  rid == "M-2" && !fs::exists(r19e_w / "M" / "core.vxds", ec) &&
+                  fs::exists(r19e_w / "m.fitq", ec),
+              "r19-p1-2 (Win): explicit `vx rm M-2` deletes ONLY M/core.vxds preserving m.fitq");
+#endif
+        fs::remove_all(r19e, ec);
+      }
+
+      // 22f. R19 P1-3: Overlapping `--cache-dir cache --models-dir cache/org` with
+      //      `cache/org/repo/m.fitq` + `cache/org/repo/m/core.vxds` -> Global Phase 1 merges ALL roots'
+      //      reservations BEFORE Phase 2 assigns IDs so `vx list` emits `org/repo/m.fitq` (NOT undeletable
+      //      `org/repo/m`!) and `vx rm org/repo/m.fitq` deletes cleanly while `vx rm org/repo/m` refuses!
+      {
+        const fs::path r19f = fs::temp_directory_path() / "vx_codex_r19_p13_overlap_list_rm_parity";
+        fs::remove_all(r19f, ec);
+        const fs::path d_repo = r19f / "org" / "repo";
+        fs::create_directories(d_repo / "m", ec);
+        std::ofstream(d_repo / "m.fitq", std::ios::binary) << "FITQ_19F";
+        std::ofstream(d_repo / "m" / "core.vxds", std::ios::binary) << "DS41_19F";
+        const std::vector<fs::path> extra19f = {r19f / "org"};
+        const auto l19f = vx::serve::list_cached_serve_models(extra19f, r19f);
+        const bool has_fitq = std::any_of(l19f.begin(), l19f.end(),
+                                          [](const auto& m) { return m.id == "org/repo/m.fitq"; });
+        const bool has_bare = std::any_of(l19f.begin(), l19f.end(),
+                                          [](const auto& m) { return m.id == "org/repo/m"; });
+        const bool has_ds2 = std::any_of(l19f.begin(), l19f.end(),
+                                         [](const auto& m) { return m.id == "repo/m-2" && m.bundle.is_ds41_dir; });
+        check(has_fitq && !has_bare && has_ds2,
+              "r19-p1-3: overlapping roots list `org/repo/m.fitq` + `repo/m-2` (never undeletable `org/repo/m`)");
+        check(!vx::serve::remove_cached_serve_model("org/repo/m", rid, rerr, r19f, extra19f) &&
+                  fs::exists(d_repo / "m.fitq", ec) &&
+                  fs::exists(d_repo / "m" / "core.vxds", ec),
+              "r19-p1-3: ambiguous `vx rm org/repo/m` refused under overlapping roots");
+        check(vx::serve::remove_cached_serve_model("org/repo/m.fitq", rid, rerr, r19f, extra19f) &&
+                  rid == "org/repo/m.fitq" && !fs::exists(d_repo / "m.fitq", ec) &&
+                  fs::exists(d_repo / "m" / "core.vxds", ec),
+              "r19-p1-3: exact listed ID `vx rm org/repo/m.fitq` deletes ONLY m.fitq preserving m/core.vxds");
+        fs::remove_all(r19f, ec);
+      }
     }
   }
 }

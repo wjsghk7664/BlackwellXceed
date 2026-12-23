@@ -415,7 +415,6 @@ const activeReads = [];  // { seq, draftId, ownerKind: "plain"|"edit"|"orphan"|"
 const failedReadsByDraft = new Map();  // P1-2 (R16): draftId -> [{ seq, name }] preserving pre-submit FileReader failures!
 let readSeq = 0;
 let draftSeq = 0;
-let failSeq = 0;
 let savedPlainBeforeEdit = null;  // { chatId, draftId, text, images } — ONLY non-null while editingState != null
 let draftChatId = "";
 let orphanedDraft = null;  // { id, fromChatId, kind, text, images }
@@ -654,11 +653,20 @@ function rotatePlainDraftId(cid){
 function hasPendingReadForDraft(did){
   return Boolean(did) && activeReads.some(r => !r.cancelled && r.draftId === did);
 }
+// P0-4 (R19): Never auto-clear failed reads merely because a later paste/attach shares the same filename
+// (e.g. sequential distinct clipboard screenshots both named `image.png`). Failed reads stay active until
+// explicitly acknowledged by a blocked submit attempt (or draft cancel/delete).
 function recordFailedRead(did, seq, name){
   if (!did) return;
+  const label = name || "image";
   let arr = failedReadsByDraft.get(did);
   if (!arr){ arr = []; failedReadsByDraft.set(did, arr); }
-  arr.push({ failId: ++failSeq, seq, name: name || "image" });
+  const existing = arr.find(x => x.name === label);
+  if (existing){
+    existing.seq = Math.min(existing.seq, seq);
+  } else {
+    arr.push({ seq, name: label });
+  }
 }
 function hasFailedReadForDraft(did, maxSeq = Infinity){
   const arr = did ? failedReadsByDraft.get(did) : null;
@@ -666,33 +674,6 @@ function hasFailedReadForDraft(did, maxSeq = Infinity){
 }
 function clearFailedReadsForDraft(did){
   if (did) failedReadsByDraft.delete(did);
-}
-// P0-1 (R18): Claim at most ONE ALREADY-existing failed read of the same filename at the moment a NEW
-// FileReader starts (excluding any failure already claimed by another in-flight read). Concurrent reads
-// started in the same batch (`[image.png, image.png]`) have `replacesFailId = 0` and can NEVER clear a
-// sibling read that fails after they started!
-function claimFailedReadForRetry(did, name){
-  if (!did || !name) return 0;
-  const arr = failedReadsByDraft.get(did);
-  if (!arr || !arr.length) return 0;
-  const claimed = new Set();
-  for (const r of activeReads){
-    if (!r.cancelled && r.draftId === did && r.replacesFailId) claimed.add(r.replacesFailId);
-  }
-  for (const item of arr){
-    if (item.name === name && !claimed.has(item.failId)) return item.failId;
-  }
-  return 0;
-}
-function clearFailedReadById(did, failId){
-  if (!did || !failId) return false;
-  const arr = failedReadsByDraft.get(did);
-  if (!arr || !arr.length) return false;
-  const rest = arr.filter(x => x.failId !== failId);
-  if (rest.length === arr.length) return false;
-  if (rest.length) failedReadsByDraft.set(did, rest);
-  else failedReadsByDraft.delete(did);
-  return true;
 }
 // P1-2 (R17): Single shared draft-presence predicate including `hasFailedReadForDraft(did)` so
 // follow-up drafts carrying a failed image read are NEVER overwritten as "empty"!
@@ -1579,7 +1560,6 @@ function addImageFiles(files){
     let resolveDone;
     const donePromise = new Promise(res => { resolveDone = res; });
     const fileName = f.name || "image";
-    const replacesFailId = claimFailedReadForRetry(ownerDraftId, fileName);
     const rec = {
       seq: ++readSeq,
       draftId: ownerDraftId,
@@ -1587,7 +1567,6 @@ function addImageFiles(files){
       chatId: ownerChatId,
       editMsgId: ownerEditMsgId,
       fileName,
-      replacesFailId,
       cancelled: false,
       failed: false,
       _settled: false,
@@ -1639,15 +1618,6 @@ function addImageFiles(files){
         if (b){ b.textContent = activeErrorMsg; b.classList.add("show"); }
         rec.finish(false);
         return;
-      }
-      if (rec.replacesFailId && clearFailedReadById(rec.draftId, rec.replacesFailId) &&
-          !hasFailedReadForDraft(rec.draftId) && !orphanedDraft){
-        const curDid = editingState ? editingState.draftId : getPlainDraftId(activeChatId);
-        if (rec.draftId === curDid){
-          activeErrorMsg = "";
-          const b = $("loadBanner");
-          if (b) b.classList.remove("show");
-        }
       }
       if (rec.ownerKind === "parked"){
         const pd = parkedDrafts.get(rec.draftId);
@@ -2191,9 +2161,8 @@ async function ensureModelLoaded(modelId){
     if (edSnap && edSnap.chatId !== cId){
       abortReason = "edit_conflict";
     } else {
-      // P1-2 (R15 + R16) + P0-1/P2 (R18): Wait for all in-flight reads of THIS submitted draft BEFORE checking
-      // `hasFailedReadForDraft(submittedDraftId, submitReadSeq)`, so an in-flight replacement read that finishes
-      // cleanly clears its claimed `replacesFailId` first while any unresolved or newly failed read blocks send!
+      // P1-2 (R15 + R16) + P0-4 (R19): Wait for all in-flight reads of THIS submitted draft so valid
+      // attachments are preserved on abort, then block send whenever ANY pre-submit or in-flight read failed!
       if (pendingSubmitReads.length && !isChatDeleted(cId)){
         await Promise.all(pendingSubmitReads.map(r => r.done));
       }
@@ -2262,6 +2231,7 @@ async function ensureModelLoaded(modelId){
       parkedPlain && draftHasState(parkedPlain.text, parkedPlain.images, parkedPlain.id, true)
     );
     if (abortReason){
+      if (abortReason === "image_read_failed") clearFailedReadsForDraft(submittedDraftId);
       const recoveredSubmitImgs = cloneImagesWithSeqs(parkedSubmit.images);
       const deletedNow = (abortReason === "chat_deleted") || isChatDeleted(cId) || !findChatById(cId);
       const restoreEditInPlace = Boolean(
@@ -2362,7 +2332,6 @@ async function ensureModelLoaded(modelId){
         }
       }
       if (abortReason === "image_read_failed"){
-        clearFailedReadsForDraft(submittedDraftId);
         activeErrorMsg = lang === "ko"
           ? "오류: 첨부 이미지를 읽는 중 실패하여 전송을 중단했습니다. 입력 내용과 읽힌 이미지를 유지했습니다."
           : "Error: Failed to read an attached image; send aborted and your draft was preserved.";

@@ -474,75 +474,10 @@ struct JsonCur {
   }
 };
 
-bool is_ds41_model_type_str(const std::string& raw) {
-  return sidecar::is_verified_ds41_model_type(raw, /*allow_vxds_format=*/false);
-}
-
-// P1-3 (R12): Returns true ONLY when `dir/config.json` exists, parses as a JSON object, has NO DS41 markers,
-// AND explicitly declares a non-DS41 `model_type` or `architectures` (e.g. Qwen / DeepSeek-V3).
-// Prevents Case 3 RawSafetensors from hijacking a co-located `.vxds` checkpoint with foreign weights!
+// P1-3 (R12) + P1-1 (R19): Delegate structural `config.json` classification to `ds41_sidecar_select.h`
+// shared identically by discovery (`bundle_discovery.cpp`) AND serving (`vxds_format.cpp`)!
 bool dir_has_explicit_non_ds41_config_json(const std::filesystem::path& dir) {
-  std::error_code ec;
-  const auto cfg = dir / "config.json";
-  if (!std::filesystem::is_regular_file(cfg, ec)) return false;
-  const std::string raw = read_small_file_text(cfg, 256 * 1024);
-  if (raw.empty()) return false;
-  JsonCur cur{raw.data(), raw.data() + raw.size()};
-  if (!cur.consume('{')) return false;
-  bool has_ds41_marker = false;
-  bool has_non_ds41_marker = false;
-  while (!cur.consume('}')) {
-    std::string key;
-    if (!cur.parse_string(&key) || !cur.consume(':')) return false;
-    if (key == "engram_layer_ids" || key == "csa_kv_source_layer_ids") {
-      if (cur.consume('[')) {
-        if (!cur.consume(']')) {
-          has_ds41_marker = true;
-          while (true) {
-            if (!cur.skip_value()) return false;
-            if (cur.consume(']')) break;
-            if (!cur.consume(',')) return false;
-          }
-        }
-      } else if (!cur.skip_value()) {
-        return false;
-      }
-    } else if (key == "model_type") {
-      std::string mt;
-      if (cur.parse_string(&mt)) {
-        if (is_ds41_model_type_str(mt)) has_ds41_marker = true;
-        else if (!mt.empty()) has_non_ds41_marker = true;
-      } else if (!cur.skip_value()) {
-        return false;
-      }
-    } else if (key == "architectures") {
-      if (cur.consume('[')) {
-        if (!cur.consume(']')) {
-          while (true) {
-            std::string arch;
-            if (cur.parse_string(&arch)) {
-              const std::string lo = to_lower_ascii(arch);
-              if (starts_with(lo, "deepseekv4") || starts_with(lo, "deepseek_v4")) {
-                has_ds41_marker = true;
-              } else if (!lo.empty()) {
-                has_non_ds41_marker = true;
-              }
-            } else if (!cur.skip_value()) {
-              return false;
-            }
-            if (cur.consume(']')) break;
-            if (!cur.consume(',')) return false;
-          }
-        }
-      } else if (!cur.skip_value()) {
-        return false;
-      }
-    } else {
-      if (!cur.skip_value()) return false;
-    }
-    cur.consume(',');
-  }
-  return !has_ds41_marker && has_non_ds41_marker;
+  return sidecar::dir_has_explicit_non_ds41_config(dir);
 }
 
 bool map_safetensors_dtype(const std::string& dt_str, const std::string& name, DType* out) {
@@ -836,17 +771,11 @@ bool is_deepseek_v41_model_path(const std::filesystem::path& path) {
 
   if (std::filesystem::is_directory(path, ec)) {
     const std::filesystem::path norm_dir = normalize_existing_dir(path);
-    const auto cfg_txt = read_small_file_text(norm_dir / "config.json", 65536);
-    if (!cfg_txt.empty()) {
-      if (cfg_txt.find("engram_layer_ids") != std::string::npos ||
-          cfg_txt.find("csa_kv_source_layer_ids") != std::string::npos ||
-          cfg_txt.find("deepseek_v41") != std::string::npos ||
-          cfg_txt.find("DeepseekV4") != std::string::npos) {
-        return true;
-      }
+    // P1-1 (R19): Use the exact same structural `config.json` & manifest validators as `bundle_discovery.cpp`
+    // so every DS41 alias (`deepseek-v41`, `ds41`, `deepseek-v4`, `deepseek-v4.1`, etc.) agrees 100%!
+    if (sidecar::dir_has_verified_ds41_config(norm_dir)) {
+      return true;
     }
-    // P1-1 (R17): Use the exact same structural manifest validator as `bundle_discovery.cpp`
-    // (supporting BOTH `ds41_manifest.json` and `manifest.json`) so discovery & serving agree 100%!
     if (sidecar::dir_has_verified_ds41_manifest(norm_dir)) {
       return true;
     }
