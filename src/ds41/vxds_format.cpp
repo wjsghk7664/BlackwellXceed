@@ -511,6 +511,80 @@ struct JsonCur {
   }
 };
 
+bool is_ds41_model_type_str(const std::string& raw) {
+  const std::string lo = to_lower_ascii(raw);
+  return lo == "deepseek_v4" || lo == "deepseek_v41" || lo == "deepseek_v4_1" ||
+         lo == "deepseek-v4" || lo == "deepseek-v4.1" || lo == "deepseek_v4.1" ||
+         lo == "deepseek_v41_flash" || lo == "ds41";
+}
+
+// P1-3 (R12): Returns true ONLY when `dir/config.json` exists, parses as a JSON object, has NO DS41 markers,
+// AND explicitly declares a non-DS41 `model_type` or `architectures` (e.g. Qwen / DeepSeek-V3).
+// Prevents Case 3 RawSafetensors from hijacking a co-located `.vxds` checkpoint with foreign weights!
+bool dir_has_explicit_non_ds41_config_json(const std::filesystem::path& dir) {
+  std::error_code ec;
+  const auto cfg = dir / "config.json";
+  if (!std::filesystem::is_regular_file(cfg, ec)) return false;
+  const std::string raw = read_small_file_text(cfg, 256 * 1024);
+  if (raw.empty()) return false;
+  JsonCur cur{raw.data(), raw.data() + raw.size()};
+  if (!cur.consume('{')) return false;
+  bool has_ds41_marker = false;
+  bool has_non_ds41_marker = false;
+  while (!cur.consume('}')) {
+    std::string key;
+    if (!cur.parse_string(&key) || !cur.consume(':')) return false;
+    if (key == "engram_layer_ids" || key == "csa_kv_source_layer_ids") {
+      if (cur.consume('[')) {
+        if (!cur.consume(']')) {
+          has_ds41_marker = true;
+          while (true) {
+            if (!cur.skip_value()) return false;
+            if (cur.consume(']')) break;
+            if (!cur.consume(',')) return false;
+          }
+        }
+      } else if (!cur.skip_value()) {
+        return false;
+      }
+    } else if (key == "model_type") {
+      std::string mt;
+      if (cur.parse_string(&mt)) {
+        if (is_ds41_model_type_str(mt)) has_ds41_marker = true;
+        else if (!mt.empty()) has_non_ds41_marker = true;
+      } else if (!cur.skip_value()) {
+        return false;
+      }
+    } else if (key == "architectures") {
+      if (cur.consume('[')) {
+        if (!cur.consume(']')) {
+          while (true) {
+            std::string arch;
+            if (cur.parse_string(&arch)) {
+              const std::string lo = to_lower_ascii(arch);
+              if (starts_with(lo, "deepseekv4") || starts_with(lo, "deepseek_v4")) {
+                has_ds41_marker = true;
+              } else if (!lo.empty()) {
+                has_non_ds41_marker = true;
+              }
+            } else if (!cur.skip_value()) {
+              return false;
+            }
+            if (cur.consume(']')) break;
+            if (!cur.consume(',')) return false;
+          }
+        }
+      } else if (!cur.skip_value()) {
+        return false;
+      }
+    } else {
+      if (!cur.skip_value()) return false;
+    }
+    cur.consume(',');
+  }
+  return !has_ds41_marker && has_non_ds41_marker;
+}
+
 bool map_safetensors_dtype(const std::string& dt_str, const std::string& name, DType* out) {
   if (dt_str == "F32") { *out = DType::F32; return true; }
   if (dt_str == "F16") { *out = DType::F16; return true; }
@@ -1149,9 +1223,11 @@ bool resolve_deepseek_v41_paths(const std::filesystem::path& input_path,
     }
   }
 
-  // Case 3: 0-Conversion Raw HuggingFace Safetensors directory
-  if (std::filesystem::is_regular_file(dir / "model.safetensors.index.json", ec) ||
-      std::filesystem::is_regular_file(dir / "model.safetensors", ec)) {
+  // Case 3: 0-Conversion Raw HuggingFace Safetensors directory (never hijack a co-located `.vxds` checkpoint
+  // when `config.json` explicitly identifies a non-DS41 architecture such as Qwen or DeepSeek-V3!).
+  if (!dir_has_explicit_non_ds41_config_json(dir) &&
+      (std::filesystem::is_regular_file(dir / "model.safetensors.index.json", ec) ||
+       std::filesystem::is_regular_file(dir / "model.safetensors", ec))) {
     const std::filesystem::path st_entry =
         std::filesystem::is_regular_file(dir / "model.safetensors.index.json", ec)
             ? (dir / "model.safetensors.index.json")

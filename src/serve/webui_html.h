@@ -248,6 +248,9 @@ function stripDraftsForStorage(chatList){
     }),
     rev: Number(c.rev) || 0,
     editEpoch: Number(c.editEpoch) || 0,
+    regenEpoch: Number(c.regenEpoch) || 0,
+    replacedMsgs: (c.replacedMsgs && typeof c.replacedMsgs === "object" && !Array.isArray(c.replacedMsgs))
+      ? Object.assign({}, c.replacedMsgs) : {},
     updatedAt: Number(c.updatedAt) || 0
   }));
 }
@@ -276,7 +279,7 @@ function normalizeMessage(m, fallbackIdx){
 }
 function makeChat(){
   const now = Date.now();
-  return { id: "c_" + now + "_" + Math.random().toString(36).slice(2, 7), title: "", messages: [], rev: 0, editEpoch: 0, updatedAt: now };
+  return { id: "c_" + now + "_" + Math.random().toString(36).slice(2, 7), title: "", messages: [], rev: 0, editEpoch: 0, regenEpoch: 0, replacedMsgs: {}, updatedAt: now };
 }
 function normalizeChat(c){
   if (!c || typeof c !== "object") return null;
@@ -287,12 +290,16 @@ function normalizeChat(c){
     const nm = normalizeMessage(rawMsgs[i], i);
     if (nm) msgs.push(nm);
   }
+  const rep = (c.replacedMsgs && typeof c.replacedMsgs === "object" && !Array.isArray(c.replacedMsgs))
+    ? Object.assign({}, c.replacedMsgs) : {};
   return {
     id,
     title: typeof c.title === "string" ? c.title : "",
     messages: msgs,
     rev: Number(c.rev) || (msgs.length ? 1 : 0),
     editEpoch: Number(c.editEpoch) || 0,
+    regenEpoch: Number(c.regenEpoch) || 0,
+    replacedMsgs: rep,
     updatedAt: Number(c.updatedAt) || 0
   };
 }
@@ -310,14 +317,20 @@ function mergeChatPair(prev, cur){
   if ((cur.editEpoch || 0) !== (prev.editEpoch || 0)){
     return (cur.editEpoch || 0) > (prev.editEpoch || 0) ? cur : prev;
   }
+  // P1-5 (R12): Per-message replacement tombstones (`replacedMsgs`) allow Regenerate to replace `A2` -> `A2_new`
+  // WITHOUT bumping chat-wide `editEpoch`, so an earlier independent stream (`Q1 -> A1`) continues & merges cleanly!
+  const mergedReplaced = Object.assign({}, prev.replacedMsgs || {}, cur.replacedMsgs || {});
+  const isReplaced = id => Number(mergedReplaced[id]) > 0;
   const byMsgId = new Map();
   const ordered = [];
   for (const m of prev.messages){
+    if (isReplaced(m.id)) continue;
     byMsgId.set(m.id, m);
     ordered.push(m.id);
   }
   const unseen = [];
   for (const m of cur.messages){
+    if (isReplaced(m.id)) continue;
     const ex = byMsgId.get(m.id);
     if (ex){
       byMsgId.set(m.id, pickNewerMsg(ex, m));
@@ -343,6 +356,8 @@ function mergeChatPair(prev, cur){
     messages: mergedMsgs,
     rev: Math.max(prev.rev || 0, cur.rev || 0),
     editEpoch: Math.max(prev.editEpoch || 0, cur.editEpoch || 0),
+    regenEpoch: Math.max(prev.regenEpoch || 0, cur.regenEpoch || 0),
+    replacedMsgs: mergedReplaced,
     updatedAt: Math.max(prev.updatedAt || 0, cur.updatedAt || 0)
   };
 }
@@ -462,8 +477,9 @@ function saveChats(mutator){
     saveChatsSyncNow();
   });
 }
+)HTML";
 
-function applyI18n(){
+    static constexpr std::string_view kPart2b = R"HTML(function applyI18n(){
   $("newChatBtn").textContent = t("newChat");
   $("settingsBtn").textContent = t("settings");
   $("promptBox").placeholder = t("placeholder");
@@ -1054,7 +1070,7 @@ function showEditMode(chatId, msgId, baseRev, editEpoch, tailMsgIds, draftId){
   eb.appendChild(cb);
 }
 function saveComposerDraftFor(id){
-  if (!id || orphanedDraft || sendingPending) return;
+  if (!id || orphanedDraft) return;
   if (promptEl.value || pendingImages.length){
     chatDrafts.set(id, { text: promptEl.value, images: pendingImages.slice() });
   } else {
@@ -1865,7 +1881,11 @@ async function ensureModelLoaded(modelId){
           const ri = liveChat.messages.findIndex(m => m.id === replaceMsgId);
           if (ri !== -1){
             liveChat.messages[ri] = aMsg;
-            liveChat.editEpoch = (Number(liveChat.editEpoch) || 0) + 1;
+            // P1-5 (R12): Record per-message replacement tombstone + regenEpoch instead of bumping history-truncating
+            // `editEpoch`, so an earlier independent stream (`Q1 -> A1`) in another tab is NEVER aborted!
+            if (!liveChat.replacedMsgs || typeof liveChat.replacedMsgs !== "object") liveChat.replacedMsgs = {};
+            liveChat.replacedMsgs[replaceMsgId] = Date.now();
+            liveChat.regenEpoch = (Number(liveChat.regenEpoch) || 0) + 1;
           } else {
             const pi = parentMsgId ? liveChat.messages.findIndex(m => m.id === parentMsgId) : -1;
             if (pi !== -1) liveChat.messages.splice(pi + 1, 0, aMsg);
@@ -1916,9 +1936,36 @@ async function ensureModelLoaded(modelId){
   }
   const imgs = pendingImages.slice();
   const edSnap = editingState ? Object.assign({}, editingState, { tailMsgIds: (editingState.tailMsgIds || []).slice() }) : null;
+  const savedPlainSnap = edSnap ? savedPlainBeforeEdit : null;
   const submittedPlainDraftId = edSnap ? "" : getPlainDraftId(cId);
   const submitReadSeq = readSeq;
-  const startDraftEpoch = draftEpoch;
+
+  // P0-5 + P1-6 (R12): Atomically detach the submitted payload from the live composer BEFORE awaiting Web Lock!
+  // Cancel only pre-submit reads (`seq <= submitReadSeq`), exit Edit UI, clear composer immediately, and rotate
+  // `plainDraftIds[cId]` to a brand-new `followupDraftId` so ANY follow-up text or image added during Web Lock
+  // wait belongs cleanly to the new draft (whether onload finishes before/after lock release, and even across
+  // chat switches X -> Y -> X!) with ZERO mixing with `"sent"` / `"sent.png"`!
+  if (edSnap && edSnap.draftId){
+    cancelReadsFor(r => r.draftId === edSnap.draftId && r.seq <= submitReadSeq);
+  } else if (submittedPlainDraftId){
+    cancelReadsFor(r => r.draftId === submittedPlainDraftId && r.seq <= submitReadSeq);
+  }
+  if (edSnap){
+    editingState = null;
+    savedPlainBeforeEdit = null;
+    const eb = $("editBanner");
+    if (eb) eb.remove();
+  }
+  chatDrafts.delete(cId);
+  const followupDraftId = rotatePlainDraftId(cId);
+  promptEl.value = "";
+  promptEl.style.height = "auto";
+  pendingImages = [];
+  draftChatId = "";
+  renderImageStrip();
+  draftEpoch++;
+  const postDetachEpoch = draftEpoch;
+
   sendingPending = true;
   activeErrorMsg = "";
   const uMsgId = makeMsgId();
@@ -1960,6 +2007,7 @@ async function ensureModelLoaded(modelId){
           }
           c.messages = c.messages.slice(0, editIdx);
           c.editEpoch = (Number(c.editEpoch) || 0) + 1;
+          c.replacedMsgs = {};
         }
         if (!c.title) c.title = (text || "Image chat").slice(0, 34);
         const now = Date.now();
@@ -1967,33 +2015,59 @@ async function ensureModelLoaded(modelId){
         touchChat(c);
       });
     }
+    const storedFollowup = chatDrafts.get(cId);
+    const hasFollowup =
+      (activeChatId === cId && (Boolean(promptEl.value) || pendingImages.length > 0)) ||
+      Boolean(storedFollowup && (storedFollowup.text || (storedFollowup.images && storedFollowup.images.length))) ||
+      hasPendingReadForDraft(followupDraftId);
+    const hasSavedPlain = Boolean(
+      savedPlainSnap &&
+      ((savedPlainSnap.text || "").trim() || (savedPlainSnap.images && savedPlainSnap.images.length) ||
+       hasPendingReadForDraft(savedPlainSnap.draftId))
+    );
     if (abortReason){
+      if (hasSavedPlain){
+        stashRecoveredDraft({
+          id: savedPlainSnap.draftId || nextDraftId(),
+          fromChatId: savedPlainSnap.chatId || cId,
+          kind: "plain",
+          text: savedPlainSnap.text,
+          images: savedPlainSnap.images
+        });
+      }
       if (abortReason === "chat_deleted"){
-        exitEditMode("conflict");
-        if (draftEpoch === startDraftEpoch){
+        if (!orphanedDraft && !hasFollowup && draftEpoch === postDetachEpoch){
           promptEl.value = rawVal;
           pendingImages = imgs.slice();
           renderImageStrip();
-          if (!orphanedDraft){
-            const odId = edSnap ? edSnap.draftId : (submittedPlainDraftId || nextDraftId());
-            for (const rec of activeReads){
-              if (!rec.cancelled && rec.draftId === odId){ rec.ownerKind = "orphan"; rec.editMsgId = null; }
-            }
-            orphanedDraft = { id: odId, fromChatId: cId, kind: edSnap ? "edit" : "plain", text: rawVal, images: imgs.slice() };
-            draftChatId = cId;
-            renderOrphanBanner();
-          }
+          const odId = edSnap ? edSnap.draftId : (submittedPlainDraftId || nextDraftId());
+          orphanedDraft = { id: odId, fromChatId: cId, kind: edSnap ? "edit" : "plain", text: rawVal, images: imgs.slice() };
+          draftChatId = cId;
+          renderOrphanBanner();
+        } else {
+          stashRecoveredDraft({
+            id: nextDraftId(),
+            fromChatId: cId,
+            kind: edSnap ? "edit" : "plain",
+            text: rawVal,
+            images: imgs
+          });
         }
       } else {
-        // P1-1: Unify conflict teardown through `exitEditMode("conflict")` so `savedPlainBeforeEdit` is ALWAYS
-        // cleared & rescued cleanly and subsequent plain attachments go straight into the live composer!
-        exitEditMode("conflict");
-        if (draftEpoch === startDraftEpoch){
+        if (!hasFollowup && draftEpoch === postDetachEpoch && activeChatId === cId && !orphanedDraft){
           promptEl.value = rawVal;
           pendingImages = imgs.slice();
           draftChatId = (rawVal || imgs.length) ? activeChat().id : "";
           renderImageStrip();
           saveComposerDraftFor(activeChat().id);
+        } else {
+          stashRecoveredDraft({
+            id: nextDraftId(),
+            fromChatId: cId,
+            kind: edSnap ? "edit" : "plain",
+            text: rawVal,
+            images: imgs
+          });
         }
       }
       if (abortReason === "chat_deleted"){
@@ -2014,99 +2088,23 @@ async function ensureModelLoaded(modelId){
       renderSidebar(); renderChat();
       return;
     }
-    if (edSnap){
-      // P1-5 (R11): Cancel ONLY pre-submit edit reads (`seq <= submitReadSeq`); any newer FileReader started
-      // during Web Lock wait (`seq > submitReadSeq`) belongs to the user's follow-up draft and MUST be migrated
-      // onto the chat's next plain `draftId` instead of being cancelled!
-      const stashed = exitEditMode("submitted", submitReadSeq);
-      if (edSnap.draftId) cancelReadsFor(r => r.draftId === edSnap.draftId && r.seq <= submitReadSeq);
-      const hasPostSubmitEditReads = Boolean(
-        edSnap.draftId && activeReads.some(r => !r.cancelled && r.draftId === edSnap.draftId && r.seq > submitReadSeq)
-      );
-      const hasStashed = Boolean(
-        stashed &&
-        ((stashed.text || "").trim() || (stashed.images && stashed.images.length) ||
-         hasPendingReadForDraft(stashed.draftId))
-      );
-      if (draftEpoch === startDraftEpoch && activeChatId === cId && !hasPostSubmitEditReads){
-        if (hasStashed && stashed.chatId === cId){
-          if (stashed.draftId) plainDraftIds.set(cId, stashed.draftId);
-          promptEl.value = stashed.text || "";
-          pendingImages = (stashed.images || []).slice();
-          draftChatId = cId;
-          if (promptEl.value || pendingImages.length) chatDrafts.set(cId, { text: promptEl.value, images: pendingImages.slice() });
-        } else {
-          promptEl.value = "";
-          pendingImages = [];
-          draftChatId = "";
-        }
+    if (edSnap && hasSavedPlain){
+      if (!hasFollowup && draftEpoch === postDetachEpoch && activeChatId === cId && !orphanedDraft && !editingState && savedPlainSnap.chatId === cId){
+        if (savedPlainSnap.draftId) plainDraftIds.set(cId, savedPlainSnap.draftId);
+        promptEl.value = savedPlainSnap.text || "";
+        pendingImages = (savedPlainSnap.images || []).slice();
+        draftChatId = cId;
+        if (promptEl.value || pendingImages.length) chatDrafts.set(cId, { text: promptEl.value, images: pendingImages.slice() });
         promptEl.style.height = "auto";
         renderImageStrip();
       } else {
-        if (hasStashed){
-          // P0-6 (R10): `draftEpoch` changed, post-submit image attached, or chat switched during Web Lock wait
-          // -> NEVER drop `stashed`! Rescue it into `recoveredDrafts` under its own `draftId`!
-          const rescued = stashRecoveredDraft({
-            id: stashed.draftId || nextDraftId(),
-            fromChatId: stashed.chatId || cId,
-            kind: "plain",
-            text: stashed.text,
-            images: stashed.images
-          });
-          if (rescued && stashed.draftId && plainDraftIds.get(stashed.chatId || cId) === stashed.draftId){
-            rotatePlainDraftId(stashed.chatId || cId);
-          }
-        }
-        const nextPlainId = getPlainDraftId(cId);
-        if (hasPostSubmitEditReads){
-          for (const rec of activeReads){
-            if (!rec.cancelled && rec.draftId === edSnap.draftId && rec.seq > submitReadSeq){
-              rec.ownerKind = "plain";
-              rec.chatId = cId;
-              rec.draftId = nextPlainId;
-              rec.editMsgId = null;
-            }
-          }
-        }
-        if (draftEpoch === startDraftEpoch && activeChatId === cId && hasPostSubmitEditReads){
-          // User attached a new image during lock wait without editing the already-sent prompt text -> clear sent text!
-          promptEl.value = "";
-          promptEl.style.height = "auto";
-          pendingImages = [];
-          draftChatId = cId;
-          renderImageStrip();
-        } else if (activeChatId === cId && !orphanedDraft){
-          draftChatId = (promptEl.value || pendingImages.length || hasPostSubmitEditReads) ? cId : "";
-          if (promptEl.value || pendingImages.length){
-            chatDrafts.set(cId, { text: promptEl.value, images: pendingImages.slice() });
-          }
-        }
-      }
-    } else {
-      chatDrafts.delete(cId);
-      if (submittedPlainDraftId) cancelReadsFor(r => r.draftId === submittedPlainDraftId && r.seq <= submitReadSeq);
-      const nextPlainId = rotatePlainDraftId(cId);
-      let hasPostSubmitPlainReads = false;
-      if (submittedPlainDraftId){
-        for (const rec of activeReads){
-          if (!rec.cancelled && rec.draftId === submittedPlainDraftId && rec.seq > submitReadSeq){
-            rec.draftId = nextPlainId;
-            hasPostSubmitPlainReads = true;
-          }
-        }
-      }
-      // Clear composer ONLY if user did not switch chats or modify the draft while awaiting the storage lock.
-      if (draftEpoch === startDraftEpoch && activeChatId === cId){
-        promptEl.value = "";
-        promptEl.style.height = "auto";
-        pendingImages = [];
-        draftChatId = hasPostSubmitPlainReads ? cId : "";
-        renderImageStrip();
-      } else if (activeChatId === cId && !orphanedDraft){
-        draftChatId = (promptEl.value || pendingImages.length || hasPostSubmitPlainReads) ? cId : "";
-        if (promptEl.value || pendingImages.length){
-          chatDrafts.set(cId, { text: promptEl.value, images: pendingImages.slice() });
-        }
+        stashRecoveredDraft({
+          id: savedPlainSnap.draftId || nextDraftId(),
+          fromChatId: savedPlainSnap.chatId || cId,
+          kind: "plain",
+          text: savedPlainSnap.text,
+          images: savedPlainSnap.images
+        });
       }
     }
     renderSidebar(); renderChat();
@@ -2261,10 +2259,11 @@ setInterval(pollStatus, 4000);
 )HTML";
 
     std::string combined;
-    combined.reserve(kPart1.size() + kPart2.size() + kPart3.size() + kPart3a.size() + kPart3b.size() + kPart3c.size() +
-                     kPart4.size() + kPart4b.size() + kPart5.size() + kPart5b.size());
+    combined.reserve(kPart1.size() + kPart2.size() + kPart2b.size() + kPart3.size() + kPart3a.size() + kPart3b.size() +
+                     kPart3c.size() + kPart4.size() + kPart4b.size() + kPart5.size() + kPart5b.size());
     combined.append(kPart1);
     combined.append(kPart2);
+    combined.append(kPart2b);
     combined.append(kPart3);
     combined.append(kPart3a);
     combined.append(kPart3b);
