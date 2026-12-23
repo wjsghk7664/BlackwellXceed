@@ -26,6 +26,9 @@
 
 #include <httplib/httplib.h>
 #include <nlohmann/json.hpp>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -12054,6 +12057,301 @@ void test_v040_usability_suite() {
                   vx::ds41::sidecar::ManifestCheckStatus::CorruptDs41,
               "r21-p0-4: oversized manifest.json with trailing tokens after root `}` fails closed as CorruptDs41");
         fs::remove_all(r21d, ec);
+      }
+
+      // ---- 25. Codex Round 22 Regression Tests (unconditional in BOTH CX_ENABLE_DS41=ON and OFF!) ----
+      // 25a. R22 P0-1: Blocked incomplete split GGUF in subdirectory (`repo/ds-3-00001-of-00002.gguf`, missing shard 2)
+      //      MUST reserve short alias `ds-3` via shared blocked-alias generator so colliding root `ds/core.vxds`
+      //      skips BOTH valid split `ds-2` AND blocked split `ds-3` and receives `ds-4`!
+      {
+        const fs::path r22a = fs::temp_directory_path() / "vx_codex_r22_p01_blocked_split_short_alias";
+        fs::remove_all(r22a, ec);
+        fs::create_directories(r22a / "ds", ec);
+        fs::create_directories(r22a / "repo", ec);
+        std::ofstream(r22a / "ds.fitq", std::ios::binary) << "FITQ_DS_22A";
+        std::ofstream(r22a / "ds" / "core.vxds", std::ios::binary) << "DS41_DS_22A";
+        write_synth_gguf6(r22a / "ds-2-00001-of-00002.gguf", {{"general.architecture", "qwen35moe"}});
+        write_synth_gguf6(r22a / "ds-2-00002-of-00002.gguf", {});
+        write_synth_gguf6(r22a / "repo" / "ds-3-00001-of-00002.gguf", {{"general.architecture", "qwen35moe"}});
+        const auto l22a = vx::serve::list_cached_serve_models({}, r22a);
+        const bool ds_got_4 = std::any_of(l22a.begin(), l22a.end(), [](const auto& m) {
+          return m.id == "ds-4" && m.bundle.is_ds41_dir;
+        });
+        const bool ds_got_3 = std::any_of(l22a.begin(), l22a.end(), [](const auto& m) { return m.id == "ds-3"; });
+        check(ds_got_4 && !ds_got_3,
+              "r22-p0-1: blocked subdir split repo/ds-3 reserves short alias ds-3 so ds/core.vxds gets `ds-4`");
+        check(!vx::serve::remove_cached_serve_model("ds-3", rid, rerr, r22a) &&
+                  fs::exists(r22a / "ds" / "core.vxds", ec) &&
+                  fs::exists(r22a / "repo" / "ds-3-00001-of-00002.gguf", ec),
+              "r22-p0-1: `vx rm ds-3` rejected as incomplete split preserving ds/core.vxds");
+        check(vx::serve::remove_cached_serve_model("ds-4", rid, rerr, r22a) &&
+                  rid == "ds-4" && !fs::exists(r22a / "ds" / "core.vxds", ec) &&
+                  fs::exists(r22a / "ds.fitq", ec),
+              "r22-p0-1: explicit listed `vx rm ds-4` deletes ONLY ds/core.vxds");
+        fs::remove_all(r22a, ec);
+      }
+
+      // 25b. R22 P0-2: Phase 3 `root_label/raw_id` prefixing MUST check `reserved_native_ids_all` so
+      //      `models/m` remains bound to `models/org/models/m.fitq` while colliding `models/m.fitq` receives
+      //      `models-2/m`!
+      {
+        const fs::path r22b = fs::temp_directory_path() / "vx_codex_r22_p02_phase3_prefix_reserve";
+        fs::remove_all(r22b, ec);
+        const fs::path d_models = r22b / "models";
+        const fs::path d_ext = r22b / "external";
+        fs::create_directories(d_models / "org" / "models", ec);
+        fs::create_directories(d_ext, ec);
+        std::ofstream(d_models / "m.fitq", std::ios::binary) << "ROOT_MODELS_M_22B";
+        std::ofstream(d_models / "org" / "models" / "m.fitq", std::ios::binary) << "NESTED_ORG_MODELS_M_22B";
+        std::ofstream(d_ext / "m.fitq", std::ios::binary) << "EXT_M_22B";
+        const std::vector<fs::path> extra22b = {d_models / "org", d_ext};
+        const auto l22b = vx::serve::list_cached_serve_models(extra22b, d_models);
+        const bool root_got_models2 = std::any_of(l22b.begin(), l22b.end(), [&](const auto& m) {
+          return m.id == "models-2/m" && m.entry_path.parent_path().filename() == "models" &&
+                 m.entry_path.parent_path().parent_path().filename() != "org";
+        });
+        const bool root_took_models_m = std::any_of(l22b.begin(), l22b.end(), [](const auto& m) {
+          return m.id == "models/m";
+        });
+        check(root_got_models2 && !root_took_models_m,
+              "r22-p0-2: Phase 3 skips reserved `models/m` and assigns `models-2/m` to colliding root models/m.fitq");
+        check(vx::serve::remove_cached_serve_model("models/m", rid, rerr, d_models, extra22b) &&
+                  !fs::exists(d_models / "org" / "models" / "m.fitq", ec) &&
+                  fs::exists(d_models / "m.fitq", ec) &&
+                  fs::exists(d_ext / "m.fitq", ec),
+              "r22-p0-2: `vx rm models/m` removes ONLY models/org/models/m.fitq preserving root models/m.fitq");
+        // Re-create models/org/models/m.fitq so Phase 3 keeps `models-2/m` active and test deleting `models-2/m`!
+        fs::create_directories(d_models / "org" / "models", ec);
+        std::ofstream(d_models / "org" / "models" / "m.fitq", std::ios::binary) << "NESTED_ORG_MODELS_M_22B_2";
+        check(vx::serve::remove_cached_serve_model("models-2/m", rid, rerr, d_models, extra22b) &&
+                  rid == "models-2/m" && !fs::exists(d_models / "m.fitq", ec) &&
+                  fs::exists(d_models / "org" / "models" / "m.fitq", ec) &&
+                  fs::exists(d_ext / "m.fitq", ec),
+              "r22-p0-2: `vx rm models-2/m` removes ONLY root models/m.fitq preserving nested & external models");
+        fs::remove_all(r22b, ec);
+      }
+
+      // 25c. R22 P0-3: Hidden non-internal directory (`.snapshot/model.safetensors.index.json` referencing
+      //      `../B/shared.safetensors`) MUST be audited during deep shared-SafeTensors deletion protection!
+      {
+        const fs::path r22c = fs::temp_directory_path() / "vx_codex_r22_p03_hidden_snapshot_shared_st";
+        fs::remove_all(r22c, ec);
+        const fs::path d_cache = r22c / "cache";
+        const fs::path d_snap = d_cache / "org" / "repo" / ".snapshot";
+        const fs::path d_b = d_cache / "org" / "repo" / "B";
+        fs::create_directories(d_snap, ec);
+        fs::create_directories(d_b, ec);
+        std::ofstream(d_snap / "model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"w":"../B/shared.safetensors"}})";
+        std::ofstream(d_b / "config.json", std::ios::binary) << R"({"model_type":"deepseek_v41"})";
+        std::ofstream(d_b / "model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"w":"shared.safetensors"}})";
+        write_min_safetensors(d_b / "shared.safetensors",
+                              R"({"w":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})", 4);
+        const std::vector<fs::path> extra22c = {d_b};
+        check(!vx::serve::remove_cached_serve_model("B", rid, rerr, d_cache, extra22c) &&
+                  fs::exists(d_b / "shared.safetensors", ec),
+              "r22-p0-3: hidden .snapshot/model.safetensors.index.json protects B/shared.safetensors");
+        fs::remove(d_snap / "model.safetensors.index.json", ec);
+        check(vx::serve::remove_cached_serve_model("B", rid, rerr, d_cache, extra22c) &&
+                  !fs::exists(d_b / "shared.safetensors", ec),
+              "r22-p0-3: `vx rm B` succeeds cleanly once .snapshot index is removed");
+        fs::remove_all(r22c, ec);
+      }
+
+      // 25d. R22 P0-4: Broken link / stat error sorting BEFORE `model.safetensors.index.json` inside sibling `A/`
+      //      MUST NOT abort enumeration AND MUST fail closed protecting `B/shared.safetensors`!
+      {
+        const fs::path r22d = fs::temp_directory_path() / "vx_codex_r22_p04_stat_err_enum_fail_closed";
+        fs::remove_all(r22d, ec);
+        const fs::path d_cache = r22d / "cache";
+        const fs::path d_a = d_cache / "org" / "repo" / "A";
+        const fs::path d_b = d_cache / "org" / "repo" / "B";
+        const fs::path d_gone = r22d / "gone_target";
+        fs::create_directories(d_a, ec);
+        fs::create_directories(d_b, ec);
+        fs::create_directories(d_gone, ec);
+        std::ofstream(d_a / "model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"w":"../B/shared.safetensors"}})";
+        std::ofstream(d_b / "config.json", std::ios::binary) << R"({"model_type":"deepseek_v41"})";
+        std::ofstream(d_b / "model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"w":"shared.safetensors"}})";
+        write_min_safetensors(d_b / "shared.safetensors",
+                              R"({"w":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})", 4);
+        const fs::path broken_ent = d_a / "00_broken_link";
+        bool created_broken = false;
+#if defined(_WIN32)
+        const std::string jcmd = "cmd /C mklink /J \"" + broken_ent.string() + "\" \"" + d_gone.string() + "\" >NUL 2>&1";
+        if (std::system(jcmd.c_str()) == 0) {
+          fs::remove_all(d_gone, ec);
+          created_broken = true;
+        }
+#else
+        std::error_code lec;
+        fs::create_symlink(d_gone / "missing.safetensors", broken_ent, lec);
+        if (!lec) {
+          fs::remove_all(d_gone, ec);
+          created_broken = true;
+        }
+#endif
+        check(created_broken, "r22-p0-4: created broken link entry 00_broken_link before model.safetensors.index.json");
+        const std::vector<fs::path> extra22d = {d_b};
+        check(!vx::serve::remove_cached_serve_model("B", rid, rerr, d_cache, extra22d) &&
+                  fs::exists(d_b / "shared.safetensors", ec),
+              "r22-p0-4: broken entry in A/ does NOT abort index enumeration and protects B/shared.safetensors");
+        // Even WITHOUT a valid index in A/, the broken stat error itself fails closed on SafeTensors deletion!
+        fs::remove(d_a / "model.safetensors.index.json", ec);
+        check(!vx::serve::remove_cached_serve_model("B", rid, rerr, d_cache, extra22d) &&
+                  fs::exists(d_b / "shared.safetensors", ec),
+              "r22-p0-4: unresolved entry stat error in A/ propagates fail-closed protecting B/shared.safetensors");
+        fs::remove(broken_ent, ec);
+        check(vx::serve::remove_cached_serve_model("B", rid, rerr, d_cache, extra22d) &&
+                  !fs::exists(d_b / "shared.safetensors", ec),
+              "r22-p0-4: `vx rm B` succeeds once broken entry in A/ is removed");
+        fs::remove_all(r22d, ec);
+      }
+
+      // 25e. R22 P0-5: Deep single-file SafeTensors reference (`cache/org/repo/A/model.safetensors` linked to
+      //      `../B/shared.safetensors`, tested via BOTH hardlink AND symlink when available!) MUST protect B!
+      {
+        const fs::path r22e = fs::temp_directory_path() / "vx_codex_r22_p05_deep_single_st_link";
+        fs::remove_all(r22e, ec);
+        const fs::path d_cache = r22e / "cache";
+        const fs::path d_a = d_cache / "org" / "repo" / "A";
+        const fs::path d_b = d_cache / "org" / "repo" / "B";
+        fs::create_directories(d_a, ec);
+        fs::create_directories(d_b, ec);
+        std::ofstream(d_a / "config.json", std::ios::binary) << R"({"model_type":"deepseek_v41"})";
+        std::ofstream(d_b / "config.json", std::ios::binary) << R"({"model_type":"deepseek_v41"})";
+        std::ofstream(d_b / "model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"w":"shared.safetensors"}})";
+        write_min_safetensors(d_b / "shared.safetensors",
+                              R"({"w":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})", 4);
+        const std::vector<fs::path> extra22e = {d_b};
+        // Hardlink check (unprivileged on BOTH Windows & POSIX!)
+        std::error_code hlec;
+        fs::create_hard_link(d_b / "shared.safetensors", d_a / "model.safetensors", hlec);
+        check(!hlec, "r22-p0-5: created deep single-file hardlink A/model.safetensors -> B/shared.safetensors");
+        check(!vx::serve::remove_cached_serve_model("B", rid, rerr, d_cache, extra22e) &&
+                  fs::exists(d_b / "shared.safetensors", ec),
+              "r22-p0-5: deep single-file A/model.safetensors (hardlink) protects B/shared.safetensors");
+        fs::remove(d_a / "model.safetensors", ec);
+        // Symlink check (runs on POSIX and Dev-Mode Windows)
+        std::error_code slec;
+        fs::create_symlink(fs::path("..") / "B" / "shared.safetensors", d_a / "model.safetensors", slec);
+        if (!slec) {
+          check(!vx::serve::remove_cached_serve_model("B", rid, rerr, d_cache, extra22e) &&
+                    fs::exists(d_b / "shared.safetensors", ec),
+                "r22-p0-5: deep single-file A/model.safetensors (symlink) protects B/shared.safetensors");
+          fs::remove(d_a / "model.safetensors", ec);
+        } else {
+          std::cerr << "[SKIP] r22-p0-5-symlink: file symlink privilege unavailable (" << slec.message() << ")\n";
+        }
+        check(vx::serve::remove_cached_serve_model("B", rid, rerr, d_cache, extra22e) &&
+                  !fs::exists(d_b / "shared.safetensors", ec),
+              "r22-p0-5: `vx rm B` succeeds once deep single-file A/model.safetensors link is removed");
+        fs::remove_all(r22e, ec);
+      }
+
+      // 25f. R22 P0-6: Oversized (>4 MiB) `manifest.json` with missing comma after number (`"version":1"model_type"`)
+      //      and invalid nested syntax MUST fail strict RFC 8259 streaming validation as `CorruptDs41`!
+      {
+        const fs::path r22f = fs::temp_directory_path() / "vx_codex_r22_p06_strict_streaming_json";
+        fs::remove_all(r22f, ec);
+        const fs::path d_ds = r22f / "ds";
+        const fs::path d_bak = r22f / "backup";
+        fs::create_directories(d_ds, ec);
+        fs::create_directories(d_bak, ec);
+        {
+          std::ofstream mf(d_ds / "manifest.json", std::ios::binary);
+          const std::string pad(65536, 'p');
+          mf << R"({"version":1"model_type":"deepseek_v41","pad":")";
+          for (int k = 0; k < 68; ++k) mf << pad;
+          mf << R"(","core":"model.safetensors"})";
+        }
+        write_min_safetensors(d_ds / "model.safetensors",
+                              R"({"w":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})", 4);
+        write_synth_gguf6(d_bak / "ds.gguf", {{"general.architecture", "qwen35moe"}});
+        check(vx::ds41::sidecar::inspect_ds41_manifest_file(d_ds / "manifest.json") ==
+                  vx::ds41::sidecar::ManifestCheckStatus::CorruptDs41,
+              "r22-p0-6: strict streaming parser rejects missing comma `1\"model_type\"` as CorruptDs41");
+        check(!vx::serve::remove_cached_serve_model("ds", rid, rerr, r22f) &&
+                  fs::exists(d_ds / "model.safetensors", ec) &&
+                  fs::exists(d_bak / "ds.gguf", ec),
+              "r22-p0-6: malformed oversized manifest refuses `vx rm ds` preserving ds/ and backup/ds.gguf");
+        // Also verify strict nested object syntax error (`{"meta":{"a":1 "b":2},...}`) fails closed!
+        const fs::path d_nested = r22f / "ds_nested";
+        fs::create_directories(d_nested, ec);
+        {
+          std::ofstream nf(d_nested / "manifest.json", std::ios::binary);
+          const std::string pad(65536, 'n');
+          nf << R"({"meta":{"a":1 "b":2},"pad":")";
+          for (int k = 0; k < 68; ++k) nf << pad;
+          nf << R"("})";
+        }
+        check(vx::ds41::sidecar::inspect_ds41_manifest_file(d_nested / "manifest.json") ==
+                  vx::ds41::sidecar::ManifestCheckStatus::CorruptDs41,
+              "r22-p0-6: strict streaming parser rejects missing comma inside nested object as CorruptDs41");
+        fs::remove_all(r22f, ec);
+      }
+
+      // 25g. R22 P0-7: Existing locked/unreadable `manifest.json` (and `config.json`) MUST fail closed instead of
+      //      returning `NotDs41`, keeping `ds` blocked so `vx rm ds` NEVER falls through to `backup/ds.gguf`!
+      {
+        const fs::path r22g = fs::temp_directory_path() / "vx_codex_r22_p07_locked_manifest";
+        fs::remove_all(r22g, ec);
+        const fs::path d_ds = r22g / "ds";
+        const fs::path d_bak = r22g / "backup";
+        fs::create_directories(d_ds, ec);
+        fs::create_directories(d_bak, ec);
+        const fs::path man_p = d_ds / "manifest.json";
+        std::ofstream(man_p, std::ios::binary)
+            << R"({"model_type":"deepseek_v41","core":"model.safetensors"})";
+        write_min_safetensors(d_ds / "model.safetensors",
+                              R"({"w":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})", 4);
+        write_synth_gguf6(d_bak / "ds.gguf", {{"general.architecture", "qwen35moe"}});
+#if defined(_WIN32)
+        HANDLE hlock = CreateFileW(man_p.c_str(), GENERIC_READ | GENERIC_WRITE, 0 /*FileShare.None*/,
+                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(hlock != INVALID_HANDLE_VALUE, "r22-p0-7: acquired exclusive FileShare.None lock on ds/manifest.json");
+        check(vx::ds41::sidecar::inspect_ds41_manifest_file(man_p) ==
+                  vx::ds41::sidecar::ManifestCheckStatus::CorruptDs41,
+              "r22-p0-7: locked manifest.json classified fail-closed as CorruptDs41 (not NotDs41)");
+        check(!vx::serve::remove_cached_serve_model("ds", rid, rerr, r22g) &&
+                  fs::exists(d_ds / "model.safetensors", ec) &&
+                  fs::exists(d_bak / "ds.gguf", ec),
+              "r22-p0-7: locked manifest.json blocks `vx rm ds` preserving ds/ and backup/ds.gguf");
+        CloseHandle(hlock);
+
+        // Also test locked config.json (no manifest.json!)
+        fs::remove(man_p, ec);
+        const fs::path cfg_p = d_ds / "config.json";
+        std::ofstream(cfg_p, std::ios::binary) << R"({"model_type":"deepseek_v41"})";
+        HANDLE hcfg = CreateFileW(cfg_p.c_str(), GENERIC_READ | GENERIC_WRITE, 0 /*FileShare.None*/,
+                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(hcfg != INVALID_HANDLE_VALUE, "r22-p0-7: acquired exclusive FileShare.None lock on ds/config.json");
+        check(vx::ds41::sidecar::inspect_ds41_config_file(cfg_p) ==
+                  vx::ds41::sidecar::ConfigCheckStatus::Unreadable,
+              "r22-p0-7: locked config.json classified fail-closed as Unreadable");
+        check(!vx::serve::remove_cached_serve_model("ds", rid, rerr, r22g) &&
+                  fs::exists(d_ds / "model.safetensors", ec) &&
+                  fs::exists(d_bak / "ds.gguf", ec),
+              "r22-p0-7: locked config.json blocks `vx rm ds` preserving ds/ and backup/ds.gguf");
+        CloseHandle(hcfg);
+#else
+        if (geteuid() != 0) {
+          fs::permissions(man_p, fs::perms::none, fs::perm_options::replace, ec);
+          check(vx::ds41::sidecar::inspect_ds41_manifest_file(man_p) ==
+                    vx::ds41::sidecar::ManifestCheckStatus::CorruptDs41,
+                "r22-p0-7: chmod 000 manifest.json classified fail-closed as CorruptDs41");
+          check(!vx::serve::remove_cached_serve_model("ds", rid, rerr, r22g) &&
+                    fs::exists(d_ds / "model.safetensors", ec) &&
+                    fs::exists(d_bak / "ds.gguf", ec),
+                "r22-p0-7: chmod 000 manifest.json blocks `vx rm ds` preserving ds/ and backup/ds.gguf");
+          fs::permissions(man_p, fs::perms::owner_all, fs::perm_options::replace, ec);
+        }
+#endif
+        fs::remove_all(r22g, ec);
       }
     }
   }

@@ -427,6 +427,7 @@ enum class ConfigCheckStatus {
   NoneOrUnknown,
   VerifiedDs41,
   ExplicitNonDs41,
+  Unreadable,
 };
 
 namespace detail {
@@ -561,11 +562,43 @@ struct StrictJsonReader {
   }
 };
 
-// P0-3 (R20): Streaming O(1)-memory top-level JSON scanner for oversized (>4 MiB) manifests.
-// Inspects EVERY top-level identity key (`model_type`, `architecture`, `arch`, `format`,
-// `engram_layer_ids`, `csa_kv_source_layer_ids`) at brace depth 1 regardless of byte offset
-// (head, middle, or tail), skipping nested objects/arrays cleanly so nested fields never
-// false-positive and field ordering never breaks deletion protection!
+// P0-7 (R22): Distinguish definitely absent files from existing files whose stat/open fails
+// (e.g. Windows `FileShare.None` lock, POSIX `chmod 000`, or broken symlink).
+inline bool is_path_definitely_absent(const std::filesystem::path& p,
+                                      bool* is_regular_out,
+                                      bool* access_err_out) {
+  *is_regular_out = false;
+  *access_err_out = false;
+  std::error_code lec;
+  const std::filesystem::file_status lst = std::filesystem::symlink_status(p, lec);
+  if (lec) {
+    if (lec == std::errc::no_such_file_or_directory || lec == std::errc::not_a_directory ||
+        lst.type() == std::filesystem::file_type::not_found) {
+      return true;
+    }
+    *access_err_out = true;
+    return false;
+  }
+  if (lst.type() == std::filesystem::file_type::not_found) {
+    return true;
+  }
+  if (lst.type() == std::filesystem::file_type::directory) {
+    return false;
+  }
+  std::error_code sec;
+  const std::filesystem::file_status st = std::filesystem::status(p, sec);
+  if (sec) {
+    *access_err_out = true;
+    return false;
+  }
+  *is_regular_out = std::filesystem::is_regular_file(st);
+  return false;
+}
+
+// P0-3 (R20) + P0-4 (R21) + P0-6 (R22): Complete, strict RFC 8259 streaming O(1)-memory JSON validator
+// for oversized (>4 MiB) manifests. Validates EVERY string, number, literal, nested object, and nested
+// array cleanly (rejecting missing commas like `1"model_type"`, bad numbers `01`/`1.`, bad literals,
+// trailing garbage, nesting > 64, and I/O errors), returning `NotDs41` ONLY on complete clean EOF!
 inline ManifestCheckStatus stream_oversized_manifest_for_ds41(std::ifstream& in,
                                                               bool is_explicit_ds41_fname) {
   if (is_explicit_ds41_fname) return ManifestCheckStatus::CorruptDs41;
@@ -601,9 +634,15 @@ inline ManifestCheckStatus stream_oversized_manifest_for_ds41(std::ifstream& in,
     out = buf[bpos++];
     return true;
   };
+  auto is_ws = [](char ch) {
+    return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+  };
+  auto is_delim = [&](char ch) {
+    return is_ws(ch) || ch == ',' || ch == '}' || ch == ']';
+  };
   auto skip_ws = [&]() {
     char c = '\0';
-    while (peek_ch(c) && (c == ' ' || c == '\t' || c == '\r' || c == '\n')) ++bpos;
+    while (peek_ch(c) && is_ws(c)) ++bpos;
   };
   auto is_hex = [](char ch) {
     return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
@@ -643,42 +682,121 @@ inline ManifestCheckStatus stream_oversized_manifest_for_ds41(std::ifstream& in,
     }
     return false;
   };
-  auto skip_val_iterative = [&]() -> bool {
-    skip_ws();
+  auto skip_strict_number = [&]() -> bool {
     char c = '\0';
-    if (!peek_ch(c)) return false;
-    if (c == '"') return read_str(nullptr, 0);
-    if (c == '{' || c == '[') {
-      std::vector<char> stk;
-      stk.reserve(16);
+    if (peek_ch(c) && c == '-') (void)next_ch(c);
+    if (!next_ch(c)) return false;
+    if (c == '0') {
+      if (peek_ch(c) && c >= '0' && c <= '9') return false;  // Reject leading zero e.g. `01`
+    } else if (c >= '1' && c <= '9') {
+      while (peek_ch(c) && c >= '0' && c <= '9') ++bpos;
+    } else {
+      return false;
+    }
+    if (peek_ch(c) && c == '.') {
       (void)next_ch(c);
-      stk.push_back(c);
-      while (!stk.empty() && peek_ch(c)) {
+      if (!next_ch(c) || c < '0' || c > '9') return false;
+      while (peek_ch(c) && c >= '0' && c <= '9') ++bpos;
+    }
+    if (peek_ch(c) && (c == 'e' || c == 'E')) {
+      (void)next_ch(c);
+      if (peek_ch(c) && (c == '+' || c == '-')) (void)next_ch(c);
+      if (!next_ch(c) || c < '0' || c > '9') return false;
+      while (peek_ch(c) && c >= '0' && c <= '9') ++bpos;
+    }
+    // P0-6 (R22): Number MUST terminate on JSON delimiter or EOF (reject `1"model_type"`!)
+    if (peek_ch(c) && !is_delim(c)) return false;
+    return true;
+  };
+  auto skip_strict_literal = [&](std::string_view lit) -> bool {
+    for (char want : lit) {
+      char c = '\0';
+      if (!next_ch(c) || c != want) return false;
+    }
+    char c = '\0';
+    if (peek_ch(c) && !is_delim(c)) return false;
+    return true;
+  };
+  auto skip_strict_value = [&]() -> bool {
+    enum class ContainerKind : uint8_t { Object, Array };
+    std::vector<ContainerKind> stk;
+    stk.reserve(16);
+    bool expect_value = true;
+    while (true) {
+      if (expect_value) {
+        skip_ws();
+        char c = '\0';
+        if (!peek_ch(c)) return false;
         if (c == '"') {
           if (!read_str(nullptr, 0)) return false;
-          continue;
-        }
-        (void)next_ch(c);
-        if (c == '{' || c == '[') {
+          expect_value = false;
+        } else if (c == '{') {
+          (void)next_ch(c);
           if (stk.size() >= 64) return false;
-          stk.push_back(c);
-        } else if (c == '}') {
-          if (stk.back() != '{') return false;
-          stk.pop_back();
-        } else if (c == ']') {
-          if (stk.back() != '[') return false;
-          stk.pop_back();
+          skip_ws();
+          if (peek_ch(c) && c == '}') {
+            (void)next_ch(c);
+            expect_value = false;
+          } else {
+            stk.push_back(ContainerKind::Object);
+            if (!read_str(nullptr, 0)) return false;
+            skip_ws();
+            if (!next_ch(c) || c != ':') return false;
+            expect_value = true;
+          }
+        } else if (c == '[') {
+          (void)next_ch(c);
+          if (stk.size() >= 64) return false;
+          skip_ws();
+          if (peek_ch(c) && c == ']') {
+            (void)next_ch(c);
+            expect_value = false;
+          } else {
+            stk.push_back(ContainerKind::Array);
+            expect_value = true;
+          }
+        } else if (c == 't') {
+          if (!skip_strict_literal("true")) return false;
+          expect_value = false;
+        } else if (c == 'f') {
+          if (!skip_strict_literal("false")) return false;
+          expect_value = false;
+        } else if (c == 'n') {
+          if (!skip_strict_literal("null")) return false;
+          expect_value = false;
+        } else if (c == '-' || (c >= '0' && c <= '9')) {
+          if (!skip_strict_number()) return false;
+          expect_value = false;
+        } else {
+          return false;
+        }
+      } else {
+        if (stk.empty()) return true;
+        skip_ws();
+        char c = '\0';
+        if (!next_ch(c)) return false;
+        if (stk.back() == ContainerKind::Object) {
+          if (c == '}') {
+            stk.pop_back();
+          } else if (c == ',') {
+            if (!read_str(nullptr, 0)) return false;
+            skip_ws();
+            if (!next_ch(c) || c != ':') return false;
+            expect_value = true;
+          } else {
+            return false;
+          }
+        } else {
+          if (c == ']') {
+            stk.pop_back();
+          } else if (c == ',') {
+            expect_value = true;
+          } else {
+            return false;
+          }
         }
       }
-      return stk.empty();
     }
-    bool any = false;
-    while (peek_ch(c) && c != ',' && c != '}' && c != ']' &&
-           c != ' ' && c != '\t' && c != '\r' && c != '\n') {
-      ++bpos;
-      any = true;
-    }
-    return any;
   };
 
   if (!refill()) return ManifestCheckStatus::CorruptDs41;
@@ -726,7 +844,7 @@ inline ManifestCheckStatus stream_oversized_manifest_for_ds41(std::ifstream& in,
         break;
       }
     } else {
-      if (!skip_val_iterative()) break;
+      if (!skip_strict_value()) break;
     }
     skip_ws();
     if (peek_ch(c) && c == ',') {
@@ -736,7 +854,7 @@ inline ManifestCheckStatus stream_oversized_manifest_for_ds41(std::ifstream& in,
     if (peek_ch(c) && c == '}') {
       (void)next_ch(c);
       skip_ws();
-      // P0-4 (R21): Return `NotDs41` ONLY when the entire oversized JSON root object closed cleanly
+      // P0-4 (R21) + P0-6 (R22): Return `NotDs41` ONLY when the entire oversized JSON root object closed cleanly
       // with trailing whitespace-only EOF, zero parse errors, zero I/O errors, and within scan cap!
       return (!peek_ch(c) && !hit_cap && !in.bad())
           ? ManifestCheckStatus::NotDs41
@@ -749,15 +867,28 @@ inline ManifestCheckStatus stream_oversized_manifest_for_ds41(std::ifstream& in,
 
 }  // namespace detail
 
-// P0-2 (R19) + P0-3 (R20): Validates the ENTIRE JSON manifest cleanly up to `kMaxDs41ManifestBytes` (4 MiB,
-// unified with `bundle_discovery.cpp` file-ref extraction!), and streams oversized (>4 MiB) manifests across
-// ALL top-level keys (zero field-order blindness!), failing closed (`CorruptDs41`) on DS41 manifests!
+// P0-2 (R19) + P0-3 (R20) + P0-6/P0-7 (R22): Validates the ENTIRE JSON manifest cleanly up to
+// `kMaxDs41ManifestBytes` (4 MiB), strictly streams oversized (>4 MiB) manifests across ALL top-level keys,
+// and fails closed (`CorruptDs41`) on ANY existing unreadable/locked/malformed manifest file!
 inline ManifestCheckStatus inspect_ds41_manifest_file(const std::filesystem::path& jp) {
-  std::error_code ec;
-  if (!std::filesystem::is_regular_file(jp, ec) || ec) return ManifestCheckStatus::NotDs41;
   const bool is_explicit_ds41_fname = (to_lower_ascii(jp.filename().string()) == "ds41_manifest.json");
+  bool is_reg = false;
+  bool access_err = false;
+  if (detail::is_path_definitely_absent(jp, &is_reg, &access_err)) {
+    return ManifestCheckStatus::NotDs41;
+  }
+  if (access_err) {
+    return ManifestCheckStatus::CorruptDs41;
+  }
+  if (!is_reg) {
+    return is_explicit_ds41_fname ? ManifestCheckStatus::CorruptDs41 : ManifestCheckStatus::NotDs41;
+  }
   std::ifstream in(jp, std::ios::binary);
-  if (!in) return is_explicit_ds41_fname ? ManifestCheckStatus::CorruptDs41 : ManifestCheckStatus::NotDs41;
+  if (!in) {
+    // P0-7 (R22): Existing manifest file failed to open (e.g. Windows `FileShare.None` lock or chmod 000) ->
+    // MUST fail closed so `vx rm` never skips deletion protection and falls through to a backup alias!
+    return ManifestCheckStatus::CorruptDs41;
+  }
 
   std::error_code szec;
   const uintmax_t fsz = std::filesystem::file_size(jp, szec);
@@ -771,8 +902,9 @@ inline ManifestCheckStatus inspect_ds41_manifest_file(const std::filesystem::pat
   std::string raw(read_cap + 1, '\0');
   in.read(raw.data(), static_cast<std::streamsize>(raw.size()));
   const size_t n_read = static_cast<size_t>(in.gcount());
+  if (in.bad()) return ManifestCheckStatus::CorruptDs41;
   if (n_read == 0) {
-    return is_explicit_ds41_fname ? ManifestCheckStatus::CorruptDs41 : ManifestCheckStatus::NotDs41;
+    return ManifestCheckStatus::CorruptDs41;
   }
   if (n_read > kMaxDs41ManifestBytes) {
     return detail::stream_oversized_manifest_for_ds41(in, is_explicit_ds41_fname);
@@ -781,64 +913,68 @@ inline ManifestCheckStatus inspect_ds41_manifest_file(const std::filesystem::pat
 
   detail::StrictJsonReader jr(raw);
   bool saw_ds41_type = false;
-  auto fail_status = [&]() {
-    return (saw_ds41_type || is_explicit_ds41_fname) ? ManifestCheckStatus::CorruptDs41 : ManifestCheckStatus::NotDs41;
-  };
 
   jr.skip_ws();
-  if (jr.pos >= jr.n || raw[jr.pos] != '{') return fail_status();
+  if (jr.pos >= jr.n || raw[jr.pos] != '{') return ManifestCheckStatus::CorruptDs41;
   ++jr.pos;
   jr.skip_ws();
   if (jr.pos < jr.n && raw[jr.pos] == '}') {
     ++jr.pos;
     jr.skip_ws();
-    return (jr.pos == jr.n) ? ManifestCheckStatus::NotDs41 : fail_status();
+    return (jr.pos == jr.n) ? ManifestCheckStatus::NotDs41 : ManifestCheckStatus::CorruptDs41;
   }
   while (jr.pos < jr.n) {
     std::string key;
-    if (!jr.parse_str(key)) return fail_status();
+    if (!jr.parse_str(key)) return ManifestCheckStatus::CorruptDs41;
     jr.skip_ws();
-    if (jr.pos >= jr.n || raw[jr.pos] != ':') return fail_status();
+    if (jr.pos >= jr.n || raw[jr.pos] != ':') return ManifestCheckStatus::CorruptDs41;
     ++jr.pos;
     jr.skip_ws();
     const bool is_type_key = (key == "model_type" || key == "architecture" || key == "arch" || key == "format");
     if (is_type_key && jr.pos < jr.n && raw[jr.pos] == '"') {
       std::string val;
-      if (!jr.parse_str(val)) return fail_status();
+      if (!jr.parse_str(val)) return ManifestCheckStatus::CorruptDs41;
       if (is_verified_ds41_model_type(val, /*allow_vxds_format=*/true)) saw_ds41_type = true;
     } else {
-      if (!jr.skip_val(0)) return fail_status();
+      if (!jr.skip_val(0)) return ManifestCheckStatus::CorruptDs41;
     }
     jr.skip_ws();
     if (jr.pos < jr.n && raw[jr.pos] == ',') { ++jr.pos; continue; }
     if (jr.pos < jr.n && raw[jr.pos] == '}') {
       ++jr.pos;
       jr.skip_ws();
-      if (jr.pos != jr.n) return fail_status();
+      if (jr.pos != jr.n) return ManifestCheckStatus::CorruptDs41;
       return saw_ds41_type ? ManifestCheckStatus::ValidDs41 : ManifestCheckStatus::NotDs41;
     }
-    return fail_status();
+    return ManifestCheckStatus::CorruptDs41;
   }
-  return fail_status();
+  return ManifestCheckStatus::CorruptDs41;
 }
 
-// P1-1 (R19): Single canonical structural `config.json` classifier shared by BOTH `bundle_discovery.cpp`
-// AND `vxds_format.cpp` (`is_deepseek_v41_model_path()` + `dir_has_explicit_non_ds41_config_json()`),
-// eliminating ad-hoc substring checks so every DS41 alias (`deepseek-v41`, `ds41`, `deepseek-v4`,
-// `deepseek-v4.1`, etc.) agrees 100% between discovery and serving!
+// P1-1 (R19) + P0-7 (R22): Single canonical structural `config.json` classifier shared by BOTH
+// `bundle_discovery.cpp` AND `vxds_format.cpp`, distinguishing absent vs unreadable/locked config files!
 inline ConfigCheckStatus inspect_ds41_config_file(const std::filesystem::path& cfg) {
-  std::error_code ec;
-  if (!std::filesystem::is_regular_file(cfg, ec) || ec) return ConfigCheckStatus::NoneOrUnknown;
+  bool is_reg = false;
+  bool access_err = false;
+  if (detail::is_path_definitely_absent(cfg, &is_reg, &access_err)) {
+    return ConfigCheckStatus::NoneOrUnknown;
+  }
+  if (access_err) return ConfigCheckStatus::Unreadable;
+  if (!is_reg) return ConfigCheckStatus::NoneOrUnknown;
   std::error_code szec;
   const uintmax_t fsz = std::filesystem::file_size(cfg, szec);
-  if (!szec && (fsz == 0 || fsz > kMaxDs41ConfigBytes)) return ConfigCheckStatus::NoneOrUnknown;
+  if (!szec && fsz > kMaxDs41ConfigBytes) return ConfigCheckStatus::Unreadable;
+  if (!szec && fsz == 0) return ConfigCheckStatus::NoneOrUnknown;
   std::ifstream in(cfg, std::ios::binary);
-  if (!in) return ConfigCheckStatus::NoneOrUnknown;
+  if (!in) return ConfigCheckStatus::Unreadable;
   const size_t read_cap = (!szec && fsz > 0) ? static_cast<size_t>(fsz) : kMaxDs41ConfigBytes;
   std::string raw(read_cap + 1, '\0');
   in.read(raw.data(), static_cast<std::streamsize>(raw.size()));
   const size_t n_read = static_cast<size_t>(in.gcount());
-  if (n_read == 0 || n_read > kMaxDs41ConfigBytes) return ConfigCheckStatus::NoneOrUnknown;
+  if (in.bad() || n_read > kMaxDs41ConfigBytes || (!szec && fsz > 0 && n_read == 0)) {
+    return ConfigCheckStatus::Unreadable;
+  }
+  if (n_read == 0) return ConfigCheckStatus::NoneOrUnknown;
   raw.resize(n_read);
 
   detail::StrictJsonReader jr(raw);
@@ -948,6 +1084,10 @@ inline bool dir_has_verified_ds41_config(const std::filesystem::path& dir) {
 
 inline bool dir_has_explicit_non_ds41_config(const std::filesystem::path& dir) {
   return inspect_ds41_config_file(dir / "config.json") == ConfigCheckStatus::ExplicitNonDs41;
+}
+
+inline bool dir_has_unreadable_config(const std::filesystem::path& dir) {
+  return inspect_ds41_config_file(dir / "config.json") == ConfigCheckStatus::Unreadable;
 }
 
 inline bool is_verified_ds41_manifest_file(const std::filesystem::path& jp) {
