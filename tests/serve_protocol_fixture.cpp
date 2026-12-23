@@ -8304,7 +8304,8 @@ void test_v040_usability_suite() {
       const fs::path ddir = r2b / "ds41_strict";
       fs::create_directories(ddir, ec);
       {
-        std::ofstream(ddir / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
+        std::ofstream(ddir / "manifest.json", std::ios::binary)
+            << R"({"model_type":"deepseek_v41","version":1,"files":["core-00001-of-00001.vxds"]})";
         std::ofstream(ddir / "config.json", std::ios::binary) << R"({"model_type":"deepseek_v41","engram_layer_ids":[2]})";
         std::ofstream(ddir / "core-00001-of-00001.vxds", std::ios::binary) << "DS41_VXDS";
         std::ofstream(ddir / "model.safetensors.index.json", std::ios::binary)
@@ -10872,6 +10873,175 @@ void test_v040_usability_suite() {
                   fs::exists(sh_e / "C.gguf", ec),
               "r14-p0-5: `vx rm DeepSeek-Shared` refuses in BOTH ON and OFF when Models/ has legacy.vxds + A.gguf + A-Engram.gguf + B.gguf");
         fs::remove_all(r14e, ec);
+      }
+
+      // 18a. R15 P0-1: Windows valid `m.fitq` + valid split `M-00001-of-00002.gguf` + `M-00002-of-00002.gguf` ->
+      //      `vx list` disambiguates `m.fitq`, BOTH `vx rm m` AND `vx rm M` refused (files preserved), explicit `m.fitq` works!
+      {
+        const fs::path r15a = fs::temp_directory_path() / "vx_codex_r15_p01_split_vs_fitq_case";
+        fs::remove_all(r15a, ec);
+        fs::create_directories(r15a, ec);
+        std::ofstream(r15a / "m.fitq", std::ios::binary) << "VALID_FITQ_R15";
+        write_synth_gguf6(r15a / "M-00001-of-00002.gguf", {{"general.architecture", "qwen35moe"}});
+        write_synth_gguf6(r15a / "M-00002-of-00002.gguf", {{"general.architecture", "qwen35moe"}});
+        const auto l15a = vx::serve::list_cached_serve_models({}, r15a);
+#if defined(_WIN32)
+        const bool has_fitq15 = std::any_of(l15a.begin(), l15a.end(), [](const auto& m) { return m.id == "m.fitq"; });
+        const bool has_split15 = std::any_of(l15a.begin(), l15a.end(), [](const auto& m) { return m.id == "M-00001-of-00002"; });
+        check(l15a.size() == 2 && has_fitq15 && has_split15,
+              "r15-p0-1: Windows valid m.fitq + M-00001-of-00002.gguf disambiguates m.fitq in vx list");
+        check(!vx::serve::remove_cached_serve_model("m", rid, rerr, r15a) &&
+                  !vx::serve::remove_cached_serve_model("M", rid, rerr, r15a) &&
+                  fs::exists(r15a / "m.fitq", ec) &&
+                  fs::exists(r15a / "M-00001-of-00002.gguf", ec) &&
+                  fs::exists(r15a / "M-00002-of-00002.gguf", ec),
+              "r15-p0-1: Windows `vx rm m` AND `vx rm M` BOTH refused when valid m.fitq collides with M split GGUF");
+        check(vx::serve::remove_cached_serve_model("m.fitq", rid, rerr, r15a) &&
+                  rid == "m.fitq" && !fs::exists(r15a / "m.fitq", ec) &&
+                  fs::exists(r15a / "M-00001-of-00002.gguf", ec) &&
+                  fs::exists(r15a / "M-00002-of-00002.gguf", ec),
+              "r15-p0-1: explicit `vx rm m.fitq` deletes ONLY m.fitq and preserves M split shards");
+#else
+        check(l15a.size() == 2, "r15-p0-1: POSIX valid m.fitq + M split both listed cleanly");
+#endif
+        fs::remove_all(r15a, ec);
+      }
+
+      // 18b. R15 P0-2: Existing-but-corrupted manifest subpath `ds/weights/core.gguf` (Git LFS pointer AND 0-byte!)
+      //      MUST disambiguate `ds/core.fitq` AND refuse `vx rm ds/core`!
+      for (int kind = 0; kind < 2; ++kind) {
+        const fs::path r15b = fs::temp_directory_path() / ("vx_codex_r15_p02_corrupt_subpath_" + std::to_string(kind));
+        fs::remove_all(r15b, ec);
+        const fs::path ds_b = r15b / "ds";
+        fs::create_directories(ds_b / "weights", ec);
+        std::ofstream(ds_b / "manifest.json", std::ios::binary)
+            << R"({"model_type":"deepseek_v41","core":"weights/core.gguf"})";
+        std::ofstream(ds_b / "core.fitq", std::ios::binary) << "VALID_PARENT_FITQ";
+        std::ofstream(ds_b / "weights" / "core.fitq", std::ios::binary) << "VALID_CHILD_FITQ";
+        if (kind == 0) {
+          std::ofstream(ds_b / "weights" / "core.gguf", std::ios::binary)
+              << "version https://git-lfs.github.com/spec/v1\noid sha256:0000\nsize 12345\n";
+        } else {
+          std::ofstream(ds_b / "weights" / "core.gguf", std::ios::binary);  // 0-byte
+        }
+        const auto l15b = vx::serve::list_cached_serve_models({}, r15b);
+        const bool has_par = std::any_of(l15b.begin(), l15b.end(), [](const auto& m) { return m.id == "ds/core.fitq"; });
+        const bool has_sub = std::any_of(l15b.begin(), l15b.end(), [](const auto& m) { return m.id == "ds/weights/core.fitq"; });
+        const bool has_bare = std::any_of(l15b.begin(), l15b.end(), [](const auto& m) {
+          return m.id == "ds/core" || m.id == "ds/weights/core";
+        });
+        check(has_par && has_sub && !has_bare,
+              kind == 0 ? "r15-p0-2a: existing LFS subpath weights/core.gguf disambiguates BOTH ds/core.fitq and ds/weights/core.fitq"
+                        : "r15-p0-2b: existing 0-byte subpath weights/core.gguf disambiguates BOTH ds/core.fitq and ds/weights/core.fitq");
+        check(!vx::serve::remove_cached_serve_model("ds/core", rid, rerr, r15b) &&
+                  !vx::serve::remove_cached_serve_model("ds/weights/core", rid, rerr, r15b) &&
+                  !vx::serve::remove_cached_serve_model("core", rid, rerr, r15b) &&
+                  fs::exists(ds_b / "core.fitq", ec) &&
+                  fs::exists(ds_b / "weights" / "core.fitq", ec),
+              kind == 0 ? "r15-p0-2a: `vx rm ds/core` refused when weights/core.gguf is LFS pointer"
+                        : "r15-p0-2b: `vx rm ds/core` refused when weights/core.gguf is 0-byte");
+        fs::remove_all(r15b, ec);
+      }
+
+      // 18c. R15 P0-3: Sibling `A/` WITHOUT `config.json` (ONLY `model.safetensors.index.json` + `link_b -> B`)
+      //      MUST protect `B/shared.safetensors` from `vx rm B`!
+      {
+        const fs::path r15c = fs::temp_directory_path() / "vx_codex_r15_p03_sibling_nocfg_st_index";
+        fs::remove_all(r15c, ec);
+        const fs::path cache_c = r15c / "cache";
+        const fs::path dir_a = cache_c / "A";
+        const fs::path dir_b = cache_c / "B";
+        fs::create_directories(dir_a, ec);
+        fs::create_directories(dir_b, ec);
+        std::ofstream(dir_b / "config.json", std::ios::binary) << R"({"model_type":"deepseek_v41","engram_layer_ids":[2]})";
+        std::ofstream(dir_b / "model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"w":"shared.safetensors"}})";
+        write_min_safetensors(dir_b / "shared.safetensors",
+                              R"({"w":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}})", 16);
+        // Note: `A/` intentionally has NO `config.json`, NO `manifest.json`, NO `.vxds`!
+        std::ofstream(dir_a / "model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"w":"link_b/shared.safetensors"}})";
+        const fs::path link_b = dir_a / "link_b";
+        bool link_ok = false;
+#if defined(_WIN32)
+        {
+          const std::string cmd = "cmd /C mklink /J \"" + link_b.string() + "\" \"" + dir_b.string() + "\" >NUL 2>&1";
+          link_ok = (std::system(cmd.c_str()) == 0);
+        }
+#else
+        {
+          std::error_code le;
+          fs::create_directory_symlink(dir_b, link_b, le);
+          link_ok = !le;
+        }
+#endif
+        check(link_ok, "r15-p0-3: created config-less sibling junction/symlink A/link_b -> B");
+        if (link_ok) {
+          check(!vx::serve::remove_cached_serve_model("B", rid, rerr, cache_c) &&
+                    fs::exists(dir_b / "shared.safetensors", ec) &&
+                    fs::exists(dir_b / "config.json", ec),
+                "r15-p0-3: `vx rm B` refuses when config-less sibling A/model.safetensors.index.json references B/shared.safetensors via link");
+        }
+        fs::remove(link_b, ec);
+        fs::remove_all(r15c, ec);
+      }
+
+      // 18d. R15 P0-4: Mixed GGUF/VXDS dir `Models/` (`manifest.json` core=`A.gguf`, `A.gguf`, `A-Engram.gguf`,
+      //      plus separate `legacy.vxds`, `legacy.vxengram`, `tokenizer.json`) -> `vx rm Models` deletes ONLY the
+      //      selected GGUF bundle and NEVER deletes `legacy.vxds`, `legacy.vxengram`, or shared `tokenizer.json`!
+      {
+        const fs::path r15d = fs::temp_directory_path() / "vx_codex_r15_p04_mixed_gguf_preserves_vxds";
+        fs::remove_all(r15d, ec);
+        const fs::path mod_d = r15d / "Models";
+        fs::create_directories(mod_d, ec);
+        std::ofstream(mod_d / "manifest.json", std::ios::binary)
+            << R"({"model_type":"deepseek_v41","version":1,"core":"A.gguf"})";
+        write_synth_gguf6(mod_d / "A.gguf", {{"general.architecture", "deepseek_v41"}});
+        write_synth_gguf6(mod_d / "A-Engram.gguf", {{"general.architecture", "deepseek_v41_engram"}});
+        std::ofstream(mod_d / "legacy.vxds", std::ios::binary) << "KEEP_LEGACY_VXDS";
+        std::ofstream(mod_d / "legacy.vxengram", std::ios::binary) << "KEEP_LEGACY_VXENGRAM";
+        std::ofstream(mod_d / "tokenizer.json", std::ios::binary) << R"({"version":"1.0"})";
+        check(vx::serve::remove_cached_serve_model("Models", rid, rerr, r15d) &&
+                  rid == "Models" &&
+                  !fs::exists(mod_d / "manifest.json", ec) &&
+                  !fs::exists(mod_d / "A.gguf", ec) &&
+                  !fs::exists(mod_d / "A-Engram.gguf", ec) &&
+                  fs::exists(mod_d / "legacy.vxds", ec) &&
+                  fs::exists(mod_d / "legacy.vxengram", ec) &&
+                  fs::exists(mod_d / "tokenizer.json", ec),
+              "r15-p0-4: `vx rm Models` deletes selected GGUF bundle and preserves unrelated legacy.vxds, legacy.vxengram, and tokenizer.json");
+        fs::remove_all(r15d, ec);
+      }
+
+      // 18e. R15 P1-1: Missing manifest split subpath `weights/core-00001-of-00002.gguf` + `ds/core.fitq` ->
+      //      `vx list` shows `ds/core.fitq` (NOT `ds/core`!), `vx rm ds/core` refuses, `vx rm ds/core.fitq` succeeds!
+      {
+        const fs::path r15e = fs::temp_directory_path() / "vx_codex_r15_p11_missing_split_subpath_fitq";
+        fs::remove_all(r15e, ec);
+        const fs::path ds_e = r15e / "ds";
+        fs::create_directories(ds_e / "weights", ec);
+        std::ofstream(ds_e / "manifest.json", std::ios::binary)
+            << R"({"model_type":"deepseek_v41","core":"weights/core-00001-of-00002.gguf"})";
+        std::ofstream(ds_e / "core.fitq", std::ios::binary) << "VALID_PARENT_FITQ_P11";
+        std::ofstream(ds_e / "weights" / "core.fitq", std::ios::binary) << "VALID_CHILD_FITQ_P11";
+        const auto l15e = vx::serve::list_cached_serve_models({}, r15e);
+        const bool has_par = std::any_of(l15e.begin(), l15e.end(), [](const auto& m) { return m.id == "ds/core.fitq"; });
+        const bool has_sub = std::any_of(l15e.begin(), l15e.end(), [](const auto& m) { return m.id == "ds/weights/core.fitq"; });
+        const bool has_bare = std::any_of(l15e.begin(), l15e.end(), [](const auto& m) {
+          return m.id == "ds/core" || m.id == "ds/weights/core";
+        });
+        check(has_par && has_sub && !has_bare,
+              "r15-p1-1: missing split subpath weights/core-00001-of-00002.gguf disambiguates ds/core.fitq & ds/weights/core.fitq in vx list");
+        check(!vx::serve::remove_cached_serve_model("ds/core", rid, rerr, r15e) &&
+                  !vx::serve::remove_cached_serve_model("ds/weights/core", rid, rerr, r15e) &&
+                  fs::exists(ds_e / "core.fitq", ec) &&
+                  fs::exists(ds_e / "weights" / "core.fitq", ec),
+              "r15-p1-1: `vx rm ds/core` and `ds/weights/core` refused when split subpath is missing");
+        check(vx::serve::remove_cached_serve_model("ds/core.fitq", rid, rerr, r15e) &&
+                  rid == "ds/core.fitq" && !fs::exists(ds_e / "core.fitq", ec) &&
+                  fs::exists(ds_e / "weights" / "core.fitq", ec),
+              "r15-p1-1: explicit `vx rm ds/core.fitq` (matching vx list ID) succeeds cleanly");
+        fs::remove_all(r15e, ec);
       }
     }
   }
