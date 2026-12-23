@@ -392,6 +392,7 @@ function mergeChatStates(localChats, remoteChats, localTombs, remoteTombs){
 const initState = readStoredState();
 let chats = initState.chats.length ? initState.chats : [makeChat()];
 let deletedChats = initState.tombs;
+const knownDeletedIds = new Set(Object.keys(deletedChats).filter(id => Number(deletedChats[id]) > 0));
 let activeChatId = chats[0].id;
 const chatDrafts = new Map();
 const chatDraftEpochs = new Map();
@@ -429,6 +430,7 @@ function saveChatsSyncNow(){
   const merged = mergeChatStates(chats, remote.chats, deletedChats, remote.tombs);
   chats = merged.chats;
   deletedChats = merged.tombs;
+  syncRemoteTombstones();
   if (!chats.some(c => c.id === activeChatId)) handleActiveChatRemotelyDeleted(activeChatId);
   try {
     localStorage.setItem(CHATS_KEY, JSON.stringify(stripDraftsForStorage(chats)));
@@ -575,6 +577,19 @@ function wireCopyButtons(container, blocks){
 function bumpChatDraftEpoch(id){
   if (id) chatDraftEpochs.set(id, (chatDraftEpochs.get(id) || 0) + 1);
 }
+// P1-3: Only invalidate drafts/epochs for NEWLY detected remote tombstones (never re-bumping an already-deleted
+// chat or an active `orphanedDraft.fromChatId` on subsequent unrelated `storage` events!).
+function syncRemoteTombstones(){
+  for (const cid of Object.keys(deletedChats)){
+    if (Number(deletedChats[cid]) <= 0) continue;
+    if (knownDeletedIds.has(cid)) continue;
+    knownDeletedIds.add(cid);
+    if (cid !== activeChatId && !(orphanedDraft && orphanedDraft.fromChatId === cid)){
+      chatDrafts.delete(cid);
+      bumpChatDraftEpoch(cid);
+    }
+  }
+}
 function clearEditMode(resetDraft = false){
   const edChatId = editingState ? editingState.chatId : activeChatId;
   editingState = null;
@@ -628,12 +643,16 @@ function moveOrphanDraftTo(targetId){
   renderOrphanBanner();
 }
 function handleActiveChatRemotelyDeleted(prevActive){
-  if (prevActive) chatDrafts.delete(prevActive);
+  if (prevActive){
+    knownDeletedIds.add(prevActive);
+    chatDrafts.delete(prevActive);
+  }
   const hasComposer = Boolean(promptEl.value.trim() || pendingImages.length);
   const orphanFrom = (orphanedDraft && orphanedDraft.fromChatId)
     || (editingState && editingState.chatId)
     || draftChatId
     || prevActive;
+  if (orphanFrom) knownDeletedIds.add(orphanFrom);
   clearEditMode(false);
   activeChatId = chats[0].id;
   if (hasComposer){
@@ -761,6 +780,7 @@ function renderSidebar(){
     del.innerHTML = "&times;";
     del.onclick = e => {
       e.stopPropagation();
+      knownDeletedIds.add(c.id);
       chatDrafts.delete(c.id);
       bumpChatDraftEpoch(c.id);
       const deletingEdited = Boolean(editingState && editingState.chatId === c.id);
@@ -821,8 +841,19 @@ function renderSidebar(){
     edBtn.textContent = t("edit");
     edBtn.onclick = () => {
       if (abortCtrl || sendingPending) return;
+      // P0-4: Never clear or overwrite an active orphaned draft when clicking Edit; require explicit Move/Discard first!
+      if (orphanedDraft){
+        activeErrorMsg = lang === "ko"
+          ? "오류: 삭제된 대화의 보호 초안이 남아 있습니다. 먼저 현재 대화로 이동하거나 폐기한 뒤 편집해 주세요."
+          : "Error: A protected draft from a deleted chat is active. Move or discard it before editing a message.";
+        const b = $("loadBanner");
+        if (b){ b.textContent = activeErrorMsg; b.classList.add("show"); }
+        renderOrphanBanner();
+        return;
+      }
       const ac = activeChat();
-      clearOrphanDraft(false);
+      // P0-3: Invalidate any in-flight FileReader from a plain draft or previous edit target in this chat!
+      bumpChatDraftEpoch(ac.id);
       draftEpoch++;
       draftChatId = ac.id;
       promptEl.value = msg.text || "";
@@ -963,11 +994,14 @@ function renderImageStrip(){
 }
 
 function addImageFiles(files){
-  // P0-3: Pin originating chatId + monotonic draft epoch BEFORE async FileReader starts so switching chats,
-  // submitting, or discarding before onload NEVER leaks an image into another chat!
+  // P0-3: Pin originating chatId, monotonic draft epoch, AND edit target msgId BEFORE async FileReader starts
+  // so switching chats, switching edited messages, submitting, or discarding NEVER leaks an image!
   const attachIsOrphan = Boolean(orphanedDraft);
   const attachChatId = attachIsOrphan ? orphanedDraft.fromChatId : activeChat().id;
   const attachEpoch = getChatDraftEpoch(attachChatId);
+  const attachEditMsgId = (!attachIsOrphan && editingState && editingState.chatId === attachChatId)
+    ? editingState.msgId
+    : null;
   for (const f of files){
     if (!f || !f.type.startsWith("image/")) continue;
     const r = new FileReader();
@@ -990,7 +1024,17 @@ function addImageFiles(files){
         }
         return;
       }
+      const curEditMsgId = (editingState && editingState.chatId === attachChatId) ? editingState.msgId : null;
+      if (attachEditMsgId !== null){
+        if (activeChatId !== attachChatId || orphanedDraft || curEditMsgId !== attachEditMsgId) return;
+        draftEpoch++;
+        pendingImages.push(r.result);
+        draftChatId = attachChatId;
+        renderImageStrip();
+        return;
+      }
       if (activeChatId === attachChatId && !orphanedDraft){
+        if (curEditMsgId !== null) return;
         draftEpoch++;
         pendingImages.push(r.result);
         draftChatId = attachChatId;
@@ -1599,12 +1643,7 @@ window.addEventListener("storage", e => {
     const parentMissing = lc && Boolean(activeStream.replyTo) && !lc.messages.some(m => m.id === activeStream.replyTo);
     if (deleted || epochChanged || parentMissing) abortCtrl.abort();
   }
-  for (const cid of Object.keys(deletedChats)){
-    if (Number(deletedChats[cid]) > 0 && cid !== activeChatId){
-      chatDrafts.delete(cid);
-      bumpChatDraftEpoch(cid);
-    }
-  }
+  syncRemoteTombstones();
   if (!chats.some(c => c.id === activeChatId)){
     handleActiveChatRemotelyDeleted(activeChatId);
   }

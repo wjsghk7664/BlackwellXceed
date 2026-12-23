@@ -9252,10 +9252,6 @@ void test_v040_usability_suite() {
       write_synth_gguf5(d_ok / "core-00002-of-00002.gguf",
                         {}, {},
                         {{"split.count", static_cast<uint16_t>(2)}, {"split.no", static_cast<uint16_t>(1)}});
-      const uint64_t expected_ok_bytes =
-          fs::file_size(d_ok / "manifest.json", ec) +
-          fs::file_size(d_ok / "core-00001-of-00002.gguf", ec) +
-          fs::file_size(d_ok / "core-00002-of-00002.gguf", ec);
 
       std::ofstream(d_inc / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
       write_synth_gguf5(d_inc / "core-00001-of-00002.gguf",
@@ -9263,6 +9259,10 @@ void test_v040_usability_suite() {
                         {{"split.count", static_cast<uint16_t>(2)}, {"split.no", static_cast<uint16_t>(0)}});
 
 #if defined(CX_ENABLE_DS41)
+      const uint64_t expected_ok_bytes =
+          fs::file_size(d_ok / "manifest.json", ec) +
+          fs::file_size(d_ok / "core-00001-of-00002.gguf", ec) +
+          fs::file_size(d_ok / "core-00002-of-00002.gguf", ec);
       const auto listed = vx::serve::list_cached_serve_models({}, r5c);
       auto it_ok = std::find_if(listed.begin(), listed.end(), [](const auto& m) { return m.id == "ds_split_ok"; });
       check(it_ok != listed.end() && it_ok->bundle.total_bytes == expected_ok_bytes,
@@ -9367,6 +9367,147 @@ void test_v040_usability_suite() {
             "r5-webui: embedded WebUI contains R5 P0-3/P0-4/P0-5 markers");
 
       fs::remove_all(r5d, ec);
+    }
+  }
+
+  // 14) Codex Round 6 Comprehensive Regression Suite:
+  //    14a. P0-1: Dual manifest (`ds41_manifest.json` + non-DS41 `manifest.json` referencing `qwen.gguf`) preserves `manifest.json` & `qwen.gguf`!
+  //    14b. P0-2: Generic core stem `deepseek.gguf` (`deepseek_v41`) + `mmproj-DeepSeek-OCR-F16.gguf` (`clip`) preserves `mmproj-DeepSeek-OCR-F16.gguf`!
+  //    14c. P1-1: Missing shard 1 (`manifest.json` + `core-00002-of-00002.gguf` omitting arch) refuses `vx rm` BEFORE deleting manifest or shard 2!
+  //    14d. P1-2: DS41 split with mismatched `split.count`/`split.no` is NOT re-registered as generic `ds/core-00001-of-00002` and refuses `vx rm`!
+  //    14e. WebUI R6 markers (`knownDeletedIds`, `syncRemoteTombstones`, `attachEditMsgId`)!
+  {
+    std::error_code ec;
+    auto write_synth_gguf6 = [](const fs::path& p,
+                                const std::vector<std::pair<std::string, std::string>>& str_kvs,
+                                const std::vector<std::pair<std::string, uint32_t>>& u32_kvs = {},
+                                const std::vector<std::pair<std::string, uint16_t>>& u16_kvs = {}) {
+      std::ofstream out(p, std::ios::binary);
+      auto put_u16 = [&](uint16_t v) { out.write(reinterpret_cast<const char*>(&v), 2); };
+      auto put_u32 = [&](uint32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); };
+      auto put_u64 = [&](uint64_t v) { out.write(reinterpret_cast<const char*>(&v), 8); };
+      auto put_str = [&](const std::string& s) {
+        put_u64(static_cast<uint64_t>(s.size()));
+        if (!s.empty()) out.write(s.data(), static_cast<std::streamsize>(s.size()));
+      };
+      out.write("GGUF", 4);
+      put_u32(3);
+      put_u64(0);
+      put_u64(static_cast<uint64_t>(str_kvs.size() + u32_kvs.size() + u16_kvs.size()));
+      for (const auto& [k, v] : str_kvs) {
+        put_str(k);
+        put_u32(8);
+        put_str(v);
+      }
+      for (const auto& [k, v] : u32_kvs) {
+        put_str(k);
+        put_u32(4);
+        put_u32(v);
+      }
+      for (const auto& [k, v] : u16_kvs) {
+        put_str(k);
+        put_u32(2);
+        put_u16(v);
+      }
+    };
+
+    // 14a. P0-1: Dual manifest (`ds41_manifest.json` + Qwen `manifest.json`)
+    {
+      const fs::path r6a = fs::temp_directory_path() / "vx_codex_r6_p01_dual_manifest";
+      fs::remove_all(r6a, ec);
+      const fs::path ddir = r6a / "ds";
+      fs::create_directories(ddir, ec);
+      std::ofstream(ddir / "core.vxds", std::ios::binary) << "DS41_VXDS";
+      std::ofstream(ddir / "ds41_manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
+      std::ofstream(ddir / "manifest.json", std::ios::binary)
+          << R"({"model_type":"qwen3_5_moe","files":["qwen.gguf"]})";
+      write_synth_gguf6(ddir / "qwen.gguf", {{"general.architecture", "qwen35moe"}});
+      std::string rid, rerr;
+      check(vx::serve::remove_cached_serve_model("ds", rid, rerr, r6a) &&
+                !fs::exists(ddir / "core.vxds", ec) &&
+                !fs::exists(ddir / "ds41_manifest.json", ec) &&
+                fs::exists(ddir / "manifest.json", ec) &&
+                fs::exists(ddir / "qwen.gguf", ec),
+            "r6-p0-1: DS41 rm with ds41_manifest.json preserves co-located non-DS41 manifest.json and its referenced qwen.gguf");
+      fs::remove_all(r6a, ec);
+    }
+
+    // 14b. P0-2: Generic core stem `deepseek.gguf` + `mmproj-DeepSeek-OCR-F16.gguf` (`clip`)
+    {
+      const fs::path r6b = fs::temp_directory_path() / "vx_codex_r6_p02_ocr_mmproj";
+      fs::remove_all(r6b, ec);
+      const fs::path ddir = r6b / "ds";
+      fs::create_directories(ddir, ec);
+      std::ofstream(ddir / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
+      write_synth_gguf6(ddir / "deepseek.gguf", {{"general.architecture", "deepseek_v41"}});
+      write_synth_gguf6(ddir / "mmproj-DeepSeek-OCR-F16.gguf", {{"general.architecture", "clip"}},
+                        {{"clip.vision.projection_dim", 2048}});
+      std::string rid, rerr;
+      check(vx::serve::remove_cached_serve_model("ds", rid, rerr, r6b) &&
+                !fs::exists(ddir / "manifest.json", ec) &&
+                !fs::exists(ddir / "deepseek.gguf", ec) &&
+                fs::exists(ddir / "mmproj-DeepSeek-OCR-F16.gguf", ec),
+            "r6-p0-2: DS41 rm with core 'deepseek.gguf' preserves foreign mmproj-DeepSeek-OCR-F16.gguf (no core-stem substring match)");
+      fs::remove_all(r6b, ec);
+    }
+
+    // 14c. P1-1: Missing shard 1 (`manifest.json` + `core-00002-of-00002.gguf` omitting arch) refuses rm BEFORE deleting anything!
+    {
+      const fs::path r6c = fs::temp_directory_path() / "vx_codex_r6_p11_missing_shard1";
+      fs::remove_all(r6c, ec);
+      const fs::path ddir = r6c / "ds";
+      fs::create_directories(ddir, ec);
+      std::ofstream(ddir / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
+      write_synth_gguf6(ddir / "core-00002-of-00002.gguf",
+                        {}, {},
+                        {{"split.count", static_cast<uint16_t>(2)}, {"split.no", static_cast<uint16_t>(1)}});
+      std::string rid, rerr;
+      check(!vx::serve::remove_cached_serve_model("ds", rid, rerr, r6c) &&
+                rerr.find("incomplete") != std::string::npos &&
+                fs::exists(ddir / "manifest.json", ec) &&
+                fs::exists(ddir / "core-00002-of-00002.gguf", ec),
+            "r6-p1-1: DS41 dir missing shard 1 (only shard 2 omitting arch) refuses rm BEFORE deleting manifest or shard 2");
+      fs::remove_all(r6c, ec);
+    }
+
+    // 14d. P1-2: DS41 split with mismatched split.count/split.no is NOT re-registered as generic `ds/core-00001-of-00002`!
+    {
+      const fs::path r6d = fs::temp_directory_path() / "vx_codex_r6_p12_invalid_split_rereg";
+      fs::remove_all(r6d, ec);
+      const fs::path ddir = r6d / "ds";
+      fs::create_directories(ddir, ec);
+      std::ofstream(ddir / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
+      write_synth_gguf6(ddir / "core-00001-of-00002.gguf",
+                        {{"general.architecture", "deepseek_v41"}}, {},
+                        {{"split.count", static_cast<uint16_t>(2)}, {"split.no", static_cast<uint16_t>(0)}});
+      write_synth_gguf6(ddir / "core-00002-of-00002.gguf",
+                        {}, {},
+                        {{"split.count", static_cast<uint16_t>(3)}, {"split.no", static_cast<uint16_t>(1)}});
+#if defined(CX_ENABLE_DS41)
+      const auto listed = vx::serve::list_cached_serve_models({}, r6d);
+      const bool has_generic_rereg = std::any_of(listed.begin(), listed.end(), [](const auto& m) {
+        return m.id.find("core-00001") != std::string::npos;
+      });
+      check(!has_generic_rereg,
+            "r6-p1-2: invalid DS41 split shards are NEVER re-registered as generic GGUF model 'ds/core-00001-of-00002'");
+      std::string rid, rerr;
+      check(!vx::serve::remove_cached_serve_model("ds/core-00001-of-00002", rid, rerr, r6d) &&
+                !vx::serve::remove_cached_serve_model("ds", rid, rerr, r6d) &&
+                fs::exists(ddir / "manifest.json", ec) &&
+                fs::exists(ddir / "core-00001-of-00002.gguf", ec) &&
+                fs::exists(ddir / "core-00002-of-00002.gguf", ec),
+            "r6-p1-2: neither 'ds/core-00001-of-00002' nor 'ds' can delete DS41 split with mismatched split.count");
+#endif
+      fs::remove_all(r6d, ec);
+    }
+
+    // 14e. WebUI R6 markers
+    {
+      const std::string& r6_html = vx::serve::webui_playground_html();
+      check(r6_html.find("knownDeletedIds") != std::string::npos &&
+                r6_html.find("syncRemoteTombstones") != std::string::npos &&
+                r6_html.find("attachEditMsgId") != std::string::npos,
+            "r6-webui: embedded WebUI contains R6 P0-3/P0-4/P1-3 markers");
     }
   }
 }

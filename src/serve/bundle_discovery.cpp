@@ -646,27 +646,34 @@ bool dir_has_verified_ds41_config_json(const fs::path& dir) {
   return false;
 }
 
-bool dir_has_ds41_manifest_json(const fs::path& dir) {
+// P0-1: Per-file structural JSON validation for a `manifest.json` candidate — NEVER conflated with
+// sibling `ds41_manifest.json` existence!
+bool is_verified_ds41_manifest_file(const fs::path& jp) {
   std::error_code ec;
-  if (fs::is_regular_file(dir / "ds41_manifest.json", ec)) return true;
-  if (fs::is_regular_file(dir / "manifest.json", ec)) {
-    const std::string man = read_small_text_prefix(dir / "manifest.json", 256 * 1024);
-    try {
-      const auto j = nlohmann::json::parse(man);
-      if (j.is_object()) {
-        for (const char* k : {"model_type", "architecture", "arch", "format"}) {
-          if (j.contains(k) && j[k].is_string()) {
-            const std::string lo = to_lower_ascii(j[k].get<std::string>());
-            if (is_verified_ds41_model_type(lo) || lo.rfind("deepseek_v4", 0) == 0 || lo == "vxds") {
-              return true;
-            }
+  if (!fs::is_regular_file(jp, ec)) return false;
+  const std::string man = read_small_text_prefix(jp, 256 * 1024);
+  if (man.empty()) return false;
+  try {
+    const auto j = nlohmann::json::parse(man);
+    if (j.is_object()) {
+      for (const char* k : {"model_type", "architecture", "arch", "format"}) {
+        if (j.contains(k) && j[k].is_string()) {
+          const std::string lo = to_lower_ascii(j[k].get<std::string>());
+          if (is_verified_ds41_model_type(lo) || lo.rfind("deepseek_v4", 0) == 0 || lo == "vxds") {
+            return true;
           }
         }
       }
-    } catch (const std::exception&) {
     }
+  } catch (const std::exception&) {
   }
   return false;
+}
+
+bool dir_has_ds41_manifest_json(const fs::path& dir) {
+  std::error_code ec;
+  if (fs::is_regular_file(dir / "ds41_manifest.json", ec)) return true;
+  return is_verified_ds41_manifest_file(dir / "manifest.json");
 }
 
 bool is_ds41_core_gguf_file(const fs::path& p) {
@@ -716,18 +723,26 @@ bool dir_has_non_ds41_models(const fs::path& dir,
   return false;
 }
 
-// P0-1, P0-2, P0-3, P1-1: Build the EXACT set of filenames owned by a DS41 checkpoint directory from its
-// manifest, verified DS41 `config.json` + `model.safetensors.index.json` `weight_map`, exclusive VXDS files,
-// and verified `SourceFormat::VtqGguf` split/single core shards. Unreferenced `.safetensors` (e.g. DeepSeek-V3,
-// Qwen, `adapter_model.safetensors`) and foreign `.gguf` (e.g. `qwen.gguf`, `mmproj-DeepSeek-VL2-F16.gguf`)
-// are NEVER treated as owned!
-std::vector<fs::path> collect_ds41_owned_files(const fs::path& dir,
-                                               const fs::path* enforce_canon_root = nullptr,
-                                               bool* security_violation = nullptr,
-                                               std::string* resolve_err_out = nullptr) {
-  std::vector<fs::path> result;
+// P0-1, P0-2, P0-3, P1-1, P1-2, P1-4: Single unified tri-state DS41 directory validator & ownership collector
+// shared by BOTH directory discovery (`scan_runnable_entries_in_dir`) and deletion (`remove_cached_serve_model`).
+// - `NotDs41`: directory is not a DS41 checkpoint directory.
+// - `Valid`: `owned_files` holds the exact verified set of files owned by the DS41 bundle.
+// - `Invalid`: DS41 checkpoint is incomplete/ambiguous/corrupted; `claimed_filenames` STILL contains all
+//   associated DS41 shards so generic GGUF discovery NEVER re-registers them as standalone deletable models!
+enum class Ds41CheckStatus { NotDs41, Valid, Invalid };
+
+struct Ds41DirEval {
+  Ds41CheckStatus status = Ds41CheckStatus::NotDs41;
+  std::vector<fs::path> owned_files;
+  std::set<std::string> claimed_filenames;
+  bool security_violation = false;
+  std::string error;
+};
+
+Ds41DirEval evaluate_ds41_dir(const fs::path& dir, const fs::path* enforce_canon_root = nullptr) {
+  Ds41DirEval ev;
   std::error_code ec;
-  if (!fs::is_directory(dir, ec)) return result;
+  if (!fs::is_directory(dir, ec) || !has_ds41_dir_checkpoint(dir)) return ev;
 
   std::set<std::string> dir_files_exact;
   std::unordered_map<std::string, std::string> dir_files_lower;
@@ -739,18 +754,24 @@ std::vector<fs::path> collect_ds41_owned_files(const fs::path& dir,
   }
 
   std::set<std::string> owned;
+  std::vector<std::string> manifest_direct_refs;
+  std::vector<std::string> missing_manifest_refs;
+
   // P0-3: Match ONLY direct top-level filenames inside `dir` (NEVER strip parent components via `.filename()`,
   // so a manifest subpath like `"shared/mmproj.gguf"` can NEVER match an unrelated top-level `dir/mmproj.gguf`!).
-  auto mark_if_present = [&](const std::string& raw_ref) {
+  auto mark_if_present = [&](const std::string& raw_ref, bool track_manifest_ref = false) {
     std::string name = trim_ws(raw_ref);
     while (name.starts_with("./") || name.starts_with(".\\")) name.erase(0, 2);
     if (name.empty() || name == "." || name == "..") return;
     if (name.find('/') != std::string::npos || name.find('\\') != std::string::npos) return;
     if (name.size() >= 2 && name[1] == ':') return;
+    if (track_manifest_ref) manifest_direct_refs.push_back(name);
     if (dir_files_exact.count(name)) {
       owned.insert(name);
     } else if (auto it = dir_files_lower.find(to_lower_ascii(name)); it != dir_files_lower.end()) {
       owned.insert(it->second);
+    } else if (track_manifest_ref) {
+      missing_manifest_refs.push_back(name);
     }
   };
 
@@ -771,7 +792,7 @@ std::vector<fs::path> collect_ds41_owned_files(const fs::path& dir,
       const auto j = nlohmann::json::parse(raw);
       auto walk = [&](const nlohmann::json& node, bool in_file_ref, auto&& self) -> void {
         if (node.is_string()) {
-          if (in_file_ref) mark_if_present(node.get<std::string>());
+          if (in_file_ref) mark_if_present(node.get<std::string>(), /*track_manifest_ref=*/true);
         } else if (node.is_array()) {
           for (const auto& el : node) self(el, in_file_ref, self);
         } else if (node.is_object()) {
@@ -781,7 +802,7 @@ std::vector<fs::path> collect_ds41_owned_files(const fs::path& dir,
             if (kl == "weight_map" && v.is_object()) {
               for (const auto& [wk, wv] : v.items()) {
                 (void)wk;
-                if (wv.is_string()) mark_if_present(wv.get<std::string>());
+                if (wv.is_string()) mark_if_present(wv.get<std::string>(), /*track_manifest_ref=*/true);
               }
             } else if (key_is_ref) {
               self(v, true, self);
@@ -801,20 +822,25 @@ std::vector<fs::path> collect_ds41_owned_files(const fs::path& dir,
   const bool has_any_cfg = fs::is_regular_file(dir / "config.json", ec);
   const bool has_raw_st = fs::is_regular_file(dir / "model.safetensors.index.json", ec) ||
                           fs::is_regular_file(dir / "model.safetensors", ec);
-  // P0-1: Claim unreferenced RawSafetensors ONLY when a structurally verified DS41 `config.json` is present
-  // (explicit manifest shard references are already collected by `extract_ds41_manifest_file_refs`).
+  const bool has_any_manifest = fs::is_regular_file(dir / "manifest.json", ec);
+  const bool has_verified_manifest = is_verified_ds41_manifest_file(dir / "manifest.json");
+  // P0-1: Claim unreferenced RawSafetensors ONLY when a structurally verified DS41 `config.json` is present,
+  // and claim `manifest.json` ONLY when `manifest.json` ITSELF structurally verifies as DS41 (never because
+  // sibling `ds41_manifest.json` exists!).
   const bool ds41_owns_safetensors = has_ds_cfg;
   if (fs::is_regular_file(dir / "ds41_manifest.json", ec)) {
     owned.insert("ds41_manifest.json");
     extract_ds41_manifest_file_refs(dir / "ds41_manifest.json");
   }
-  if (dir_has_ds41_manifest_json(dir) && fs::is_regular_file(dir / "manifest.json", ec)) {
+  if (has_verified_manifest) {
     owned.insert("manifest.json");
     extract_ds41_manifest_file_refs(dir / "manifest.json");
   }
 
   // RawSafetensors index: own ONLY shards explicitly listed in `weight_map`, NEVER arbitrary `.safetensors`!
+  bool has_ds41_st_core = false;
   if (ds41_owns_safetensors && fs::is_regular_file(dir / "model.safetensors.index.json", ec)) {
+    has_ds41_st_core = true;
     owned.insert("model.safetensors.index.json");
     const std::string raw = read_small_text_prefix(dir / "model.safetensors.index.json", 16 * 1024 * 1024);
     try {
@@ -828,40 +854,114 @@ std::vector<fs::path> collect_ds41_owned_files(const fs::path& dir,
     } catch (const std::exception&) {
     }
   } else if (ds41_owns_safetensors && fs::is_regular_file(dir / "model.safetensors", ec)) {
+    has_ds41_st_core = true;
     owned.insert("model.safetensors");
   }
 
-  // Exclusive VXDS binary shards + verified deepseek_v41 GGUFs (never unreferenced unrelated `.gguf` like `qwen.gguf`).
-  std::set<std::string> verified_core_stems;
-  auto record_core_stem = [&](const std::string& fn) {
-    const SplitShardInfo si = parse_split_gguf_name(fn);
-    std::string stem = si.is_split ? to_lower_ascii(si.base_stem)
-                                   : to_lower_ascii(vx::platform::path_to_utf8(fs::path(vx::platform::utf8_path(fn)).stem()));
-    if (stem.size() >= 4 && stem != "core" && stem != "model") {
-      verified_core_stems.insert(std::move(stem));
-    }
+  // Exclusive VXDS binary shards + verified deepseek_v41 GGUFs + independent split-GGUF group audit (P1-1 & P1-2).
+  struct SplitAuditGroup {
+    std::string stem;
+    int total = 0;
+    std::map<int, std::string> shards_by_idx;
+    std::vector<std::string> all_filenames;
+    bool inconsistent = false;
+    bool has_ds41_arch = false;
+    bool has_non_ds41_arch = false;
+    bool manifest_referenced = false;
   };
+  std::map<std::pair<std::string, int>, SplitAuditGroup> split_audit;
+  std::set<std::pair<std::string, int>> manifest_split_keys;
+  for (const auto& mref : manifest_direct_refs) {
+    const SplitShardInfo msi = parse_split_gguf_name(mref);
+    if (msi.is_split) manifest_split_keys.insert({msi.base_stem, msi.shard_total});
+  }
+
+  bool has_vxds_core = false;
   bool has_any_ds41_gguf = false;
+  std::set<std::string> ds41_gguf_candidates;
   for (const auto& fn : dir_files_exact) {
     const std::string lo = to_lower_ascii(fn);
     if (ends_with_ci(lo, ".vxds") || ends_with_ci(lo, ".vxengram") || ends_with_ci(lo, ".vxvis")) {
       owned.insert(fn);
-      if (ends_with_ci(lo, ".vxds") && lo.find("dspark") == std::string::npos) record_core_stem(fn);
+      if (ends_with_ci(lo, ".vxds") && lo.find("dspark") == std::string::npos) has_vxds_core = true;
     } else if (ends_with_ci(lo, ".gguf")) {
+      if (is_vision_filename(fn) || is_drafter_filename(fn) || is_ds41_aux_gguf_filename(fn)) continue;
       const fs::path fp = dir / vx::platform::utf8_path(fn);
-      if (is_ds41_core_gguf_file(fp)) {
+      if (is_lora_filename_or_header(fp, fn)) continue;
+      const std::string arch = peek_gguf_kv_string(fp, "general.architecture");
+      const bool is_ds41_arch = (arch.rfind("deepseek_v41", 0) == 0);
+      if (is_ds41_arch) {
         has_any_ds41_gguf = true;
         owned.insert(fn);
-        record_core_stem(fn);
+        ds41_gguf_candidates.insert(fn);
+      }
+      const SplitShardInfo sp = parse_split_gguf_name(fn);
+      if (sp.is_split) {
+        const auto key = std::make_pair(sp.base_stem, sp.shard_total);
+        auto& g = split_audit[key];
+        g.stem = sp.base_stem;
+        g.total = sp.shard_total;
+        g.all_filenames.push_back(fn);
+        if (manifest_split_keys.count(key)) g.manifest_referenced = true;
+        if (is_ds41_arch) g.has_ds41_arch = true;
+        else if (!arch.empty()) g.has_non_ds41_arch = true;
+        if (sp.shard_idx < 1 || sp.shard_idx > sp.shard_total || sp.shard_total < 1) {
+          g.inconsistent = true;
+        } else if (!g.shards_by_idx.emplace(sp.shard_idx, fn).second) {
+          g.inconsistent = true;
+        }
       }
     }
   }
 
+  // P1-1 & P1-2: Independently validate DS41 manifest refs AND split-GGUF completeness (including when
+  // shard 1 is missing and remaining shards legitimately omit `general.architecture`!).
+  const bool has_non_gguf_ds41_core = has_vxds_core || has_ds41_st_core;
+  std::string invalid_reason;
+  for (const auto& [key, g] : split_audit) {
+    (void)key;
+    const bool all_arch_empty = (!g.has_ds41_arch && !g.has_non_ds41_arch);
+    const bool is_ds41_group =
+        g.has_ds41_arch || g.manifest_referenced || (all_arch_empty && !has_non_gguf_ds41_core);
+    if (!is_ds41_group) continue;
+    for (const auto& sfn : g.all_filenames) ds41_gguf_candidates.insert(sfn);
+    if (g.inconsistent || static_cast<int>(g.shards_by_idx.size()) != g.total ||
+        g.shards_by_idx.empty() || g.shards_by_idx.begin()->first != 1 ||
+        g.shards_by_idx.rbegin()->first != g.total) {
+      int missing_idx = 1;
+      for (int idx = 1; idx <= g.total; ++idx) {
+        if (!g.shards_by_idx.count(idx)) {
+          missing_idx = idx;
+          break;
+        }
+      }
+      if (invalid_reason.empty()) {
+        invalid_reason = "incomplete DS41 split GGUF set '" + g.stem + "': missing or duplicate shard " +
+                         std::to_string(missing_idx) + " of " + std::to_string(g.total);
+      }
+    }
+  }
+  if (invalid_reason.empty() && !missing_manifest_refs.empty()) {
+    invalid_reason = "DS41 manifest references missing file '" + missing_manifest_refs.front() + "'";
+  }
+
+  auto build_invalid = [&](std::string reason) -> Ds41DirEval {
+    ev.status = Ds41CheckStatus::Invalid;
+    ev.error = std::move(reason);
+    ev.claimed_filenames = owned;
+    for (const auto& fn : ds41_gguf_candidates) ev.claimed_filenames.insert(fn);
+    return ev;
+  };
+  if (!invalid_reason.empty()) {
+    return build_invalid(std::move(invalid_reason));
+  }
+
   std::set<std::string> vtq_core_files;
 #if defined(CX_ENABLE_DS41)
-  // P1-1 + P0-2: First validate core resolution (`core_only`) so verified `SourceFormat::VtqGguf` split sets
-  // (where shard 2..N legitimately omit `general.architecture`) have ALL `rp.core_paths` collected, AND
-  // incomplete/ambiguous DS41 GGUF split sets fail loudly BEFORE deletion!
+  // P1-1, P1-2, P0-2: Validate core resolution (`core_only`) so verified `SourceFormat::VtqGguf` split sets
+  // (where shard 2..N omit `general.architecture`) have ALL `rp.core_paths` collected, AND any resolver
+  // rejection (split.count/split.no mismatch, ambiguity, missing shard) returns `Invalid` with all
+  // `ds41_gguf_candidates` excluded from generic GGUF fallback!
   {
     vx::ds41::ResolvedDs41Paths rp_core;
     std::string core_err;
@@ -869,9 +969,8 @@ std::vector<fs::path> collect_ds41_owned_files(const fs::path& dir,
                                                  /*discover_vision=*/false};
     const bool core_ok = vx::ds41::resolve_deepseek_v41_paths(dir, &rp_core, &core_err, core_only);
     if (!core_ok) {
-      if (has_any_ds41_gguf) {
-        if (resolve_err_out) *resolve_err_out = core_err.empty() ? "incomplete or ambiguous DS41 split GGUF set" : core_err;
-        return {};
+      if (has_any_ds41_gguf || !ds41_gguf_candidates.empty()) {
+        return build_invalid(core_err.empty() ? "incomplete or ambiguous DS41 split GGUF set" : core_err);
       }
     } else if (rp_core.format == vx::ds41::SourceFormat::VtqGguf) {
       const fs::path ndir = strip_trailing_separators(dir);
@@ -883,39 +982,16 @@ std::vector<fs::path> collect_ds41_owned_files(const fs::path& dir,
         const std::string fn = vx::platform::path_to_utf8(cp.filename());
         mark_if_present(fn);
         vtq_core_files.insert(fn);
-        record_core_stem(fn);
       }
     }
 
-    // Separately inspect resolved auxiliary sidecars for non-RawSafetensors checkpoints (P0-2: NEVER accept
-    // generic `"deepseek"` substring like `mmproj-DeepSeek-VL2-F16.gguf` — require DS41-specific architecture,
-    // explicit DS41/DSpark tag, or verified core-stem match!).
+    // P0-2: For resolver-selected auxiliary sidecar `.gguf` files (not already referenced by a verified
+    // DS41 manifest), require explicit DS41-specific GGUF metadata `general.architecture` ONLY — NEVER
+    // filename substring or core-stem matching (protects e.g. `mmproj-DeepSeek-OCR-F16.gguf` & VL2)!
     vx::ds41::ResolvedDs41Paths rp_aux;
     const vx::ds41::ResolveDs41Options ropts{/*discover_dspark=*/true, /*discover_engram=*/true, /*discover_vision=*/true};
     if (vx::ds41::resolve_deepseek_v41_paths(dir, &rp_aux, nullptr, ropts) &&
         rp_aux.format != vx::ds41::SourceFormat::RawSafetensors) {
-      auto has_foreign_family_tag = [](std::string_view s) {
-        return s.find("qwen") != std::string_view::npos || s.find("gemma") != std::string_view::npos ||
-               s.find("mistral") != std::string_view::npos || s.find("llama") != std::string_view::npos ||
-               s.find("pixtral") != std::string_view::npos || s.find("minicpm") != std::string_view::npos ||
-               s.find("internvl") != std::string_view::npos || s.find("llava") != std::string_view::npos ||
-               s.find("smolvlm") != std::string_view::npos ||
-               s.find("deepseek-vl") != std::string_view::npos || s.find("deepseek_vl") != std::string_view::npos ||
-               s.find("deepseekvl") != std::string_view::npos ||
-               s.find("deepseek-v3") != std::string_view::npos || s.find("deepseek_v3") != std::string_view::npos ||
-               s.find("deepseekv3") != std::string_view::npos ||
-               s.find("deepseek-v2") != std::string_view::npos || s.find("deepseek_v2") != std::string_view::npos ||
-               s.find("deepseek-r1") != std::string_view::npos || s.find("deepseek_r1") != std::string_view::npos;
-      };
-      auto matches_verified_core_stem = [&](const std::string& lo_fn) {
-        for (const auto& cs : verified_core_stems) {
-          if (lo_fn.starts_with(cs + "-") || lo_fn.starts_with(cs + "_") ||
-              lo_fn.find("-" + cs) != std::string::npos || lo_fn.find("_" + cs) != std::string::npos) {
-            return true;
-          }
-        }
-        return false;
-      };
       auto maybe_claim_resolved_sidecar = [&](const fs::path& cand) {
         if (cand.empty()) return;
         std::error_code rec;
@@ -926,22 +1002,10 @@ std::vector<fs::path> collect_ds41_owned_files(const fs::path& dir,
         const std::string fn = vx::platform::path_to_utf8(cand.filename());
         const std::string lo = to_lower_ascii(fn);
         if (ends_with_ci(lo, ".gguf")) {
-          if (has_foreign_family_tag(lo)) return;
           const std::string arch = peek_gguf_kv_string(cand, "general.architecture");
-          const std::string proj = peek_gguf_kv_string(cand, "clip.projector_type");
-          const std::string gname = peek_gguf_kv_string(cand, "general.name");
-          if (has_foreign_family_tag(arch) || has_foreign_family_tag(proj) || has_foreign_family_tag(gname)) {
-            return;
-          }
           const bool ds41_arch = (arch.rfind("deepseek_v41", 0) == 0 || arch.rfind("deepseek_v4", 0) == 0 ||
                                   arch.rfind("ds41", 0) == 0 || arch.rfind("dspark", 0) == 0);
-          const bool ds41_name = (lo.find("ds41") != std::string::npos ||
-                                  lo.find("deepseek_v41") != std::string::npos ||
-                                  lo.find("deepseek-v4.1") != std::string::npos ||
-                                  lo.find("deepseek_v4_1") != std::string::npos ||
-                                  lo.find("dspark") != std::string::npos);
-          const bool core_match = matches_verified_core_stem(lo);
-          if (!ds41_arch && !ds41_name && !core_match) return;
+          if (!ds41_arch) return;
         } else if (!ends_with_ci(lo, ".vxds") && !ends_with_ci(lo, ".vxengram") && !ends_with_ci(lo, ".vxvis")) {
           return;
         }
@@ -952,11 +1016,18 @@ std::vector<fs::path> collect_ds41_owned_files(const fs::path& dir,
       maybe_claim_resolved_sidecar(rp_aux.vision_path);
     }
   }
+#else
+  (void)has_any_ds41_gguf;
+  for (const auto& sfn : ds41_gguf_candidates) {
+    mark_if_present(sfn);
+    vtq_core_files.insert(sfn);
+  }
 #endif
 
   const bool mixed_models = dir_has_non_ds41_models(dir, enforce_canon_root, &vtq_core_files) ||
                             (has_any_cfg && !has_ds_cfg) ||
-                            (has_raw_st && !has_ds_cfg);
+                            (has_raw_st && !has_ds_cfg) ||
+                            (has_any_manifest && !has_verified_manifest);
 
   if (has_ds_cfg) owned.insert("config.json");
   if (!mixed_models) {
@@ -976,17 +1047,22 @@ std::vector<fs::path> collect_ds41_owned_files(const fs::path& dir,
   }
   for (const auto& r : rev_add) owned.insert(r);
 
+  ev.claimed_filenames = owned;
   for (const auto& fn : owned) {
     const fs::path ep = dir / vx::platform::utf8_path(fn);
     if (enforce_canon_root) {
       if (is_symlink_or_reparse_point(ep) || !is_strictly_inside_canonical_root(ep, *enforce_canon_root)) {
-        if (security_violation) *security_violation = true;
-        return {};
+        ev.status = Ds41CheckStatus::Invalid;
+        ev.security_violation = true;
+        ev.owned_files.clear();
+        ev.error = "refusing to delete symlink/junction or path outside cache directory";
+        return ev;
       }
     }
-    result.push_back(ep);
+    ev.owned_files.push_back(ep);
   }
-  return result;
+  ev.status = Ds41CheckStatus::Valid;
+  return ev;
 }
 
 bool is_ds41_bundle_dir(const fs::path& dir) {
@@ -1080,17 +1156,19 @@ std::vector<ScannedServeEntry> scan_runnable_entries_in_dir(const fs::path& dir,
   std::error_code ec;
   if (dir.empty() || !fs::is_directory(dir, ec)) return out;
 
-  // P1-16 + P1-8: Detect directory-level DeepSeek-V4.1 checkpoints (`manifest.json` + `.vxds`, `ds41_manifest.json`,
-  // DS41 `config.json` + safetensors, or `.vxds` core shards). If unrelated non-DS41 `.gguf`/`.fitq` models also
-  // coexist in the same directory, emit the DS41 bundle AND continue scanning the unrelated models instead of hiding them!
+  // P1-16 + P1-8 + P1-2: Tri-state DS41 evaluation (`NotDs41` / `Valid` / `Invalid`).
+  // Even when `Invalid` (e.g. mismatched split.count/split.no or missing shard 1), `ds_eval.claimed_filenames`
+  // excludes all associated DS41 shards from fallback generic GGUF discovery so they cannot be re-registered!
   std::set<std::string> ds41_claimed_files;
-  if (has_ds41_dir_checkpoint(dir)) {
-    const auto owned_ds = collect_ds41_owned_files(dir, enforce_canon_root);
+  const Ds41DirEval ds_eval = evaluate_ds41_dir(dir, enforce_canon_root);
+  if (ds_eval.status != Ds41CheckStatus::NotDs41) {
+    ds41_claimed_files = ds_eval.claimed_filenames;
     uint64_t sum = 0;
-    for (const auto& fp : owned_ds) {
-      ds41_claimed_files.insert(vx::platform::path_to_utf8(fp.filename()));
-      const auto sz = fs::file_size(fp, ec);
-      if (!ec) sum += sz;
+    if (ds_eval.status == Ds41CheckStatus::Valid) {
+      for (const auto& fp : ds_eval.owned_files) {
+        const auto sz = fs::file_size(fp, ec);
+        if (!ec) sum += sz;
+      }
     }
     ScannedServeEntry ds;
     ds.path = strip_trailing_separators(dir);
@@ -1932,25 +2010,22 @@ bool remove_cached_serve_model(std::string_view query,
       }
     };
     if (target->is_ds41_dir) {
-      // P0-2 + P0-3 + P1-1: Collect strictly manifest/index/verified owned files (including all verified
-      // `SourceFormat::VtqGguf` split shards) and refuse BEFORE deletion if split set is incomplete/ambiguous!
-      bool sec_viol = false;
-      std::string resolve_err;
-      const auto owned_files = collect_ds41_owned_files(target->model_path, &root, &sec_viol, &resolve_err);
-      if (sec_viol) {
+      // P0-1..P0-3 + P1-1 + P1-2: Unified tri-state DS41 evaluation — refuse BEFORE deleting if invalid/incomplete!
+      const Ds41DirEval ds_eval = evaluate_ds41_dir(target->model_path, &root);
+      if (ds_eval.security_violation) {
         err_out = "refusing to delete symlink/junction or path outside cache directory";
         return false;
       }
-      if (!resolve_err.empty()) {
-        err_out = "refusing to delete incomplete or ambiguous DS41 bundle '" + target_entry->final_id + "': " + resolve_err;
+      if (ds_eval.status == Ds41CheckStatus::Invalid) {
+        err_out = "refusing to delete incomplete or ambiguous DS41 bundle '" + target_entry->final_id + "': " + ds_eval.error;
         return false;
       }
-      if (owned_files.empty()) {
+      if (ds_eval.owned_files.empty()) {
         err_out = "no deletable DS41 bundle files found in '" + target_entry->final_id + "'";
         return false;
       }
       if (!detail::transactional_delete_files_in_root(
-              owned_files, target->model_path, root, target_entry->final_id, err_out)) {
+              ds_eval.owned_files, target->model_path, root, target_entry->final_id, err_out)) {
         return false;
       }
       prune_empty_ancestors(target->model_path);
