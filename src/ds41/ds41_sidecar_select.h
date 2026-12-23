@@ -681,7 +681,7 @@ inline ManifestCheckStatus stream_oversized_manifest_for_ds41(std::ifstream& in,
     return any;
   };
 
-  if (!refill()) return ManifestCheckStatus::NotDs41;
+  if (!refill()) return ManifestCheckStatus::CorruptDs41;
   if (blen >= 3 &&
       static_cast<unsigned char>(buf[0]) == 0xEF &&
       static_cast<unsigned char>(buf[1]) == 0xBB &&
@@ -691,9 +691,15 @@ inline ManifestCheckStatus stream_oversized_manifest_for_ds41(std::ifstream& in,
 
   skip_ws();
   char c = '\0';
-  if (!next_ch(c) || c != '{') return hit_cap ? ManifestCheckStatus::CorruptDs41 : ManifestCheckStatus::NotDs41;
+  if (!next_ch(c) || c != '{') return ManifestCheckStatus::CorruptDs41;
   skip_ws();
-  if (peek_ch(c) && c == '}') return ManifestCheckStatus::NotDs41;
+  if (peek_ch(c) && c == '}') {
+    (void)next_ch(c);
+    skip_ws();
+    return (!peek_ch(c) && !hit_cap && !in.bad())
+        ? ManifestCheckStatus::NotDs41
+        : ManifestCheckStatus::CorruptDs41;
+  }
 
   while (true) {
     std::string key;
@@ -728,11 +734,17 @@ inline ManifestCheckStatus stream_oversized_manifest_for_ds41(std::ifstream& in,
       continue;
     }
     if (peek_ch(c) && c == '}') {
-      return ManifestCheckStatus::NotDs41;
+      (void)next_ch(c);
+      skip_ws();
+      // P0-4 (R21): Return `NotDs41` ONLY when the entire oversized JSON root object closed cleanly
+      // with trailing whitespace-only EOF, zero parse errors, zero I/O errors, and within scan cap!
+      return (!peek_ch(c) && !hit_cap && !in.bad())
+          ? ManifestCheckStatus::NotDs41
+          : ManifestCheckStatus::CorruptDs41;
     }
     break;
   }
-  return hit_cap ? ManifestCheckStatus::CorruptDs41 : ManifestCheckStatus::NotDs41;
+  return ManifestCheckStatus::CorruptDs41;
 }
 
 }  // namespace detail
