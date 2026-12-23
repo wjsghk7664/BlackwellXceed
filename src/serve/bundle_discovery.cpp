@@ -86,11 +86,6 @@ bool ends_with_ci(std::string_view s, std::string_view suf) {
   return to_lower_ascii(s.substr(s.size() - suf.size())) == to_lower_ascii(suf);
 }
 
-bool contains_ci(std::string_view haystack, std::string_view needle) {
-  if (needle.empty()) return true;
-  return to_lower_ascii(haystack).find(to_lower_ascii(needle)) != std::string::npos;
-}
-
 // Strip ONLY trailing empty filename components from trailing `/` or `\` while preserving
 // filesystem roots (`/` or `C:\`) — NEVER collapses `..` lexically before OS symlink resolution!
 fs::path strip_trailing_separators(const fs::path& p) {
@@ -1307,18 +1302,18 @@ bool dir_has_non_ds41_models(const fs::path& dir,
 enum class Ds41CheckStatus { NotDs41, Valid, DirAmbiguous, Invalid };
 
 struct BlockedSplitMeta {
-  std::string base_stem;
-  std::string primary_stem;
-  std::vector<std::string> shard_stems;
-  std::string reason;
-  fs::path actual_dir;  // P0-2 (R13): Actual target directory for relative manifest subpath refs (empty => `dir`)
+  std::string base_stem{};
+  std::string primary_stem{};
+  std::vector<std::string> shard_stems{};
+  std::string reason{};
+  fs::path actual_dir{};  // P0-2 (R13) + P1-1 (R14): Explicit default initializer for Clang -Wmissing-field-initializers!
 };
 
 struct BlockedSingleMeta {
-  std::string filename;
-  std::string stem;
-  std::string reason;
-  fs::path actual_dir;  // P0-2 (R13): Actual target directory for relative manifest subpath refs (empty => `dir`)
+  std::string filename{};
+  std::string stem{};
+  std::string reason{};
+  fs::path actual_dir{};  // P0-2 (R13) + P1-1 (R14): Explicit default initializer for Clang -Wmissing-field-initializers!
 };
 
 struct Ds41DirEval {
@@ -1333,7 +1328,9 @@ struct Ds41DirEval {
   std::string error;
 };
 
-Ds41DirEval evaluate_ds41_dir(const fs::path& dir, const fs::path* enforce_canon_root = nullptr) {
+Ds41DirEval evaluate_ds41_dir(const fs::path& dir,
+                              const fs::path* enforce_canon_root = nullptr,
+                              const fs::path* extra_ref_root = nullptr) {
   Ds41DirEval ev;
   std::error_code ec;
   if (!fs::is_directory(dir, ec) || !has_ds41_dir_checkpoint(dir)) return ev;
@@ -1523,8 +1520,12 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir, const fs::path* enforce_canon
           const fs::path canon_sp = fs::canonical(sp, cec);
           const fs::path& ref_root = (enforce_canon_root && !enforce_canon_root->empty()) ? *enforce_canon_root : canon_dir;
           std::error_code rfec;
-          if (!cec && !canon_sp.empty() && fs::is_regular_file(canon_sp, rfec) && !rfec &&
-              is_canonical_within_root(canon_sp, ref_root, /*allow_equal=*/false)) {
+          const bool in_ref =
+              !cec && !canon_sp.empty() && fs::is_regular_file(canon_sp, rfec) && !rfec &&
+              (is_canonical_within_root(canon_sp, ref_root, /*allow_equal=*/false) ||
+               (extra_ref_root && !extra_ref_root->empty() &&
+                is_canonical_within_root(canon_sp, *extra_ref_root, /*allow_equal=*/false)));
+          if (in_ref) {
             st_referenced_files.insert(canon_sp);
           }
         }
@@ -1596,9 +1597,14 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir, const fs::path* enforce_canon
 
   for (const auto& fn : dir_files_exact) {
     const std::string lo = to_lower_ascii(fn);
-    if (ends_with_ci(lo, ".vxds") || ends_with_ci(lo, ".vxengram") || ends_with_ci(lo, ".vxvis")) {
+    if (ends_with_ci(lo, ".vxds") && lo.find("dspark") == std::string::npos) {
+      // Non-DSpark `.vxds` shards are DS41 core checkpoint files.
       owned.insert(fn);
-      if (ends_with_ci(lo, ".vxds") && lo.find("dspark") == std::string::npos) has_vxds_core = true;
+      has_vxds_core = true;
+    } else if (ends_with_ci(lo, ".vxds") || ends_with_ci(lo, ".vxengram") || ends_with_ci(lo, ".vxvis")) {
+      // P0-4 (R14): Auxiliary VXDS sidecars (`.vxengram`, `.vxvis`, DSpark `.vxds`) are NEVER blindly
+      // added to `owned` here! They enter `owned` ONLY via verified manifest attribution OR confirmed
+      // unambiguous selection by `resolve_aux_roles_independent(..., CoreFormatKind::Vxds)` below!
     } else if (ends_with_ci(lo, ".gguf")) {
       if (is_vision_filename(fn) || is_drafter_filename(fn) || is_ds41_aux_gguf_filename(fn)) continue;
       const fs::path fp = dir / vx::platform::utf8_path(fn);
@@ -1646,7 +1652,7 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir, const fs::path* enforce_canon
                           " but filename does not match <stem>-NNNNN-of-MMMMM.gguf"));
             // P0-3 (R10) + P1-4 (R11): Record corrupted single GGUF so `core`/`core.gguf`/`ds/core` stay reserved!
             ev.corrupted_singles.push_back(BlockedSingleMeta{
-                fn, vx::platform::path_to_utf8(vx::platform::utf8_path(fn).stem()), serr});
+                fn, vx::platform::path_to_utf8(vx::platform::utf8_path(fn).stem()), serr, fs::path{}});
             if (invalid_reason.empty()) invalid_reason = serr;
           } else if (is_ds41_arch) {
             healthy_ds41_gguf_files.insert(fn);
@@ -1747,11 +1753,12 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir, const fs::path* enforce_canon
     return ev;
   }
 
-  // P1-1: Distinguish directory-level GGUF ambiguity (e.g. `manifest.json` + healthy DS41 `core.gguf` +
-  // unrelated `qwen.gguf`, with no VXDS/RawSafetensors core) from shard corruption!
-  // Both `CX_ENABLE_DS41=ON` and `OFF` return `DirAmbiguous` with empty `corrupted_filenames` so healthy
-  // `ds/core` and `ds/qwen` BOTH remain individually discoverable while directory-level `vx rm ds` is blocked!
-  if (!has_non_gguf_ds41_core && has_any_ds41_gguf && distinct_gguf_model_stems > 1) {
+  // P1-1 + P0-5 (R14): Mirror `vxds_format.cpp:725-762` 1:1 in BOTH `CX_ENABLE_DS41=ON` and `OFF` builds!
+  // Whenever ANY DS41 GGUF exists alongside another distinct GGUF stem (`distinct_gguf_model_stems > 1`),
+  // directory-level resolution is ALWAYS `DirAmbiguous` (EVEN if `.vxds` or SafeTensors coexists!) so every
+  // healthy individual GGUF (like `Models/A` and `Models/B`) remains independently discoverable and resolves
+  // its own per-core auxiliary references! (Co-located non-DS41 GGUFs with `.vxds` still have `has_any_ds41_gguf == false`.)
+  if (has_any_ds41_gguf && distinct_gguf_model_stems > 1) {
     ev.status = Ds41CheckStatus::DirAmbiguous;
     ev.error = "ambiguous GGUF directory '" + vx::platform::path_to_utf8(dir) + "': found " +
                std::to_string(distinct_gguf_model_stems) +
@@ -1790,7 +1797,7 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir, const fs::path* enforce_canon
             const SplitShardInfo ssi = parse_split_gguf_name(fn);
             if (!ssi.is_split) {
               ev.corrupted_singles.push_back(BlockedSingleMeta{
-                  fn, vx::platform::path_to_utf8(vx::platform::utf8_path(fn).stem()), ev.error});
+                  fn, vx::platform::path_to_utf8(vx::platform::utf8_path(fn).stem()), ev.error, fs::path{}});
             }
           }
         }
@@ -1823,32 +1830,20 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir, const fs::path* enforce_canon
   }
 #endif
 
-  // P0-4 + P0-5 + P0-6 + P1-2 (R13): Single unified per-core, per-role independent DS41 auxiliary sidecar
-  // resolver shared by `vxds_format.cpp` AND `bundle_discovery.cpp` across BOTH `CX_ENABLE_DS41=ON` and `OFF`!
+  // P0-4 + P0-5 + P0-6 + P1-2 (R13) + P0-4 + P0-5 (R14): Single unified per-core, per-role independent DS41
+  // auxiliary sidecar resolver shared by `vxds_format.cpp` AND `bundle_discovery.cpp` across BOTH `ON` and `OFF`!
+  // - Groups ONLY shards belonging to the same split model into one `core_paths` vector and resolves each
+  //   distinct core independently!
   // - Resolves DSpark, Engram, and Vision independently so optional Vision ambiguity NEVER drops a valid Engram ref!
-  // - Matches exact core format (`VtqGguf` vs `Vxds`), so a `.vxds` bundle NEVER claims unrelated `.gguf` sidecars!
-  // - Records resolved + ambiguous refs in `ev.referenced_files`, while claiming ONLY verified unambiguous same-dir
-  //   sidecars into deletion ownership `owned`!
+  // - Matches exact core format (`VtqGguf` vs `Vxds`), claiming ONLY verified unambiguous same-dir sidecars
+  //   (including `.vxengram`, `.vxvis`, DSpark `.vxds`, and DS41-arch aux `.gguf`) into deletion ownership `owned`!
   {
-    std::vector<fs::path> active_core_paths;
-    auto active_fmt = vx::ds41::sidecar::CoreFormatKind::VtqGguf;
-    if (!vtq_core_files.empty()) {
-      active_fmt = vx::ds41::sidecar::CoreFormatKind::VtqGguf;
-      for (const auto& fn : vtq_core_files) active_core_paths.push_back(dir / vx::platform::utf8_path(fn));
-      std::sort(active_core_paths.begin(), active_core_paths.end());
-    } else if (has_vxds_core && !has_ds41_st_core) {
-      active_fmt = vx::ds41::sidecar::CoreFormatKind::Vxds;
-      for (const auto& fn : dir_files_exact) {
-        const std::string lo = to_lower_ascii(fn);
-        if (ends_with_ci(lo, ".vxds") && lo.find("dspark") == std::string::npos) {
-          active_core_paths.push_back(dir / vx::platform::utf8_path(fn));
-        }
-      }
-      std::sort(active_core_paths.begin(), active_core_paths.end());
-    }
-    if (!active_core_paths.empty()) {
-      const auto aux = vx::ds41::sidecar::resolve_aux_roles_independent(dir, active_core_paths, active_fmt);
-      const fs::path ndir = strip_trailing_separators(dir);
+    const fs::path ndir = strip_trailing_separators(dir);
+    auto run_aux_for_core = [&](const std::vector<fs::path>& core_paths,
+                                vx::ds41::sidecar::CoreFormatKind core_fmt,
+                                bool allow_claim_owned_for_core) {
+      if (core_paths.empty()) return;
+      const auto aux = vx::ds41::sidecar::resolve_aux_roles_independent(dir, core_paths, core_fmt);
       auto record_and_maybe_claim_sidecar = [&](const fs::path& cand, bool allow_claim_owned) {
         if (cand.empty()) return;
         std::error_code rec;
@@ -1860,22 +1855,50 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir, const fs::path* enforce_canon
         const std::string fn = vx::platform::path_to_utf8(cand.filename());
         const std::string lo = to_lower_ascii(fn);
         if (ends_with_ci(lo, ".gguf")) {
-          if (active_fmt != vx::ds41::sidecar::CoreFormatKind::VtqGguf) return;
+          if (core_fmt != vx::ds41::sidecar::CoreFormatKind::VtqGguf) return;
           const std::string arch = peek_gguf_kv_string(cand, "general.architecture");
           const bool ds41_arch = (arch.rfind("deepseek_v41", 0) == 0 || arch.rfind("deepseek_v4", 0) == 0 ||
                                   arch.rfind("ds41", 0) == 0 || arch.rfind("dspark", 0) == 0);
           if (!ds41_arch) return;
-        } else if (!ends_with_ci(lo, ".vxds") && !ends_with_ci(lo, ".vxengram") && !ends_with_ci(lo, ".vxvis")) {
+        } else if (ends_with_ci(lo, ".vxds") || ends_with_ci(lo, ".vxengram") || ends_with_ci(lo, ".vxvis")) {
+          if (core_fmt != vx::ds41::sidecar::CoreFormatKind::Vxds) return;
+        } else {
           return;
         }
         mark_if_present(fn);
       };
-      record_and_maybe_claim_sidecar(aux.dspark_path, /*allow_claim_owned=*/true);
-      record_and_maybe_claim_sidecar(aux.engram_path, /*allow_claim_owned=*/true);
-      record_and_maybe_claim_sidecar(aux.vision_path, /*allow_claim_owned=*/true);
+      record_and_maybe_claim_sidecar(aux.dspark_path, allow_claim_owned_for_core);
+      record_and_maybe_claim_sidecar(aux.engram_path, allow_claim_owned_for_core);
+      record_and_maybe_claim_sidecar(aux.vision_path, allow_claim_owned_for_core);
       for (const auto& amb : aux.ambiguous_refs) {
         record_and_maybe_claim_sidecar(amb, /*allow_claim_owned=*/false);
       }
+    };
+
+    if (!vtq_core_files.empty()) {
+      std::map<std::string, std::vector<fs::path>> vtq_core_groups;
+      for (const auto& fn : vtq_core_files) {
+        const SplitShardInfo ssi = parse_split_gguf_name(fn);
+        const std::string gkey = ssi.is_split
+            ? ("split:" + to_lower_ascii(ssi.base_stem) + ":" + std::to_string(ssi.shard_total))
+            : ("single:" + to_lower_ascii(fn));
+        vtq_core_groups[gkey].push_back(dir / vx::platform::utf8_path(fn));
+      }
+      for (auto& [gk, paths] : vtq_core_groups) {
+        (void)gk;
+        std::sort(paths.begin(), paths.end());
+        run_aux_for_core(paths, vx::ds41::sidecar::CoreFormatKind::VtqGguf, /*allow_claim_owned_for_core=*/true);
+      }
+    } else if (has_vxds_core && !has_ds41_st_core) {
+      std::vector<fs::path> vxds_core_paths;
+      for (const auto& fn : dir_files_exact) {
+        const std::string lo = to_lower_ascii(fn);
+        if (ends_with_ci(lo, ".vxds") && lo.find("dspark") == std::string::npos) {
+          vxds_core_paths.push_back(dir / vx::platform::utf8_path(fn));
+        }
+      }
+      std::sort(vxds_core_paths.begin(), vxds_core_paths.end());
+      run_aux_for_core(vxds_core_paths, vx::ds41::sidecar::CoreFormatKind::Vxds, /*allow_claim_owned_for_core=*/true);
     }
   }
 
@@ -1934,10 +1957,6 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir, const fs::path* enforce_canon
   }
   ev.status = Ds41CheckStatus::Valid;
   return ev;
-}
-
-bool is_ds41_bundle_dir(const fs::path& dir) {
-  return has_ds41_dir_checkpoint(dir);
 }
 
 std::string infer_quant_tag(std::string_view stem) {
@@ -2018,16 +2037,17 @@ struct ScannedServeEntry {
 };
 
 struct BlockedServeEntry {
-  fs::path dir_path;
-  fs::path manifest_dir_path;             // P0-2 (R13): Owning manifest dir when `dir_path` is a relative subpath!
+  fs::path dir_path{};
+  fs::path manifest_dir_path{};             // P0-2 (R13): Owning manifest dir when `dir_path` is a relative subpath!
   bool is_ds41_dir = false;
   bool is_split = false;
   bool is_single = false;
-  std::string display_name;               // Leaf dir name (DS41), base stem (split), or stem (single)
-  std::string raw_filename;               // Exact filename for corrupted single GGUF (P0-3)
-  std::string primary_stem;               // Shard-1 stem (or synthesized missing shard-1 stem) for split (P0-1)
-  std::vector<std::string> shard_stems;   // All present shard stems for split
-  std::string reason;
+  std::string display_name{};               // Leaf dir name (DS41), base stem (split), or stem (single)
+  std::string raw_filename{};               // Exact filename for corrupted single GGUF (P0-3)
+  std::string primary_stem{};               // Shard-1 stem (or synthesized missing shard-1 stem) for split (P0-1)
+  std::vector<std::string> shard_stems{};   // All present shard stems for split
+  std::vector<fs::path> referenced_files{}; // P0-3 (R14): Root-scoped referenced files from initial DS41 evaluation!
+  std::string reason{};
 };
 
 // Scans a single directory for complete, runnable model entries (and optionally collects rejected/blocked
@@ -2072,6 +2092,7 @@ std::vector<ScannedServeEntry> scan_runnable_entries_in_dir(const fs::path& dir,
       bd.dir_path = strip_trailing_separators(dir);
       bd.is_ds41_dir = true;
       bd.display_name = dir_label_for_model_id(bd.dir_path);
+      bd.referenced_files = ds_eval.referenced_files;
       bd.reason = ds_eval.error;
       blocked_out->push_back(std::move(bd));
       for (const auto& cs : ds_eval.corrupted_splits) {
@@ -2281,7 +2302,12 @@ std::vector<DiscoveredServeBundle> scan_serve_models_dir_impl(const std::filesys
       }
     }
     for (const auto& be : dir_blocked) {
-      if (be.is_single && !be.display_name.empty() && dir_norm_key(be.dir_path) == dkey) {
+      // P0-2 (R14): Count missing/corrupted single entries in BOTH their `actual_dir` AND their
+      // `manifest_dir_path` (e.g. `ds/manifest.json` referencing missing `weights/core.gguf` disambiguates
+      // BOTH `ds/core.fitq` in `ds/` AND `ds/weights/core.fitq` in `ds/weights/`!).
+      if (be.is_single && !be.display_name.empty() &&
+          (dir_norm_key(be.dir_path) == dkey ||
+           (!be.manifest_dir_path.empty() && dir_norm_key(be.manifest_dir_path) == dkey))) {
         single_stem_counts[stem_collision_key(be.display_name)]++;
       }
     }
@@ -2935,7 +2961,7 @@ bool remove_cached_serve_model(std::string_view query,
     add(ue.raw_id, true);
     add(b.display_name, true);
     if (in_subdir) {
-      add(rel_dir + "/" + shard1_stem, true);
+      if (b.shard_count > 1 || stem_unique_in_dir) add(rel_dir + "/" + shard1_stem, true);
       if (stem_unique_in_dir) add(rel_dir + "/" + b.display_name, true);
       if (b.shard_count == 1 && !b.is_ds41_dir) {
         add(rel_dir + "/" + raw_filename, false);
@@ -3078,15 +3104,19 @@ bool remove_cached_serve_model(std::string_view query,
         hit = (rec.canonical_exact.count(q) > 0);
         if (!hit && same_dir_exact && (be.is_split || be.is_single)) {
           const fs::path sd = strip_trailing_separators(vx::platform::utf8_path(same_dir_exact->bundle.source_dir));
-          std::error_code eqec;
-          if (sd == be.dir_path || (fs::equivalent(sd, be.dir_path, eqec) && !eqec)) {
+          auto dir_matches_blocked = [&](const fs::path& bdir) -> bool {
+            if (bdir.empty()) return false;
+            std::error_code eqec;
+            if (sd != bdir && !(fs::equivalent(sd, bdir, eqec) && !eqec)) return false;
             const std::string rel_sd =
-                (be.dir_path == rec.ube->root_dir) ? std::string() : relative_dir_label(be.dir_path, rec.ube->root_dir);
+                (bdir == rec.ube->root_dir) ? std::string() : relative_dir_label(bdir, rec.ube->root_dir);
             const std::string qualified_stem = rel_sd.empty() ? be.display_name : (rel_sd + "/" + be.display_name);
-            if (stem_collision_key(be.display_name) == stem_collision_key(q) ||
-                stem_collision_key(qualified_stem) == stem_collision_key(q)) {
-              hit = true;
-            }
+            return stem_collision_key(be.display_name) == stem_collision_key(q) ||
+                   stem_collision_key(qualified_stem) == stem_collision_key(q);
+          };
+          // P0-2 (R14): Check reservations for BOTH `be.dir_path` (actual subpath dir) AND `be.manifest_dir_path`!
+          if (dir_matches_blocked(be.dir_path) || dir_matches_blocked(be.manifest_dir_path)) {
+            hit = true;
           }
         }
       } else {
@@ -3121,10 +3151,16 @@ bool remove_cached_serve_model(std::string_view query,
       // Note: allow exact root model `m` to match `m.gguf` over subdir `org/m` ONLY when no same-dir split/dup-ext collides,
       // matching P0-2 rule: bare `m` succeeds on exact root match `final_id == "m"` UNLESS a split short-stem collides (`m.gguf` vs `m.gguf-00001-of-00002`)!
       bool split_short_stem_collision = false;
-      for (const auto* ae : alias_exact) {
+#if defined(_WIN32)
+      const auto& split_check_pool = combined_ci;
+#else
+      const auto& split_check_pool = alias_exact;
+#endif
+      for (const auto* ae : split_check_pool) {
         if (ae != final_exact[0] && ae->bundle.shard_count > 1 &&
             stem_collision_key(ae->bundle.display_name) == stem_collision_key(q)) {
           split_short_stem_collision = true;
+          if (std::find(all_m.begin(), all_m.end(), ae) == all_m.end()) all_m.push_back(ae);
           break;
         }
       }
@@ -3143,6 +3179,29 @@ bool remove_cached_serve_model(std::string_view query,
     // P0-1 + P0-2 (R9): Check blocked DS41 dirs AND blocked split groups STRICTLY BEFORE alias or CI fallback!
     if (check_blocked_match(/*canonical_only=*/false, nullptr)) return false;
     if (alias_exact.size() == 1) {
+#if defined(_WIN32)
+      // P0-1 (R14): On Windows, check normalized same-directory stem collisions across live models BEFORE
+      // allowing bare-stem alias selection — e.g. valid `M.gguf` + valid `m.fitq` in the same dir MUST refuse
+      // BOTH `vx rm m` and `vx rm M` as ambiguous (requiring explicit extension IDs `m.fitq` / `M.gguf`)!
+      if (combined_ci.size() > 1) {
+        const fs::path cand_sd = strip_trailing_separators(vx::platform::utf8_path(alias_exact[0]->bundle.source_dir));
+        std::vector<const UnifiedModelEntry*> same_dir_ci;
+        same_dir_ci.push_back(alias_exact[0]);
+        for (const auto* ce : combined_ci) {
+          if (ce == alias_exact[0]) continue;
+          const fs::path ce_sd = strip_trailing_separators(vx::platform::utf8_path(ce->bundle.source_dir));
+          std::error_code eqec;
+          if (ce_sd == cand_sd || (fs::equivalent(ce_sd, cand_sd, eqec) && !eqec)) {
+            same_dir_ci.push_back(ce);
+          }
+        }
+        if (same_dir_ci.size() > 1) {
+          err_out = "ambiguous model ID '" + std::string(query) + "' matches " + format_candidates(same_dir_ci) +
+                    " (different casing); use the exact listed ID or 'hf:org/repo'";
+          return false;
+        }
+      }
+#endif
       if (!alias_exact[0]->is_cache) {
         err_out = "model '" + alias_exact[0]->final_id +
                   "' is in an external directory (not cache); vx rm only removes cached models";
@@ -3222,7 +3281,8 @@ bool remove_cached_serve_model(std::string_view query,
       for (const auto& oe : unified) {
         if (&oe == target_entry) continue;
         if (oe.bundle.is_ds41_dir) {
-          const Ds41DirEval oev = evaluate_ds41_dir(oe.bundle.model_path);
+          // P0-3 (R14): Pass `oe.root_dir` AND cache `root` consistently so in-root sibling symlinks/junctions are NEVER dropped!
+          const Ds41DirEval oev = evaluate_ds41_dir(oe.bundle.model_path, &oe.root_dir, &root);
           for (const auto& ofp : oev.owned_files) record_owner(ofp, oe.final_id);
           for (const auto& rfp : oev.referenced_files) record_owner(rfp, oe.final_id);
         } else if (!oe.bundle.shard_paths.empty()) {
@@ -3242,8 +3302,10 @@ bool remove_cached_serve_model(std::string_view query,
             continue;
           }
         }
-        const Ds41DirEval bev = evaluate_ds41_dir(ube.entry.dir_path);
         const std::string lbl = ube.final_id.empty() ? ube.entry.display_name : ube.final_id;
+        // P0-3 (R14): Retain initial root-scoped `referenced_files` AND pass `&ube.root_dir` + `&root` on re-evaluation!
+        for (const auto& rfp : ube.entry.referenced_files) record_owner(rfp, lbl);
+        const Ds41DirEval bev = evaluate_ds41_dir(ube.entry.dir_path, &ube.root_dir, &root);
         for (const auto& ofp : bev.owned_files) record_owner(ofp, lbl);
         for (const auto& rfp : bev.referenced_files) record_owner(rfp, lbl);
       }
@@ -3309,7 +3371,7 @@ bool remove_cached_serve_model(std::string_view query,
                 record_owner(cur / "model.safetensors", sub_lbl);
               }
               if (has_ds41_dir_checkpoint(cur)) {
-                const Ds41DirEval sev = evaluate_ds41_dir(cur);
+                const Ds41DirEval sev = evaluate_ds41_dir(cur, &root);
                 for (const auto& ofp : sev.owned_files) record_owner(ofp, sub_lbl);
                 for (const auto& rfp : sev.referenced_files) record_owner(rfp, sub_lbl);
               }

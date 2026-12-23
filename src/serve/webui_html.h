@@ -2039,7 +2039,10 @@ async function ensureModelLoaded(modelId){
         }
         if (!c.title) c.title = (text || "Image chat").slice(0, 34);
         const now = Date.now();
-        c.messages.push({ id: uMsgId, role: "user", text, images: imgs, createdAt: now, updatedAt: now });
+        // P1-2 (R14): Commit `parkedSubmit.images` (including any pre-submit FileReader reads that completed
+        // while waiting on the store lock!) so attached images are included in BOTH saved history and API payload!
+        const commitImgs = parkedSubmit.images.slice();
+        c.messages.push({ id: uMsgId, role: "user", text, images: commitImgs, createdAt: now, updatedAt: now });
         touchChat(c);
       });
     }

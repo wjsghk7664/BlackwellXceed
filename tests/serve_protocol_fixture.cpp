@@ -10728,6 +10728,151 @@ void test_v040_usability_suite() {
               "r13-p1-3: UTF-8 BOM Qwen config.json + core.vxds discovered cleanly & rm preserves Qwen files");
         fs::remove_all(r13i, ec);
       }
+
+      // 17a. R14 P0-1: Windows case-different VALID `M.gguf` + VALID `m.fitq` stem collision MUST refuse BOTH `vx rm m` AND `vx rm M`!
+      {
+        const fs::path r14a = fs::temp_directory_path() / "vx_codex_r14_p01_valid_case_gguf_fitq";
+        fs::remove_all(r14a, ec);
+        fs::create_directories(r14a, ec);
+        write_synth_gguf6(r14a / "M.gguf", {{"general.architecture", "qwen35moe"}});
+        std::ofstream(r14a / "m.fitq", std::ios::binary) << "VALID_FITQ_MODEL";
+        const auto l14a = vx::serve::list_cached_serve_models({}, r14a);
+#if defined(_WIN32)
+        const bool has_m_gguf = std::any_of(l14a.begin(), l14a.end(), [](const auto& m) { return m.id == "M.gguf"; });
+        const bool has_m_fitq = std::any_of(l14a.begin(), l14a.end(), [](const auto& m) { return m.id == "m.fitq"; });
+        check(l14a.size() == 2 && has_m_gguf && has_m_fitq,
+              "r14-p0-1: Windows valid M.gguf + valid m.fitq both disambiguated with extensions in vx list");
+        check(!vx::serve::remove_cached_serve_model("m", rid, rerr, r14a) &&
+                  !vx::serve::remove_cached_serve_model("M", rid, rerr, r14a) &&
+                  fs::exists(r14a / "M.gguf", ec) && fs::exists(r14a / "m.fitq", ec),
+              "r14-p0-1: Windows `vx rm m` and `vx rm M` BOTH refused when valid M.gguf + valid m.fitq coexist");
+        check(vx::serve::remove_cached_serve_model("m.fitq", rid, rerr, r14a) &&
+                  rid == "m.fitq" && !fs::exists(r14a / "m.fitq", ec) && fs::exists(r14a / "M.gguf", ec),
+              "r14-p0-1: explicit `vx rm m.fitq` deletes ONLY m.fitq and preserves M.gguf");
+#else
+        check(l14a.size() == 2, "r14-p0-1: POSIX valid M.gguf + valid m.fitq both listed cleanly");
+#endif
+        fs::remove_all(r14a, ec);
+      }
+
+      // 17b. R14 P0-2: Missing manifest subpath `weights/core.gguf` MUST protect BOTH `ds/core` (`ds/core.fitq`)
+      //      AND `ds/weights/core` (`ds/weights/core.fitq`) AND bare `core`!
+      {
+        const fs::path r14b = fs::temp_directory_path() / "vx_codex_r14_p02_manifest_parent_and_child_fitq";
+        fs::remove_all(r14b, ec);
+        const fs::path ds_b = r14b / "ds";
+        fs::create_directories(ds_b / "weights", ec);
+        std::ofstream(ds_b / "manifest.json", std::ios::binary)
+            << R"({"model_type":"deepseek_v41","core":"weights/core.gguf"})";
+        std::ofstream(ds_b / "core.fitq", std::ios::binary) << "VALID_PARENT_FITQ";
+        std::ofstream(ds_b / "weights" / "core.fitq", std::ios::binary) << "VALID_CHILD_FITQ";
+        const auto l14b = vx::serve::list_cached_serve_models({}, r14b);
+        const bool has_par_fitq = std::any_of(l14b.begin(), l14b.end(), [](const auto& m) { return m.id == "ds/core.fitq"; });
+        const bool has_sub_fitq = std::any_of(l14b.begin(), l14b.end(), [](const auto& m) { return m.id == "ds/weights/core.fitq"; });
+        const bool has_bare = std::any_of(l14b.begin(), l14b.end(), [](const auto& m) {
+          return m.id == "ds/core" || m.id == "ds/weights/core";
+        });
+        check(has_par_fitq && has_sub_fitq && !has_bare,
+              "r14-p0-2: missing manifest weights/core.gguf disambiguates BOTH ds/core.fitq and ds/weights/core.fitq");
+        check(!vx::serve::remove_cached_serve_model("ds/core", rid, rerr, r14b) &&
+                  !vx::serve::remove_cached_serve_model("ds/weights/core", rid, rerr, r14b) &&
+                  !vx::serve::remove_cached_serve_model("core", rid, rerr, r14b) &&
+                  fs::exists(ds_b / "core.fitq", ec) &&
+                  fs::exists(ds_b / "weights" / "core.fitq", ec),
+              "r14-p0-2: `vx rm ds/core`, `ds/weights/core`, and `core` ALL refuse preserving both FITQs on disk");
+        check(vx::serve::remove_cached_serve_model("ds/core.fitq", rid, rerr, r14b) &&
+                  rid == "ds/core.fitq" && !fs::exists(ds_b / "core.fitq", ec) &&
+                  fs::exists(ds_b / "weights" / "core.fitq", ec) &&
+                  vx::serve::remove_cached_serve_model("ds/weights/core.fitq", rid, rerr, r14b) &&
+                  rid == "ds/weights/core.fitq" && !fs::exists(ds_b / "weights" / "core.fitq", ec),
+              "r14-p0-2: explicit `ds/core.fitq` and `ds/weights/core.fitq` deletions both succeed cleanly");
+        fs::remove_all(r14b, ec);
+      }
+
+      // 17c. R14 P0-3: Sibling DS41 bundles `A` and `B` in the same cache where `A`'s SafeTensors index uses an
+      //      in-cache symlink/junction to `B`'s real shard -> `vx rm B` MUST refuse and preserve `B/shared.safetensors`!
+      {
+        const fs::path r14c = fs::temp_directory_path() / "vx_codex_r14_p03_sibling_bundle_link";
+        fs::remove_all(r14c, ec);
+        const fs::path cache_c = r14c / "cache";
+        const fs::path dir_a = cache_c / "A";
+        const fs::path dir_b = cache_c / "B";
+        fs::create_directories(dir_a, ec);
+        fs::create_directories(dir_b, ec);
+        std::ofstream(dir_b / "config.json", std::ios::binary) << R"({"model_type":"deepseek_v41","engram_layer_ids":[2]})";
+        std::ofstream(dir_b / "model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"w":"shared.safetensors"}})";
+        write_min_safetensors(dir_b / "shared.safetensors",
+                              R"({"w":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}})", 16);
+        std::ofstream(dir_a / "config.json", std::ios::binary) << R"({"model_type":"deepseek_v41","engram_layer_ids":[2]})";
+        std::ofstream(dir_a / "model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"w":"link_b/shared.safetensors"}})";
+        const fs::path link_b = dir_a / "link_b";
+        bool link_ok = false;
+#if defined(_WIN32)
+        {
+          const std::string cmd = "cmd /C mklink /J \"" + link_b.string() + "\" \"" + dir_b.string() + "\" >NUL 2>&1";
+          link_ok = (std::system(cmd.c_str()) == 0);
+        }
+#else
+        {
+          std::error_code le;
+          fs::create_directory_symlink(dir_b, link_b, le);
+          link_ok = !le;
+        }
+#endif
+        check(link_ok, "r14-p0-3: created sibling directory junction/symlink A/link_b -> B");
+        if (link_ok) {
+          check(!vx::serve::remove_cached_serve_model("B", rid, rerr, cache_c) &&
+                    fs::exists(dir_b / "shared.safetensors", ec) &&
+                    fs::exists(dir_b / "config.json", ec),
+                "r14-p0-3: `vx rm B` refuses when sibling DS41 bundle A references B/shared.safetensors via internal cache link");
+        }
+        fs::remove(link_b, ec);
+        fs::remove_all(r14c, ec);
+      }
+
+      // 17d. R14 P0-4: VXDS bundle `ds/core.vxds` + `ds/core.vxengram` + unrelated `ds/B.vxengram` -> `vx rm ds`
+      //      MUST delete ONLY `core.vxds` + confirmed `core.vxengram` while preserving unrelated `ds/B.vxengram`!
+      {
+        const fs::path r14d = fs::temp_directory_path() / "vx_codex_r14_p04_vxds_sidecar_ownership";
+        fs::remove_all(r14d, ec);
+        const fs::path ds_d = r14d / "ds";
+        fs::create_directories(ds_d, ec);
+        std::ofstream(ds_d / "core.vxds", std::ios::binary) << "VXDS_CORE_PAYLOAD";
+        std::ofstream(ds_d / "core.vxengram", std::ios::binary) << "VXDS_OWNED_ENGRAM";
+        std::ofstream(ds_d / "B.vxengram", std::ios::binary) << "UNRELATED_B_ENGRAM";
+        check(vx::serve::remove_cached_serve_model("ds", rid, rerr, r14d) &&
+                  rid == "ds" &&
+                  !fs::exists(ds_d / "core.vxds", ec) &&
+                  !fs::exists(ds_d / "core.vxengram", ec) &&
+                  fs::exists(ds_d / "B.vxengram", ec),
+              "r14-p0-4: `vx rm ds` deletes core.vxds + resolver-selected core.vxengram and preserves unrelated B.vxengram");
+        fs::remove_all(r14d, ec);
+      }
+
+      // 17e. R14 P0-5: Mixed dir `Models/{A.gguf, A-Engram.gguf, B.gguf, legacy.vxds}` + `DeepSeek-Shared` ->
+      //      `vx rm DeepSeek-Shared` MUST refuse in BOTH `CX_ENABLE_DS41=ON` AND `CX_ENABLE_DS41=OFF`!
+      {
+        const fs::path r14e = fs::temp_directory_path() / "vx_codex_r14_p05_mixed_vxds_gguf_engram";
+        fs::remove_all(r14e, ec);
+        const fs::path mod_e = r14e / "Models";
+        const fs::path sh_e = r14e / "DeepSeek-Shared";
+        fs::create_directories(mod_e, ec);
+        fs::create_directories(sh_e, ec);
+        std::ofstream(mod_e / "legacy.vxds", std::ios::binary) << "LEGACY_VXDS_CORE";
+        write_synth_gguf6(mod_e / "A.gguf", {{"general.architecture", "deepseek_v41"}});
+        write_synth_gguf6(mod_e / "A-Engram.gguf", {{"general.architecture", "deepseek_v41_engram"}});
+        write_synth_gguf6(mod_e / "B.gguf", {{"general.architecture", "deepseek_v41"}});
+        std::ofstream(sh_e / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
+        write_synth_gguf6(sh_e / "C.gguf", {{"general.architecture", "deepseek_v41"}});
+        write_synth_gguf6(sh_e / "VX-DeepSeek-V4.1-Engram.gguf", {{"general.architecture", "deepseek_v41_engram"}});
+        check(!vx::serve::remove_cached_serve_model("DeepSeek-Shared", rid, rerr, r14e) &&
+                  fs::exists(sh_e / "VX-DeepSeek-V4.1-Engram.gguf", ec) &&
+                  fs::exists(sh_e / "C.gguf", ec),
+              "r14-p0-5: `vx rm DeepSeek-Shared` refuses in BOTH ON and OFF when Models/ has legacy.vxds + A.gguf + A-Engram.gguf + B.gguf");
+        fs::remove_all(r14e, ec);
+      }
     }
   }
 }
