@@ -449,9 +449,10 @@ class GpuBackend final : public Backend {
         }
       }
     }
+    const bool drafter_is_auto = (o.count("drafter-auto") > 0);
     const bool has_explicit_non_d2_drafter =
         draft_enabled_opt &&
-        ((o.count("drafter") > 0 && !drafter_opt_is_dflash2_dir) ||
+        ((o.count("drafter") > 0 && !drafter_opt_is_dflash2_dir && !drafter_is_auto) ||
          (!o.count("drafter") && env_drafter_early && !env_drafter_early->empty() && !is_off_opt(*env_drafter_early)));
     std::string discovered_d2_dir;
     if (draft_enabled_opt) {

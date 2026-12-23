@@ -13,6 +13,7 @@
 #include "serve/sched.h"
 #include "serve/selection_opts.h"
 #include "serve/tokenizer.h"
+#include "serve/webui_html.h"
 #include "spec/dmtp_policy.h"
 #include "spec/drafter_file.h"
 #include "spec/prose.h"
@@ -6755,7 +6756,11 @@ void test_v040_usability_suite() {
                 r_ui->body.find("replaceMsgId") != std::string::npos &&
                 r_ui->body.find("canCommitRegen") != std::string::npos &&
                 r_ui->body.find("sawFinishReason") != std::string::npos &&
-                r_ui->body.find("reasoningOnlyTruncated") != std::string::npos &&
+                r_ui->body.find("reasoningOnlyNoAnswer") != std::string::npos &&
+                r_ui->body.find("badFinishReason") != std::string::npos &&
+                r_ui->body.find("tailMsgIds") != std::string::npos &&
+                r_ui->body.find("orphanedDraft") != std::string::npos &&
+                r_ui->body.find("draftChatId") != std::string::npos &&
                 r_ui->body.find("sendingPending") != std::string::npos &&
                 r_ui->body.find("draftEpoch") != std::string::npos &&
                 r_ui->body.find("data-msg-id") != std::string::npos &&
@@ -8236,6 +8241,7 @@ void test_v040_usability_suite() {
       fs::create_directories(ddir, ec);
       {
         std::ofstream(ddir / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
+        std::ofstream(ddir / "config.json", std::ios::binary) << R"({"model_type":"deepseek_v41","engram_layer_ids":[2]})";
         std::ofstream(ddir / "core-00001-of-00001.vxds", std::ios::binary) << "DS41_VXDS";
         std::ofstream(ddir / "model.safetensors.index.json", std::ios::binary)
             << R"({"metadata":{},"weight_map":{"model.embed_tokens.weight":"model-00001-of-00001.safetensors"}})";
@@ -8247,6 +8253,7 @@ void test_v040_usability_suite() {
       std::string rid, rerr;
       check(vx::serve::remove_cached_serve_model("ds41_strict", rid, rerr, r2b) &&
                 !fs::exists(ddir / "manifest.json", ec) &&
+                !fs::exists(ddir / "config.json", ec) &&
                 !fs::exists(ddir / "core-00001-of-00001.vxds", ec) &&
                 !fs::exists(ddir / "model.safetensors.index.json", ec) &&
                 !fs::exists(ddir / "model-00001-of-00001.safetensors", ec) &&
@@ -8756,6 +8763,372 @@ void test_v040_usability_suite() {
       }
 #endif
       fs::remove_all(r3d, ec);
+    }
+  }
+
+  // 12) Codex Round 4 Comprehensive Regression Suite:
+  //    12a. P0-1: DS41 rm in dir with core.vxds + Qwen config.json + Qwen model.safetensors (+ index.json) preserves Qwen weights & config
+  //    12b. P0-2: DS41 GGUF bundle with co-located foreign mmproj-qwen.gguf (NO qwen.gguf -> mixed_models=false) preserves mmproj-qwen.gguf
+  //    12c. P0-3: DS41 manifest subpath `"vision_path":"shared/mmproj.gguf"` does NOT match unrelated top-level `mmproj.gguf`
+  //    12d. P1-1: Reloading initial model ID also present in `--models-dir` restores explicit `--drafter DFlash-B` & `--mmproj`
+  //    12e. P1-2: Auto-discovered sibling `mtp.vxd` sets `drafter-auto=1` and NEVER blocks co-located HF `DFlash2-DMTP/`
+  //    12f. P1-3: Qwen HF DFlash2 hidden-size check uses shared `dmtp_policy.h` parser (`draft_config.hidden_size` + top-level precedence)
+  //    12g. P2 control: Valid ViT mmproj GGUF with real tensors (`mmproj-valid-48.gguf` vs `mmproj-valid-64.gguf`) accepted when dim matches & rejected on mismatch
+  //    12h. WebUI HTML markers for R4 P0-4/P0-5/P0-6 (`tailMsgIds`, `orphanedDraft`, `draftChatId`, `badFinishReason`)
+  {
+    std::error_code ec;
+    auto write_synth_gguf4 = [](const fs::path& p,
+                                const std::vector<std::pair<std::string, std::string>>& str_kvs,
+                                const std::vector<std::pair<std::string, uint32_t>>& u32_kvs = {}) {
+      std::ofstream out(p, std::ios::binary);
+      auto put_u32 = [&](uint32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); };
+      auto put_u64 = [&](uint64_t v) { out.write(reinterpret_cast<const char*>(&v), 8); };
+      auto put_str = [&](const std::string& s) {
+        put_u64(static_cast<uint64_t>(s.size()));
+        if (!s.empty()) out.write(s.data(), static_cast<std::streamsize>(s.size()));
+      };
+      out.write("GGUF", 4);
+      put_u32(3);
+      put_u64(0);
+      put_u64(static_cast<uint64_t>(str_kvs.size() + u32_kvs.size()));
+      for (const auto& [k, v] : str_kvs) {
+        put_str(k);
+        put_u32(8);
+        put_str(v);
+      }
+      for (const auto& [k, v] : u32_kvs) {
+        put_str(k);
+        put_u32(4);
+        put_u32(v);
+      }
+    };
+
+    // Valid minimal ViT mmproj GGUF with real F32 tensors (matches vision::parse_vision_config)
+    auto write_valid_vit_mmproj = [](const fs::path& p, uint32_t proj_dim) {
+      std::vector<uint8_t> hdr;
+      auto push_u32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) hdr.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFFu));
+      };
+      auto push_u64 = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i) hdr.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFFu));
+      };
+      auto push_f32 = [&](float f) {
+        uint32_t v = 0;
+        std::memcpy(&v, &f, 4);
+        push_u32(v);
+      };
+      auto push_str = [&](std::string_view s) {
+        push_u64(s.size());
+        hdr.insert(hdr.end(), s.begin(), s.end());
+      };
+      auto kv_str = [&](std::string_view k, std::string_view v) { push_str(k); push_u32(8); push_str(v); };
+      auto kv_u32 = [&](std::string_view k, uint32_t v) { push_str(k); push_u32(4); push_u32(v); };
+      auto kv_f32 = [&](std::string_view k, float v) { push_str(k); push_u32(6); push_f32(v); };
+      auto kv_bool = [&](std::string_view k, bool v) { push_str(k); push_u32(7); hdr.push_back(v ? 1 : 0); };
+      auto kv_f32_arr = [&](std::string_view k, const std::vector<float>& vals) {
+        push_str(k); push_u32(9); push_u32(6); push_u64(vals.size());
+        for (float f : vals) push_f32(f);
+      };
+      const uint32_t H = 16, NH = 2, FF = 32, P = 4, M = 2, S = 4, mdim = H * M * M;
+      struct TSpec {
+        std::string name;
+        std::vector<uint64_t> dims;
+        size_t elems;
+      };
+      const std::vector<TSpec> specs = {
+          {"v.patch_embd.weight", {P, P, 3, H}, static_cast<size_t>(P * P * 3 * H)},
+          {"v.patch_embd.weight.1", {P, P, 3, H}, static_cast<size_t>(P * P * 3 * H)},
+          {"v.patch_embd.bias", {H}, H},
+          {"v.position_embd.weight", {H, S * S}, static_cast<size_t>(H * S * S)},
+          {"v.blk.0.ln1.weight", {H}, H},
+          {"v.blk.0.ln1.bias", {H}, H},
+          {"v.blk.0.attn_qkv.weight", {H, 3 * H}, static_cast<size_t>(3 * H * H)},
+          {"v.blk.0.attn_qkv.bias", {3 * H}, static_cast<size_t>(3 * H)},
+          {"v.blk.0.attn_out.weight", {H, H}, static_cast<size_t>(H * H)},
+          {"v.blk.0.attn_out.bias", {H}, H},
+          {"v.blk.0.ln2.weight", {H}, H},
+          {"v.blk.0.ln2.bias", {H}, H},
+          {"v.blk.0.ffn_up.weight", {H, FF}, static_cast<size_t>(H * FF)},
+          {"v.blk.0.ffn_up.bias", {FF}, FF},
+          {"v.blk.0.ffn_down.weight", {FF, H}, static_cast<size_t>(FF * H)},
+          {"v.blk.0.ffn_down.bias", {H}, H},
+          {"v.post_ln.weight", {H}, H},
+          {"v.post_ln.bias", {H}, H},
+          {"mm.0.weight", {mdim, mdim}, static_cast<size_t>(mdim * mdim)},
+          {"mm.0.bias", {mdim}, mdim},
+          {"mm.2.weight", {mdim, proj_dim}, static_cast<size_t>(mdim * proj_dim)},
+          {"mm.2.bias", {proj_dim}, proj_dim},
+      };
+      hdr.insert(hdr.end(), {'G', 'G', 'U', 'F'});
+      push_u32(3);
+      push_u64(specs.size());
+      push_u64(15);
+      kv_str("general.architecture", "clip");
+      kv_str("general.type", "mmproj");
+      kv_str("clip.projector_type", "qwen3vl_merger");
+      kv_bool("clip.has_vision_encoder", true);
+      kv_bool("clip.use_gelu", true);
+      kv_u32("clip.vision.block_count", 1);
+      kv_u32("clip.vision.embedding_length", H);
+      kv_u32("clip.vision.attention.head_count", NH);
+      kv_u32("clip.vision.feed_forward_length", FF);
+      kv_u32("clip.vision.projection_dim", proj_dim);
+      kv_u32("clip.vision.patch_size", P);
+      kv_u32("clip.vision.spatial_merge_size", M);
+      kv_f32("clip.vision.attention.layer_norm_epsilon", 1e-6f);
+      kv_f32_arr("clip.vision.image_mean", {0.5f, 0.5f, 0.5f});
+      kv_f32_arr("clip.vision.image_std", {0.5f, 0.5f, 0.5f});
+      uint64_t cur_off = 0;
+      for (const auto& t : specs) {
+        push_str(t.name);
+        push_u32(static_cast<uint32_t>(t.dims.size()));
+        for (uint64_t d : t.dims) push_u64(d);
+        push_u32(0);  // GGML_TYPE_F32
+        push_u64(cur_off);
+        const uint64_t nb = static_cast<uint64_t>(t.elems) * 4ull;
+        cur_off += ((nb + 31ull) / 32ull) * 32ull;
+      }
+      while ((hdr.size() % 32u) != 0) hdr.push_back(0);
+      hdr.resize(hdr.size() + static_cast<size_t>(cur_off), 0);
+      std::ofstream out(p, std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+    };
+
+    // 12a. P0-1: DS41 rm with core.vxds + Qwen config.json + Qwen model.safetensors (+ index.json) preserves Qwen files
+    {
+      const fs::path r4a = fs::temp_directory_path() / "vx_codex_r4_p01_ds41_qwen_st";
+      fs::remove_all(r4a, ec);
+      const fs::path d1 = r4a / "ds_single";
+      const fs::path d2 = r4a / "ds_indexed";
+      fs::create_directories(d1, ec);
+      fs::create_directories(d2, ec);
+      std::ofstream(d1 / "core.vxds", std::ios::binary) << "DS41_VXDS";
+      std::ofstream(d1 / "config.json", std::ios::binary) << R"({"model_type":"qwen3_5_moe","hidden_size":2048})";
+      std::ofstream(d1 / "model.safetensors", std::ios::binary) << "QWEN_WEIGHTS";
+      std::ofstream(d1 / "tokenizer.json", std::ios::binary) << "{}";
+
+      std::ofstream(d2 / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
+      std::ofstream(d2 / "core.vxds", std::ios::binary) << "DS41_VXDS_2";
+      std::ofstream(d2 / "config.json", std::ios::binary) << R"({"model_type":"qwen3_5_moe","hidden_size":2048})";
+      std::ofstream(d2 / "model.safetensors.index.json", std::ios::binary)
+          << R"({"weight_map":{"embed.weight":"model-00001-of-00001.safetensors"}})";
+      std::ofstream(d2 / "model-00001-of-00001.safetensors", std::ios::binary) << "QWEN_SHARD";
+
+      std::string rid, rerr;
+      check(vx::serve::remove_cached_serve_model("ds_single", rid, rerr, r4a) &&
+                !fs::exists(d1 / "core.vxds", ec) &&
+                fs::exists(d1 / "config.json", ec) &&
+                fs::exists(d1 / "model.safetensors", ec) &&
+                fs::exists(d1 / "tokenizer.json", ec),
+            "r4-p0-1: DS41 rm deletes core.vxds while preserving co-located Qwen config.json, model.safetensors, and tokenizer.json");
+      check(vx::serve::remove_cached_serve_model("ds_indexed", rid, rerr, r4a) &&
+                !fs::exists(d2 / "core.vxds", ec) &&
+                !fs::exists(d2 / "manifest.json", ec) &&
+                fs::exists(d2 / "config.json", ec) &&
+                fs::exists(d2 / "model.safetensors.index.json", ec) &&
+                fs::exists(d2 / "model-00001-of-00001.safetensors", ec),
+            "r4-p0-1: DS41 rm preserves co-located Qwen model.safetensors.index.json and safetensors shards");
+
+      const fs::path d3 = r4a / "ds_manifest_stray_st";
+      fs::create_directories(d3, ec);
+      std::ofstream(d3 / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
+      std::ofstream(d3 / "core.vxds", std::ios::binary) << "DS41_VXDS_3";
+      std::ofstream(d3 / "model.safetensors", std::ios::binary) << "STRAY_UNOWNED_ST";
+      check(vx::serve::remove_cached_serve_model("ds_manifest_stray_st", rid, rerr, r4a) &&
+                !fs::exists(d3 / "manifest.json", ec) &&
+                !fs::exists(d3 / "core.vxds", ec) &&
+                fs::exists(d3 / "model.safetensors", ec),
+            "r4-p0-1: DS41 manifest+vxds without DS41 config.json preserves unreferenced stray model.safetensors");
+      fs::remove_all(r4a, ec);
+    }
+
+    // 12b. P0-2: DS41 GGUF bundle + co-located foreign mmproj-qwen.gguf (NO qwen.gguf!) preserves mmproj-qwen.gguf
+    {
+      const fs::path r4b = fs::temp_directory_path() / "vx_codex_r4_p02_ds41_foreign_mmproj";
+      fs::remove_all(r4b, ec);
+      const fs::path ddir = r4b / "ds";
+      fs::create_directories(ddir, ec);
+      std::ofstream(ddir / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
+      write_synth_gguf4(ddir / "core.gguf", {{"general.architecture", "deepseek_v41"}});
+      write_synth_gguf4(ddir / "mmproj-qwen.gguf", {{"clip.projector_type", "qwen3vl_merger"}},
+                        {{"clip.vision.projection_dim", 2048}});
+      std::string rid, rerr;
+      check(vx::serve::remove_cached_serve_model("ds", rid, rerr, r4b) &&
+                !fs::exists(ddir / "manifest.json", ec) &&
+                !fs::exists(ddir / "core.gguf", ec) &&
+                fs::exists(ddir / "mmproj-qwen.gguf", ec),
+            "r4-p0-2: DS41 GGUF rm preserves co-located mmproj-qwen.gguf even when no qwen.gguf exists in directory");
+      fs::remove_all(r4b, ec);
+    }
+
+    // 12c. P0-3: Manifest subpath `"vision_path":"shared/mmproj.gguf"` does NOT delete top-level `mmproj.gguf`
+    {
+      const fs::path r4c = fs::temp_directory_path() / "vx_codex_r4_p03_manifest_subpath";
+      fs::remove_all(r4c, ec);
+      const fs::path ddir = r4c / "ds";
+      fs::create_directories(ddir / "shared", ec);
+      std::ofstream(ddir / "manifest.json", std::ios::binary)
+          << R"({"model_type":"deepseek_v41","vision_path":"shared/mmproj.gguf","version":1})";
+      std::ofstream(ddir / "core.vxds", std::ios::binary) << "DS41_VXDS";
+      std::ofstream(ddir / "shared" / "mmproj.gguf", std::ios::binary) << "SUBDIR_MMPROJ";
+      write_synth_gguf4(ddir / "qwen.gguf", {{"general.architecture", "qwen35moe"}}, {{"qwen35moe.embedding_length", 2048}});
+      write_synth_gguf4(ddir / "mmproj.gguf", {{"clip.projector_type", "qwen3vl_merger"}}, {{"clip.vision.projection_dim", 2048}});
+      std::string rid, rerr;
+      check(vx::serve::remove_cached_serve_model("ds", rid, rerr, r4c) &&
+                !fs::exists(ddir / "manifest.json", ec) &&
+                !fs::exists(ddir / "core.vxds", ec) &&
+                fs::exists(ddir / "qwen.gguf", ec) &&
+                fs::exists(ddir / "mmproj.gguf", ec) &&
+                fs::exists(ddir / "shared" / "mmproj.gguf", ec),
+            "r4-p0-3: DS41 manifest subpath 'shared/mmproj.gguf' NEVER matches/deletes top-level Qwen mmproj.gguf");
+      fs::remove_all(r4c, ec);
+    }
+
+    // 12d, 12e, 12f, 12g: P1-1 (initial preset reload), P1-2 (auto MTP + DFlash2-DMTP), P1-3 (shared shape parser), P2 (valid ViT control)
+    {
+      const fs::path r4d = fs::temp_directory_path() / "vx_codex_r4_p11_p13";
+      fs::remove_all(r4d, ec);
+      const fs::path d_p11 = r4d / "models_p11";
+      const fs::path d_p12 = r4d / "models_p12";
+      const fs::path d_p13_bad = r4d / "qwen_draft_cfg_bad";
+      const fs::path d_p13_ok = r4d / "qwen_draft_cfg_ok";
+      const fs::path d_p13_top_bad = r4d / "qwen_top_bad";
+      const fs::path d_p2 = r4d / "valid_vit_ctrl";
+      fs::create_directories(d_p11 / "DFlash-A", ec);
+      fs::create_directories(d_p11 / "other_sub" / "DFlash-Other", ec);
+      fs::create_directories(r4d / "DFlash-B", ec);
+      fs::create_directories(d_p12 / "DFlash2-DMTP", ec);
+      fs::create_directories(d_p13_bad / "dflash_bad", ec);
+      fs::create_directories(d_p13_ok / "dflash_ok", ec);
+      fs::create_directories(d_p13_top_bad / "dflash_top_bad", ec);
+      fs::create_directories(d_p2, ec);
+
+      // P1-1: Initial model `q` also cataloged under `--models-dir` (where auto-discovery sees DFlash-A),
+      // while initial startup explicitly passed `--drafter DFlash-B --mmproj custom-mmproj.gguf`!
+      write_synth_gguf4(d_p11 / "q.gguf", {{"general.architecture", "qwen35moe"}}, {{"qwen35moe.embedding_length", 2048}});
+      write_synth_gguf4(d_p11 / "other_sub" / "other.gguf", {{"general.architecture", "qwen35moe"}},
+                        {{"qwen35moe.embedding_length", 2048}});
+      std::ofstream(d_p11 / "DFlash-A" / "config.json", std::ios::binary)
+          << R"({"model_type":"dflash","hidden_size":2048})";
+      std::ofstream(d_p11 / "DFlash-A" / "model.safetensors", std::ios::binary) << "DFA";
+      std::ofstream(d_p11 / "other_sub" / "DFlash-Other" / "config.json", std::ios::binary)
+          << R"({"model_type":"dflash","hidden_size":2048})";
+      std::ofstream(d_p11 / "other_sub" / "DFlash-Other" / "model.safetensors", std::ios::binary) << "DFO";
+      std::ofstream(r4d / "DFlash-B" / "config.json", std::ios::binary)
+          << R"({"model_type":"dflash","hidden_size":2048})";
+      std::ofstream(r4d / "DFlash-B" / "model.safetensors", std::ios::binary) << "DFB";
+      std::ofstream(r4d / "custom-mmproj.gguf", std::ios::binary) << "MM_CUSTOM";
+
+      std::map<std::string, vx::serve::DiscoveredServeBundle> cat_map;
+      for (auto& b : vx::serve::scan_serve_models_dir(d_p11)) cat_map[b.model_id] = b;
+      check(cat_map.count("q") == 1 && cat_map["q"].dflash_dir.filename() == "DFlash-A",
+            "r4-p1-1 setup: catalog entry 'q' auto-discovered DFlash-A");
+
+      std::string q_str = (d_p11 / "q.gguf").string();
+      std::string db_str = (r4d / "DFlash-B").string();
+      std::string mm_str = (r4d / "custom-mmproj.gguf").string();
+      std::vector<char*> av_init = {
+          const_cast<char*>("vx"), const_cast<char*>("serve"), const_cast<char*>(q_str.c_str()),
+          const_cast<char*>("--alias"), const_cast<char*>("q"),
+          const_cast<char*>("--drafter"), const_cast<char*>(db_str.c_str()),
+          const_cast<char*>("--mmproj"), const_cast<char*>(mm_str.c_str())};
+      const auto init_opt = vx::serve::resolve_serve_bundle_opts(static_cast<int>(av_init.size()), av_init.data(), 2);
+
+      // Reload 'q' -> MUST restore initial_opt (DFlash-B & custom-mmproj.gguf), NOT catalog DFlash-A!
+      std::map<std::string, std::string> reload_opt;
+      std::string reload_pos0;
+      bool from_init = false;
+      check(vx::serve::resolve_serve_catalog_or_initial_opts(
+                "q", "q", init_opt, q_str, cat_map, false, false, reload_opt, reload_pos0, &from_init) &&
+                from_init &&
+                reload_opt.count("drafter") == 1 && reload_opt.at("drafter").find("DFlash-B") != std::string::npos &&
+                reload_opt.count("dflash2-dir") == 0 &&
+                reload_opt.count("mmproj") == 1 && reload_opt.at("mmproj").find("custom-mmproj.gguf") != std::string::npos,
+            "r4-p1-1: reloading initial model 'q' also in --models-dir preserves explicit --drafter DFlash-B & --mmproj");
+
+      // Load DIFFERENT catalog model 'other_sub/other' -> applies catalog auto-discovery (DFlash-Other)!
+      std::map<std::string, std::string> other_opt = reload_opt;
+      std::string other_pos0;
+      bool other_init = true;
+      check(vx::serve::resolve_serve_catalog_or_initial_opts(
+                "other_sub/other", "q", init_opt, q_str, cat_map, false, false, other_opt, other_pos0, &other_init) &&
+                !other_init &&
+                other_opt.count("dflash2-dir") == 1 && other_opt.at("dflash2-dir").find("DFlash-Other") != std::string::npos &&
+                other_opt.count("drafter") == 0,
+            "r4-p1-1: loading distinct catalog model 'other_sub/other' still applies catalog auto-discovery");
+
+      // P1-2: Auto-discovered `mtp.vxd` + co-located HF `DFlash2-DMTP/` -> BOTH populated with `drafter-auto=1`,
+      // while explicit `--drafter mtp.vxd` clears `drafter-auto` and does NOT populate `dflash2-dir`!
+      write_synth_gguf4(d_p12 / "qwen4.gguf", {{"general.architecture", "qwen35moe"}}, {{"qwen35moe.embedding_length", 2048}});
+      std::ofstream(d_p12 / "mtp.vxd", std::ios::binary) << "MTP_VXD";
+      std::ofstream(d_p12 / "DFlash2-DMTP" / "config.json", std::ios::binary)
+          << R"({"model_type":"dflash","hidden_size":2048})";
+      std::ofstream(d_p12 / "DFlash2-DMTP" / "model.safetensors", std::ios::binary) << "DMTP_SF";
+      {
+        std::string p12_m = (d_p12 / "qwen4.gguf").string();
+        std::string p12_mtp = (d_p12 / "mtp.vxd").string();
+        std::vector<char*> av_auto = {const_cast<char*>("vx"), const_cast<char*>("serve"), const_cast<char*>(p12_m.c_str())};
+        const auto opts_auto = vx::serve::resolve_serve_bundle_opts(static_cast<int>(av_auto.size()), av_auto.data(), 2);
+        check(opts_auto.count("drafter") == 1 && opts_auto.at("drafter").find("mtp.vxd") != std::string::npos &&
+                  opts_auto.count("drafter-auto") == 1 && opts_auto.at("drafter-auto") == "1" &&
+                  opts_auto.count("dflash2-dir") == 1 && opts_auto.at("dflash2-dir").find("DFlash2-DMTP") != std::string::npos,
+              "r4-p1-2: auto-discovered mtp.vxd sets drafter-auto=1 and preserves co-located HF DFlash2-DMTP auto-selection");
+
+        std::vector<char*> av_exp = {const_cast<char*>("vx"), const_cast<char*>("serve"), const_cast<char*>(p12_m.c_str()),
+                                     const_cast<char*>("--drafter"), const_cast<char*>(p12_mtp.c_str())};
+        const auto opts_exp = vx::serve::resolve_serve_bundle_opts(static_cast<int>(av_exp.size()), av_exp.data(), 2);
+        check(opts_exp.count("drafter") == 1 && opts_exp.count("drafter-auto") == 0 && opts_exp.count("dflash2-dir") == 0,
+              "r4-p1-2: explicit --drafter mtp.vxd suppresses drafter-auto and does not attach auto DFlash2-DMTP");
+      }
+
+      // P1-3: Shared `dmtp_policy.h` checkpoint shape parser (`draft_config.hidden_size` + top-level precedence)
+      write_synth_gguf4(d_p13_bad / "qwen2048.gguf", {{"general.architecture", "qwen35moe"}}, {{"qwen35moe.embedding_length", 2048}});
+      std::ofstream(d_p13_bad / "dflash_bad" / "config.json", std::ios::binary)
+          << R"({"model_type":"dflash","draft_config":{"hidden_size":2560}})";
+      std::ofstream(d_p13_bad / "dflash_bad" / "model.safetensors", std::ios::binary) << "DF2560";
+      const auto bp13_bad = vx::serve::discover_serve_bundle(d_p13_bad / "qwen2048.gguf");
+      check(bp13_bad.dflash_dir.empty() && bp13_bad.drafter_path.empty(),
+            "r4-p1-3: Qwen (2048) rejects HF DFlash2 dir with draft_config.hidden_size=2560");
+
+      write_synth_gguf4(d_p13_ok / "qwen2048.gguf", {{"general.architecture", "qwen35moe"}}, {{"qwen35moe.embedding_length", 2048}});
+      std::ofstream(d_p13_ok / "dflash_ok" / "config.json", std::ios::binary)
+          << R"({"model_type":"dflash","draft_config":{"hidden_size":2048}})";
+      std::ofstream(d_p13_ok / "dflash_ok" / "model.safetensors", std::ios::binary) << "DF2048";
+      const auto bp13_ok = vx::serve::discover_serve_bundle(d_p13_ok / "qwen2048.gguf");
+      check(bp13_ok.dflash_dir.filename() == "dflash_ok",
+            "r4-p1-3: Qwen (2048) accepts HF DFlash2 dir with matching draft_config.hidden_size=2048");
+
+      write_synth_gguf4(d_p13_top_bad / "qwen2048.gguf", {{"general.architecture", "qwen35moe"}}, {{"qwen35moe.embedding_length", 2048}});
+      std::ofstream(d_p13_top_bad / "dflash_top_bad" / "config.json", std::ios::binary)
+          << R"({"model_type":"dflash","hidden_size":2560,"dflash_config":{"hidden_size":2048}})";
+      std::ofstream(d_p13_top_bad / "dflash_top_bad" / "model.safetensors", std::ios::binary) << "DF_TOP_2560";
+      const auto bp13_top = vx::serve::discover_serve_bundle(d_p13_top_bad / "qwen2048.gguf");
+      check(bp13_top.dflash_dir.empty(),
+            "r4-p1-3: top-level hidden_size=2560 takes precedence over nested dflash_config.hidden_size=2048 (matches CUDA loader)");
+
+      // P2 positive control: valid ViT mmproj GGUFs WITH real F32 tensors (`proj_dim=48` vs `proj_dim=64`)
+      write_synth_gguf4(d_p2 / "qwen48.gguf", {{"general.architecture", "qwen35moe"}}, {{"qwen35moe.embedding_length", 48}});
+      write_valid_vit_mmproj(d_p2 / "mmproj-valid-48.gguf", 48);
+      write_valid_vit_mmproj(d_p2 / "mmproj-valid-64.gguf", 64);
+      check(vx::vision::discover_mmproj_path((d_p2 / "qwen48.gguf").string(), (d_p2 / "mmproj-valid-48.gguf").string(),
+                                             48, /*explicit_is_auto=*/true)
+                    .find("mmproj-valid-48.gguf") != std::string::npos,
+            "r4-p2-ctrl: valid ViT mmproj GGUF with real tensors and matching projection_dim=48 is ACCEPTED");
+      check(vx::vision::discover_mmproj_path((d_p2 / "qwen48.gguf").string(), (d_p2 / "mmproj-valid-64.gguf").string(),
+                                             48, /*explicit_is_auto=*/true)
+                .empty(),
+            "r4-p2-ctrl: valid ViT mmproj GGUF with real tensors and mismatched projection_dim=64 vs 48 is REJECTED");
+
+      // 12h. WebUI HTML R4 markers check
+      const std::string& r4_html = vx::serve::webui_playground_html();
+      check(r4_html.find("tailMsgIds") != std::string::npos &&
+                r4_html.find("orphanedDraft") != std::string::npos &&
+                r4_html.find("draftChatId") != std::string::npos &&
+                r4_html.find("badFinishReason") != std::string::npos &&
+                r4_html.find("orphanMoveBtn") != std::string::npos,
+            "r4-webui: embedded WebUI contains R4 P0-4/P0-5/P0-6 integrity markers");
+
+      fs::remove_all(r4d, ec);
     }
   }
 }

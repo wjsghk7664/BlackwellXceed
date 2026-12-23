@@ -64,10 +64,24 @@ bool validate_swap_path(const std::string& raw, const char* kind, const std::fil
                         bool allow_dflash_dir = false);
 
 void usage();
+struct DiscoveredServeBundle;
+
 // Parses serving CLI argv options (exposed for host unit tests validating real argv handling).
 std::map<std::string, std::string> parse_serve_argv(int argc, char** argv, int from = 0);
 // Parses serving CLI argv options AND runs apply_serve_bundle_discovery (exposed for host unit tests).
 std::map<std::string, std::string> resolve_serve_bundle_opts(int argc, char** argv, int from = 0);
+// Resolves swap/load options for an initial model preset vs `--models-dir` catalog entry (exposed for host unit tests).
+bool resolve_serve_catalog_or_initial_opts(
+    const std::string& req_model,
+    const std::string& initial_model_id,
+    const std::map<std::string, std::string>& initial_opt,
+    const std::string& initial_pos0,
+    const std::map<std::string, DiscoveredServeBundle>& catalog_map,
+    bool effective_no_drafter,
+    bool effective_no_vision,
+    std::map<std::string, std::string>& out_opt,
+    std::string& out_pos0,
+    bool* out_from_initial = nullptr);
 // -1 = not an S6 command
 int command(const std::string& cmd, int argc, char** argv, const GpuHooks* gpu);
 

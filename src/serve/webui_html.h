@@ -393,8 +393,11 @@ const initState = readStoredState();
 let chats = initState.chats.length ? initState.chats : [makeChat()];
 let deletedChats = initState.tombs;
 let activeChatId = chats[0].id;
+const chatDrafts = new Map();
+let draftChatId = "";
+let orphanedDraft = null;  // { fromChatId, text, images }
 let pendingImages = [];
-let editingState = null;  // { chatId, msgId, baseRev }
+let editingState = null;  // { chatId, msgId, baseRev, editEpoch, tailMsgIds }
 let abortCtrl = null;
 let sendingPending = false;
 let draftEpoch = 0;
@@ -450,40 +453,6 @@ function saveChats(mutator){
     saveChatsSyncNow();
   });
 }
-function clearEditMode(resetDraft = false){
-  editingState = null;
-  const eb = $("editBanner");
-  if (eb) eb.remove();
-  if (resetDraft) {
-    draftEpoch++;
-    promptEl.value = "";
-    promptEl.style.height = "auto";
-    pendingImages = [];
-    renderImageStrip();
-  }
-}
-function showEditMode(chatId, msgId, baseRev){
-  editingState = { chatId, msgId, baseRev: Number(baseRev) || 0 };
-  let eb = $("editBanner");
-  if (!eb) {
-    eb = document.createElement("div");
-    eb.id = "editBanner";
-    eb.style.cssText = "display:flex;align-items:center;justify-content:space-between;padding:4px 10px;margin-bottom:6px;border-radius:8px;background:rgba(59,130,246,.14);font-size:12px;";
-    promptEl.parentNode.insertBefore(eb, promptEl);
-  }
-  const ec = findChatById(chatId);
-  const curIdx = ec ? ec.messages.findIndex(m => m.id === msgId) : -1;
-  const numTag = curIdx >= 0 ? `#${curIdx + 1}` : "";
-  const label = lang === "ko" ? `메시지 ${numTag} 편집 중 (전송 시 반영)` : `Editing message ${numTag} (applied on send)`;
-  eb.innerHTML = `<span>${label}</span>`;
-  const cb = document.createElement("button");
-  cb.className = "msg-act";
-  cb.textContent = lang === "ko" ? "취소" : "Cancel";
-  cb.onclick = () => {
-    clearEditMode(true);
-  };
-  eb.appendChild(cb);
-}
 
 function applyI18n(){
   $("newChatBtn").textContent = t("newChat");
@@ -493,7 +462,8 @@ function applyI18n(){
   $("themeBtn").textContent = theme === "dark" ? "Light" : "Dark";
   sendBtn.textContent = abortCtrl ? t("stop") : t("send");
   document.querySelectorAll("[data-i18n]").forEach(el => { el.textContent = t(el.dataset.i18n); });
-  if (editingState) showEditMode(editingState.chatId, editingState.msgId, editingState.baseRev);
+  if (editingState) showEditMode(editingState.chatId, editingState.msgId, editingState.baseRev, editingState.editEpoch, editingState.tailMsgIds);
+  if (orphanedDraft) renderOrphanBanner();
   renderChat();
 }
 
@@ -598,7 +568,130 @@ function wireCopyButtons(container, blocks){
 }
 )HTML";
 
-    static constexpr std::string_view kPart3 = R"HTML(function renderSidebar(){
+    static constexpr std::string_view kPart3 = R"HTML(function clearEditMode(resetDraft = false){
+  editingState = null;
+  const eb = $("editBanner");
+  if (eb) eb.remove();
+  if (resetDraft) {
+    draftEpoch++;
+    promptEl.value = "";
+    promptEl.style.height = "auto";
+    pendingImages = [];
+    if (!orphanedDraft) draftChatId = "";
+    renderImageStrip();
+  }
+}
+function clearOrphanDraft(resetComposer = false){
+  orphanedDraft = null;
+  const ob = $("orphanBanner");
+  if (ob) ob.remove();
+  if (resetComposer){
+    clearEditMode(true);
+    draftChatId = "";
+  }
+}
+function renderOrphanBanner(){
+  const existing = $("orphanBanner");
+  if (!orphanedDraft){
+    if (existing) existing.remove();
+    return;
+  }
+  let ob = existing;
+  if (!ob){
+    ob = document.createElement("div");
+    ob.id = "orphanBanner";
+    ob.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;margin-bottom:6px;border-radius:8px;background:rgba(245,158,11,.18);border:1px solid rgba(245,158,11,.45);font-size:12px;";
+    promptEl.parentNode.insertBefore(ob, promptEl);
+  }
+  ob.innerHTML = "";
+  const sp = document.createElement("span");
+  sp.textContent = lang === "ko"
+    ? "원래 대화가 삭제되어 초안 전송이 차단되었습니다."
+    : "Original chat was deleted — sending is blocked until you move or discard this draft.";
+  const acts = document.createElement("span");
+  acts.style.cssText = "display:flex;gap:6px;flex-shrink:0;";
+  const mv = document.createElement("button");
+  mv.id = "orphanMoveBtn";
+  mv.className = "msg-act";
+  mv.textContent = lang === "ko" ? "현재 대화로 이동" : "Move to current chat";
+  mv.onclick = () => {
+    orphanedDraft = null;
+    draftChatId = activeChat().id;
+    draftEpoch++;
+    activeErrorMsg = "";
+    const b = $("loadBanner");
+    if (b) b.classList.remove("show");
+    renderOrphanBanner();
+  };
+  const dc = document.createElement("button");
+  dc.id = "orphanDiscardBtn";
+  dc.className = "msg-act";
+  dc.textContent = lang === "ko" ? "초안 폐기" : "Discard";
+  dc.onclick = () => {
+    clearOrphanDraft(true);
+    draftChatId = "";
+    activeErrorMsg = "";
+    const b = $("loadBanner");
+    if (b) b.classList.remove("show");
+  };
+  acts.appendChild(mv);
+  acts.appendChild(dc);
+  ob.appendChild(sp);
+  ob.appendChild(acts);
+}
+function showEditMode(chatId, msgId, baseRev, editEpoch, tailMsgIds){
+  const ec = findChatById(chatId);
+  const curIdx = ec ? ec.messages.findIndex(m => m.id === msgId) : -1;
+  const pinnedTail = Array.isArray(tailMsgIds)
+    ? tailMsgIds.slice()
+    : (ec && curIdx >= 0 ? ec.messages.slice(curIdx + 1).filter(m => !m.draft).map(m => m.id) : []);
+  const pinnedEpoch = (typeof editEpoch === "number" && Number.isFinite(editEpoch))
+    ? editEpoch
+    : (ec ? (Number(ec.editEpoch) || 0) : 0);
+  editingState = { chatId, msgId, baseRev: Number(baseRev) || 0, editEpoch: pinnedEpoch, tailMsgIds: pinnedTail };
+  let eb = $("editBanner");
+  if (!eb) {
+    eb = document.createElement("div");
+    eb.id = "editBanner";
+    eb.style.cssText = "display:flex;align-items:center;justify-content:space-between;padding:4px 10px;margin-bottom:6px;border-radius:8px;background:rgba(59,130,246,.14);font-size:12px;";
+    promptEl.parentNode.insertBefore(eb, promptEl);
+  }
+  const numTag = curIdx >= 0 ? `#${curIdx + 1}` : "";
+  const label = lang === "ko" ? `메시지 ${numTag} 편집 중 (전송 시 반영)` : `Editing message ${numTag} (applied on send)`;
+  eb.innerHTML = `<span>${label}</span>`;
+  const cb = document.createElement("button");
+  cb.className = "msg-act";
+  cb.textContent = lang === "ko" ? "취소" : "Cancel";
+  cb.onclick = () => {
+    clearEditMode(true);
+  };
+  eb.appendChild(cb);
+}
+function saveComposerDraftFor(id){
+  if (!id || orphanedDraft || sendingPending) return;
+  if (promptEl.value || pendingImages.length){
+    chatDrafts.set(id, { text: promptEl.value, images: pendingImages.slice() });
+  } else {
+    chatDrafts.delete(id);
+  }
+}
+function loadComposerDraftFor(id){
+  if (orphanedDraft) return;
+  const d = chatDrafts.get(id);
+  if (d && (d.text || (d.images && d.images.length))){
+    promptEl.value = d.text || "";
+    pendingImages = (d.images || []).slice();
+    draftChatId = id;
+  } else {
+    promptEl.value = "";
+    pendingImages = [];
+    draftChatId = "";
+  }
+  promptEl.style.height = "auto";
+  renderImageStrip();
+}
+
+function renderSidebar(){
   const list = $("chatList");
   list.innerHTML = "";
   for (const c of chats){
@@ -612,6 +705,7 @@ function wireCopyButtons(container, blocks){
     del.innerHTML = "&times;";
     del.onclick = e => {
       e.stopPropagation();
+      chatDrafts.delete(c.id);
       const deletingEdited = Boolean(editingState && editingState.chatId === c.id);
       if (deletingEdited || c.id === activeChatId) {
         clearEditMode(deletingEdited);
@@ -619,14 +713,21 @@ function wireCopyButtons(container, blocks){
       deletedChats[c.id] = Date.now();
       chats = chats.filter(x => x.id !== c.id);
       if (!chats.length) chats.push(makeChat());
-      if (activeChatId === c.id) activeChatId = chats[0].id;
+      if (activeChatId === c.id) {
+        activeChatId = chats[0].id;
+        loadComposerDraftFor(activeChatId);
+      }
       saveChats(); renderSidebar(); renderChat();
     };
     item.onclick = () => {
-      if (editingState && editingState.chatId !== c.id) clearEditMode(true);
-      else if (c.id !== activeChatId) clearEditMode(Boolean(editingState));
-      if (c.id !== activeChatId) draftEpoch++;
-      activeChatId = c.id;
+      if (c.id !== activeChatId){
+        if (!orphanedDraft && !editingState) saveComposerDraftFor(activeChatId);
+        if (editingState && editingState.chatId !== c.id) clearEditMode(true);
+        else clearEditMode(Boolean(editingState));
+        draftEpoch++;
+        activeChatId = c.id;
+        loadComposerDraftFor(c.id);
+      }
       $("sidebar").classList.remove("open");
       renderSidebar(); renderChat();
     };
@@ -662,11 +763,15 @@ function buildMsgNode(msg, idx){
     edBtn.onclick = () => {
       if (abortCtrl || sendingPending) return;
       const ac = activeChat();
+      clearOrphanDraft(false);
       draftEpoch++;
+      draftChatId = ac.id;
       promptEl.value = msg.text || "";
       pendingImages = (msg.images || []).slice();
       renderImageStrip();
-      showEditMode(ac.id, msg.id, Number(ac.rev) || 0);
+      const curIdx = ac.messages.findIndex(m => m.id === msg.id);
+      const tailIds = curIdx >= 0 ? ac.messages.slice(curIdx + 1).filter(m => !m.draft).map(m => m.id) : [];
+      showEditMode(ac.id, msg.id, Number(ac.rev) || 0, Number(ac.editEpoch) || 0, tailIds);
       promptEl.focus();
     };
     acts.appendChild(edBtn);
@@ -777,7 +882,17 @@ function renderImageStrip(){
     img.src = url;
     const rm = document.createElement("button");
     rm.innerHTML = "&times;";
-    rm.onclick = () => { draftEpoch++; pendingImages.splice(i, 1); renderImageStrip(); };
+    rm.onclick = () => {
+      draftEpoch++;
+      pendingImages.splice(i, 1);
+      if (orphanedDraft){
+        orphanedDraft.images = pendingImages.slice();
+        if (!promptEl.value.trim() && !pendingImages.length){ clearOrphanDraft(false); draftChatId = ""; }
+      } else if (!promptEl.value && !pendingImages.length){
+        draftChatId = "";
+      }
+      renderImageStrip();
+    };
     box.appendChild(img);
     box.appendChild(rm);
     strip.appendChild(box);
@@ -788,7 +903,13 @@ function addImageFiles(files){
   for (const f of files){
     if (!f || !f.type.startsWith("image/")) continue;
     const r = new FileReader();
-    r.onload = () => { draftEpoch++; pendingImages.push(r.result); renderImageStrip(); };
+    r.onload = () => {
+      draftEpoch++;
+      pendingImages.push(r.result);
+      if (orphanedDraft) orphanedDraft.images = pendingImages.slice();
+      else draftChatId = activeChat().id;
+      renderImageStrip();
+    };
     r.readAsDataURL(f);
   }
 }
@@ -1093,16 +1214,18 @@ async function runAssistantTurn(targetChatId, replyToMsgId, opts){
     sendBtn.className = "";
     const hasNonEmptyContent = Boolean(aMsg.text || aMsg.reasoning || (aMsg.tool_calls && aMsg.tool_calls.length));
     const hasVisibleAnswer = Boolean((aMsg.text && aMsg.text.trim()) || (aMsg.tool_calls && aMsg.tool_calls.length));
-    const reasoningOnlyTruncated = (lastFinishReason === "length") && !hasVisibleAnswer;
-    const canCommitRegen = !turnFailed && !wasAborted && sawDone && sawFinishReason && hasNonEmptyContent && !reasoningOnlyTruncated;
+    const badFinishReason = (lastFinishReason === "error" || lastFinishReason === "content_filter");
+    const reasoningOnlyNoAnswer = Boolean(aMsg.reasoning) && !hasVisibleAnswer;
+    // R4 P0-6: Require visible answer (text or tool_calls) on Regenerate regardless of finish_reason ("stop" or "length").
+    const canCommitRegen = !turnFailed && !wasAborted && sawDone && sawFinishReason && !badFinishReason && hasVisibleAnswer;
     const shouldDrop = replaceMsgId
       ? !canCommitRegen
       : (turnFailed || !hasNonEmptyContent || (wasAborted && !hasNonEmptyContent));
     if (replaceMsgId && !canCommitRegen && !turnFailed && !wasAborted){
-      activeErrorMsg = reasoningOnlyTruncated
+      activeErrorMsg = reasoningOnlyNoAnswer
         ? (lang === "ko"
-            ? "오류: 재생성이 추론 중 최대 토큰에 도달해 최종 답변이 생성되지 않아 기존 답변을 유지했습니다."
-            : "Error: Regenerated response hit max_tokens during reasoning without a final answer; previous answer preserved.")
+            ? "오류: 재생성이 추론만 출력하고 최종 답변을 생성하지 않아 기존 답변을 유지했습니다."
+            : "Error: Regenerated response produced reasoning only without a final answer; previous answer preserved.")
         : (lang === "ko"
             ? "오류: 재생성 응답이 완료되지 않아 기존 답변을 유지했습니다."
             : "Error: Regenerated response did not complete cleanly; previous answer preserved.");
@@ -1160,8 +1283,18 @@ async function runAssistantTurn(targetChatId, replyToMsgId, opts){
   const text = rawVal.trim();
   if (!text && !pendingImages.length) return;
   const cId = activeChat().id;
+  // R4 P0-5: Block sending if composer draft belongs to a remotely deleted or different chat until user moves/discards it!
+  if (orphanedDraft || (draftChatId && draftChatId !== cId)){
+    activeErrorMsg = lang === "ko"
+      ? "오류: 작성 중이던 대상 대화가 삭제되었거나 변경되어 전송을 차단했습니다. 초안을 현재 대화로 이동하거나 폐기해 주세요."
+      : "Error: Draft belongs to a deleted or different chat; send blocked. Move draft to current chat or discard it.";
+    const b = $("loadBanner");
+    if (b){ b.textContent = activeErrorMsg; b.classList.add("show"); }
+    renderOrphanBanner();
+    return;
+  }
   const imgs = pendingImages.slice();
-  const edSnap = editingState ? Object.assign({}, editingState) : null;
+  const edSnap = editingState ? Object.assign({}, editingState, { tailMsgIds: (editingState.tailMsgIds || []).slice() }) : null;
   const startDraftEpoch = draftEpoch;
   sendingPending = true;
   activeErrorMsg = "";
@@ -1187,10 +1320,19 @@ async function runAssistantTurn(targetChatId, replyToMsgId, opts){
             abortReason = "edit_conflict";
             return;
           }
-          // P0-4: Re-locate target message by stable msgId inside latest merged array (never stale array index!).
+          // R3/R4 P0-4: Re-locate target by stable msgId AND verify no new follow-up messages arrived after msgId
+          // (allowing earlier replies inserted BEFORE msgId while blocking truncation of Tab A's new [newQ, newA]).
           const editIdx = c.messages.findIndex(m => m.id === edSnap.msgId);
           if (editIdx === -1){
             abortReason = "edit_missing";
+            return;
+          }
+          const epochChanged = (Number(c.editEpoch) || 0) !== (Number(edSnap.editEpoch) || 0);
+          const tailSet = new Set(edSnap.tailMsgIds || []);
+          const curTailIds = c.messages.slice(editIdx + 1).filter(m => !m.draft).map(m => m.id);
+          const hasNewTailMsg = curTailIds.some(id => !tailSet.has(id));
+          if (epochChanged || hasNewTailMsg){
+            abortReason = "edit_tail_changed";
             return;
           }
           c.messages = c.messages.slice(0, editIdx);
@@ -1208,11 +1350,20 @@ async function runAssistantTurn(targetChatId, replyToMsgId, opts){
         promptEl.value = rawVal;
         pendingImages = imgs.slice();
         renderImageStrip();
+        if (abortReason === "chat_deleted"){
+          orphanedDraft = { fromChatId: cId, text: rawVal, images: imgs.slice() };
+          draftChatId = cId;
+          renderOrphanBanner();
+        }
       }
       if (abortReason === "chat_deleted"){
         activeErrorMsg = lang === "ko"
           ? "오류: 대상 대화가 삭제되어 전송을 중단했습니다. 입력 내용을 유지했습니다."
           : "Error: Target chat was deleted; send aborted and your draft was preserved.";
+      } else if (abortReason === "edit_tail_changed"){
+        activeErrorMsg = lang === "ko"
+          ? "오류: 편집 시작 이후 다른 탭에서 새 메시지가 추가되어 편집을 중단했습니다. 기존 대화와 입력 초안을 모두 보존했습니다."
+          : "Error: New messages were added in another tab after editing started; edit aborted and both history and draft were preserved.";
       } else {
         activeErrorMsg = lang === "ko"
           ? "오류: 편집 대상 메시지가 다른 탭에서 변경/삭제되어 편집을 중단했습니다. 입력 내용을 유지했습니다."
@@ -1226,11 +1377,13 @@ async function runAssistantTurn(targetChatId, replyToMsgId, opts){
     if (edSnap && editingState && editingState.chatId === edSnap.chatId && editingState.msgId === edSnap.msgId){
       clearEditMode(false);
     }
+    chatDrafts.delete(cId);
     // Clear composer ONLY if user did not switch chats or modify the draft while awaiting the storage lock.
     if (draftEpoch === startDraftEpoch && activeChatId === cId){
       promptEl.value = "";
       promptEl.style.height = "auto";
       pendingImages = [];
+      draftChatId = "";
       renderImageStrip();
     }
     renderSidebar(); renderChat();
@@ -1252,6 +1405,12 @@ promptEl.addEventListener("keydown", e => {
 });
 promptEl.addEventListener("input", () => {
   draftEpoch++;
+  if (orphanedDraft){
+    orphanedDraft.text = promptEl.value;
+    if (!promptEl.value.trim() && !pendingImages.length){ clearOrphanDraft(false); draftChatId = ""; }
+  } else {
+    draftChatId = (promptEl.value || pendingImages.length) ? activeChat().id : "";
+  }
   promptEl.style.height = "auto";
   promptEl.style.height = Math.min(200, promptEl.scrollHeight) + "px";
 });
@@ -1271,11 +1430,13 @@ $("attachBtn").onclick = () => $("imgFile").click();
 $("imgFile").onchange = e => { addImageFiles(e.target.files || []); e.target.value = ""; };
 $("maxTok").onchange = () => { $("maxTok").dataset.touched = "1"; };
 $("newChatBtn").onclick = () => {
+  if (!orphanedDraft && !editingState) saveComposerDraftFor(activeChatId);
   clearEditMode(Boolean(editingState));
   draftEpoch++;
   const nc = makeChat();
   touchChat(nc);
   chats.unshift(nc); activeChatId = nc.id;
+  loadComposerDraftFor(nc.id);
   saveChats(); renderSidebar(); renderChat();
   $("sidebar").classList.remove("open");
 };
@@ -1333,12 +1494,26 @@ window.addEventListener("storage", e => {
     if (deleted || epochChanged || parentMissing) abortCtrl.abort();
   }
   if (!chats.some(c => c.id === activeChatId)){
+    const prevActive = activeChatId;
+    const hasComposer = Boolean(promptEl.value.trim() || pendingImages.length);
+    const orphanFrom = (orphanedDraft && orphanedDraft.fromChatId)
+      || (editingState && editingState.chatId)
+      || draftChatId
+      || prevActive;
     clearEditMode(false);
     activeChatId = chats[0].id;
-  } else if (editingState && editingState.chatId === activeChatId){
-    const ec = findChatById(editingState.chatId);
-    if (!ec || !ec.messages.some(m => m.id === editingState.msgId)){
-      clearEditMode(false);
+    if (hasComposer){
+      orphanedDraft = { fromChatId: orphanFrom, text: promptEl.value, images: pendingImages.slice() };
+      draftChatId = orphanFrom;
+      activeErrorMsg = lang === "ko"
+        ? "오류: 작성 중이던 대화가 다른 탭에서 삭제되었습니다. 초안을 현재 대화로 이동하거나 폐기할 때까지 전송이 차단됩니다."
+        : "Error: The chat for your draft was deleted in another tab. Sending is blocked until you move the draft to the current chat or discard it.";
+      const b = $("loadBanner");
+      if (b){ b.textContent = activeErrorMsg; b.classList.add("show"); }
+      renderOrphanBanner();
+    } else {
+      clearOrphanDraft(false);
+      loadComposerDraftFor(activeChatId);
     }
   }
   renderSidebar();

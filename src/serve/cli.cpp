@@ -453,12 +453,16 @@ void apply_serve_bundle_discovery(Args& a) {
   if (no_drafter) {
     // Normalize CLI/env off-sentinels to `no-drafter=1` so backends never interpret "off" as a drafter file path.
     a.opt.erase("drafter");
+    a.opt.erase("drafter-auto");
     a.opt.erase("dflash2-dir");
     a.opt["no-drafter"] = "1";
   }
   const bool mmproj_env_set = env_mmproj && !env_mmproj->empty() && !is_off_val(*env_mmproj);
   const bool drafter_env_set = env_drafter && !env_drafter->empty() && !is_off_val(*env_drafter);
   const bool dflash2_env_set = env_dflash2 && !env_dflash2->empty() && !is_off_val(*env_dflash2);
+  // P1-2: Capture explicit user drafter status BEFORE auto-discovery runs so auto-discovered sibling `mtp.vxd`
+  // (`drafter-auto=1`) coexists with a co-located compatible HF `DFlash2-DMTP/` dir, while explicit `--drafter` still wins!
+  const bool user_explicit_drafter = a.has("drafter") || drafter_env_set;
 
   const std::string raw = a.has("model") ? a.get("model") : (!a.pos.empty() ? a.pos[0] : std::string());
   if (raw.empty()) return;
@@ -470,11 +474,15 @@ void apply_serve_bundle_discovery(Args& a) {
   const std::string resolved = path_to_utf8(b.model_path);
   if (a.has("model")) a.opt["model"] = resolved;
   else if (!a.pos.empty()) a.pos[0] = resolved;
-  if (!no_drafter && !a.has("drafter") && !drafter_env_set && !b.drafter_path.empty()) {
+  if (!no_drafter && !user_explicit_drafter && !b.drafter_path.empty()) {
     a.opt["drafter"] = path_to_utf8(b.drafter_path);
+    a.opt["drafter-auto"] = "1";
+  } else {
+    a.opt.erase("drafter-auto");
   }
-  // P1-3: Never auto-populate `dflash2-dir` when user explicitly specified `--drafter` or `VX_DRAFTER`!
-  if (!no_drafter && !a.has("drafter") && !drafter_env_set && !a.has("dflash2-dir") && !dflash2_env_set &&
+  // P1-2 & P1-3: Explicit user `--drafter` / `VX_DRAFTER` blocks auto `dflash2-dir`, while auto-discovered
+  // sibling `mtp.vxd` (`drafter-auto=1`) allows co-located compatible HF `DFlash2-DMTP/` to activate alongside it!
+  if (!no_drafter && !user_explicit_drafter && !a.has("dflash2-dir") && !dflash2_env_set &&
       !b.dflash_dir.empty()) {
     a.opt["dflash2-dir"] = path_to_utf8(b.dflash_dir);
   }
@@ -2083,44 +2091,17 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     }
     Args next_a = cur_args;
     bool from_initial_preset = false;
-    if (auto cat_it = catalog_map.find(req_model); cat_it != catalog_map.end()) {
-      // Trusted `--models-dir` catalog lookup by model ID
-      next_a.opt.erase("model");
-      next_a.opt.erase("model-id");
-      next_a.opt.erase("drafter");
-      next_a.opt.erase("dflash2-dir");
-      next_a.opt.erase("no-external-mmproj");
-      next_a.opt.erase("mmproj-auto");
-      const auto& b = cat_it->second;
-      const std::string new_model = path_to_utf8(b.model_path);
-      next_a.opt["model-id"] = b.model_id;
-      if (effective_no_drafter) {
-        next_a.opt["no-drafter"] = "1";
-      } else {
-        next_a.opt.erase("no-drafter");
-        if (!b.drafter_path.empty()) next_a.opt["drafter"] = path_to_utf8(b.drafter_path);
-        if (!b.dflash_dir.empty()) next_a.opt["dflash2-dir"] = path_to_utf8(b.dflash_dir);
+    std::string resolved_pos0 = next_a.pos.empty() ? std::string{} : next_a.pos[0];
+    const std::string init_pos0 = init_args_copy.pos.empty() ? std::string{} : init_args_copy.pos[0];
+    if (resolve_serve_catalog_or_initial_opts(req_model, init_id_copy, init_args_copy.opt, init_pos0, catalog_map,
+                                              effective_no_drafter, effective_no_vision, next_a.opt, resolved_pos0,
+                                              &from_initial_preset)) {
+      if (from_initial_preset) {
+        next_a = init_args_copy;
+      } else if (!resolved_pos0.empty()) {
+        if (next_a.pos.empty()) next_a.pos.push_back(resolved_pos0);
+        else next_a.pos[0] = resolved_pos0;
       }
-      if (effective_no_vision) {
-        next_a.opt["mmproj"] = "off";
-        next_a.opt["no-vision"] = "1";
-        next_a.opt.erase("mmproj-auto");
-      } else if (!b.vision_path.empty()) {
-        next_a.opt["mmproj"] = path_to_utf8(b.vision_path);
-        next_a.opt["mmproj-auto"] = "1";
-        next_a.opt.erase("no-vision");
-      } else {
-        next_a.opt.erase("mmproj");
-        next_a.opt.erase("mmproj-auto");
-        next_a.opt.erase("no-vision");
-        if (b.vision_external_suppressed) next_a.opt["no-external-mmproj"] = "1";
-      }
-      if (next_a.pos.empty()) next_a.pos.push_back(new_model);
-      else next_a.pos[0] = new_model;
-    } else if (!init_id_copy.empty() && req_model == init_id_copy) {
-      // Reload the server's initial model by its public model_id (supports single-model unload->reload & --alias round-trip).
-      next_a = init_args_copy;
-      from_initial_preset = true;
     } else {
       std::error_code ec;
       const bool path_exists = fs::exists(utf8_path(req_model), ec) && !ec;
@@ -2159,6 +2140,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       next_a.opt.erase("model");
       next_a.opt.erase("model-id");
       next_a.opt.erase("drafter");
+      next_a.opt.erase("drafter-auto");
       next_a.opt.erase("dflash2-dir");
       next_a.opt.erase("no-external-mmproj");
       next_a.opt.erase("mmproj-auto");
@@ -2204,6 +2186,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       const std::string d = j["drafter"].get<std::string>();
       if (d.empty() || is_off_serve(d)) {
         next_a.opt.erase("drafter");
+        next_a.opt.erase("drafter-auto");
         next_a.opt.erase("dflash2-dir");
         next_a.opt["no-drafter"] = "1";
       } else {
@@ -2218,6 +2201,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
           }
         }
         next_a.opt.erase("no-drafter");
+        next_a.opt.erase("drafter-auto");
         next_a.opt.erase("dflash2-dir");
         next_a.opt["drafter"] = d;
       }
@@ -4910,6 +4894,65 @@ std::map<std::string, std::string> resolve_serve_bundle_opts(int argc, char** ar
   Args a = parse(argc, argv, from);
   apply_serve_bundle_discovery(a);
   return a.opt;
+}
+
+bool resolve_serve_catalog_or_initial_opts(
+    const std::string& req_model,
+    const std::string& initial_model_id,
+    const std::map<std::string, std::string>& initial_opt,
+    const std::string& initial_pos0,
+    const std::map<std::string, DiscoveredServeBundle>& catalog_map,
+    bool effective_no_drafter,
+    bool effective_no_vision,
+    std::map<std::string, std::string>& out_opt,
+    std::string& out_pos0,
+    bool* out_from_initial) {
+  if (out_from_initial) *out_from_initial = false;
+  if (!initial_model_id.empty() && req_model == initial_model_id) {
+    // P1-1: Prioritize verified initial model preset BEFORE `catalog_map` lookup so reloading the initial
+    // model (even when it also exists inside `--models-dir`) preserves explicit `--drafter`, `--mmproj`, etc.!
+    out_opt = initial_opt;
+    out_pos0 = initial_pos0;
+    if (out_from_initial) *out_from_initial = true;
+    return true;
+  }
+  const auto cat_it = catalog_map.find(req_model);
+  if (cat_it == catalog_map.end()) return false;
+  out_opt.erase("model");
+  out_opt.erase("model-id");
+  out_opt.erase("drafter");
+  out_opt.erase("drafter-auto");
+  out_opt.erase("dflash2-dir");
+  out_opt.erase("no-external-mmproj");
+  out_opt.erase("mmproj-auto");
+  const auto& b = cat_it->second;
+  out_pos0 = path_to_utf8(b.model_path);
+  out_opt["model-id"] = b.model_id;
+  if (effective_no_drafter) {
+    out_opt["no-drafter"] = "1";
+  } else {
+    out_opt.erase("no-drafter");
+    if (!b.drafter_path.empty()) {
+      out_opt["drafter"] = path_to_utf8(b.drafter_path);
+      out_opt["drafter-auto"] = "1";
+    }
+    if (!b.dflash_dir.empty()) out_opt["dflash2-dir"] = path_to_utf8(b.dflash_dir);
+  }
+  if (effective_no_vision) {
+    out_opt["mmproj"] = "off";
+    out_opt["no-vision"] = "1";
+    out_opt.erase("mmproj-auto");
+  } else if (!b.vision_path.empty()) {
+    out_opt["mmproj"] = path_to_utf8(b.vision_path);
+    out_opt["mmproj-auto"] = "1";
+    out_opt.erase("no-vision");
+  } else {
+    out_opt.erase("mmproj");
+    out_opt.erase("mmproj-auto");
+    out_opt.erase("no-vision");
+    if (b.vision_external_suppressed) out_opt["no-external-mmproj"] = "1";
+  }
+  return true;
 }
 
 void usage() {
