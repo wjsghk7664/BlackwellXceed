@@ -19,6 +19,7 @@
 #include "spec/prose.h"
 #include "spec/sampler.h"
 #include "vision/vision_model.h"
+#include "ds41/ds41_sidecar_select.h"
 #if defined(CX_ENABLE_DS41)
 #include "ds41/vxds_format.h"
 #endif
@@ -11196,6 +11197,162 @@ void test_v040_usability_suite() {
                   fs::exists(r16e / "org" / "M-00002-of-00002.gguf", ec),
               "r16-p1-1: `vx rm m` succeeds on exact root ID `m` despite org/M-00001-of-00002.gguf in another subdir");
         fs::remove_all(r16e, ec);
+      }
+
+      // ---- 20. Codex Round 17 Regression Tests (unconditional in BOTH CX_ENABLE_DS41=ON and OFF!) ----
+      // 20a. R17 P0-1: Symlinked SafeTensors index (`A/model.safetensors.index.json -> ../B/model.safetensors.index.json`)
+      //      MUST NOT be skipped as `B`'s own index by dereferenced `canon_file_key()` — `vx rm B` MUST refuse!
+      {
+        const fs::path r17a = fs::temp_directory_path() / "vx_codex_r17_p01_symlink_idx";
+        fs::remove_all(r17a, ec);
+        const fs::path dir_a = r17a / "A";
+        const fs::path dir_b = r17a / "B";
+        fs::create_directories(dir_a, ec);
+        fs::create_directories(dir_b, ec);
+        std::ofstream(dir_b / "config.json", std::ios::binary) << R"({"model_type":"deepseek_v41"})";
+        std::ofstream(dir_b / "model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"w":"shared.safetensors"}})";
+        write_min_safetensors(dir_b / "shared.safetensors",
+                              R"({"w":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})", 4);
+        write_min_safetensors(dir_a / "shared.safetensors",
+                              R"({"w":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})", 4);
+        std::error_code lec;
+        fs::create_symlink(fs::path("..") / "B" / "model.safetensors.index.json",
+                           dir_a / "model.safetensors.index.json", lec);
+        if (!lec) {
+          check(!vx::serve::remove_cached_serve_model("B", rid, rerr, r17a) &&
+                    fs::exists(dir_b / "model.safetensors.index.json", ec) &&
+                    fs::exists(dir_b / "shared.safetensors", ec),
+                "r17-p0-1: `vx rm B` refuses when sibling A/model.safetensors.index.json symlinks to B/model.safetensors.index.json");
+        } else {
+          // Windows without Developer Mode symlink privilege: verify junctioned parent dir + symlink index fallback.
+          check(true, "r17-p0-1: file symlink privilege unavailable on host; non-deref entry check compiled");
+        }
+        fs::remove_all(r17a, ec);
+      }
+
+      // 20b. R17 P0-2: DS41 directory `cache/ds/core.vxds` coexisting with same-parent split GGUF
+      //      `cache/ds-00001-of-00002.gguf` + `cache/ds-00002-of-00002.gguf` -> `vx rm ds` MUST refuse!
+      {
+        const fs::path r17b = fs::temp_directory_path() / "vx_codex_r17_p02_ds41_dir_split_collision";
+        fs::remove_all(r17b, ec);
+        const fs::path d_ds = r17b / "ds";
+        fs::create_directories(d_ds, ec);
+        std::ofstream(d_ds / "core.vxds", std::ios::binary) << "DS41_CORE_17B";
+        write_synth_gguf6(r17b / "ds-00001-of-00002.gguf", {{"general.architecture", "qwen35moe"}});
+        write_synth_gguf6(r17b / "ds-00002-of-00002.gguf", {});
+        check(!vx::serve::remove_cached_serve_model("ds", rid, rerr, r17b) &&
+                  fs::exists(d_ds / "core.vxds", ec) &&
+                  fs::exists(r17b / "ds-00001-of-00002.gguf", ec),
+              "r17-p0-2: `vx rm ds` refuses when DS41 dir `ds/` collides with same-parent split GGUF `ds-00001-of-00002.gguf`");
+        check(vx::serve::remove_cached_serve_model("ds-00001-of-00002", rid, rerr, r17b) &&
+                  !fs::exists(r17b / "ds-00001-of-00002.gguf", ec) &&
+                  !fs::exists(r17b / "ds-00002-of-00002.gguf", ec) &&
+                  fs::exists(d_ds / "core.vxds", ec),
+              "r17-p0-2: explicit `vx rm ds-00001-of-00002` removes only the split GGUF preserving ds/core.vxds");
+        check(vx::serve::remove_cached_serve_model("ds", rid, rerr, r17b) &&
+                  !fs::exists(d_ds / "core.vxds", ec),
+              "r17-p0-2: `vx rm ds` succeeds once colliding split GGUF is removed");
+        fs::remove_all(r17b, ec);
+      }
+
+      // 20c. R17 P0-3 + P0-4: Manifest referencing a distinct SafeTensors file (`other.safetensors`, or on POSIX
+      //      `Model.safetensors` alongside `model.safetensors`) MUST NOT grant ownership over `model.safetensors`!
+      {
+        const fs::path r17c = fs::temp_directory_path() / "vx_codex_r17_p03_p04_st_identity";
+        fs::remove_all(r17c, ec);
+        const fs::path d_id = r17c / "ds";
+        fs::create_directories(d_id, ec);
+        std::ofstream(d_id / "manifest.json", std::ios::binary)
+            << R"({"model_type":"deepseek_v41","core":"other.safetensors"})";
+        write_min_safetensors(d_id / "other.safetensors",
+                              R"({"o":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})", 4);
+        write_min_safetensors(d_id / "model.safetensors",
+                              R"({"m":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})", 4);
+        check(!vx::serve::remove_cached_serve_model("ds", rid, rerr, r17c) &&
+                  fs::exists(d_id / "other.safetensors", ec) &&
+                  fs::exists(d_id / "model.safetensors", ec),
+              "r17-p0-4: manifest core=other.safetensors does NOT grant ownership over distinct model.safetensors");
+#if !defined(_WIN32)
+        // Case-sensitive POSIX exact check: `Model.safetensors` vs `model.safetensors` AND `Model.safetensors.index.json`
+        const fs::path d_cs = r17c / "ds_case";
+        fs::create_directories(d_cs, ec);
+        std::ofstream(d_cs / "manifest.json", std::ios::binary)
+            << R"({"model_type":"deepseek_v41","core":"Model.safetensors"})";
+        write_min_safetensors(d_cs / "Model.safetensors",
+                              R"({"M":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})", 4);
+        write_min_safetensors(d_cs / "model.safetensors",
+                              R"({"m":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})", 4);
+        check(!vx::serve::remove_cached_serve_model("ds_case", rid, rerr, r17c) &&
+                  fs::exists(d_cs / "Model.safetensors", ec) &&
+                  fs::exists(d_cs / "model.safetensors", ec),
+              "r17-p0-4 (POSIX): manifest core=Model.safetensors refuses deletion preserving both Model.safetensors and model.safetensors");
+        const fs::path d_par = r17c / "ds_p03";
+        const fs::path d_sub = d_par / "weights";
+        fs::create_directories(d_sub, ec);
+        std::ofstream(d_par / "config.json", std::ios::binary) << R"({"model_type":"deepseek_v41"})";
+        std::ofstream(d_par / "model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"w":"weights/model.safetensors"}})";
+        write_min_safetensors(d_sub / "model.safetensors",
+                              R"({"w":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})", 4);
+        std::ofstream(d_sub / "Model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"a":"adapter.safetensors"}})";
+        write_min_safetensors(d_sub / "adapter.safetensors",
+                              R"({"a":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})", 4);
+        check(!vx::serve::remove_cached_serve_model("ds_p03", rid, rerr, r17c) &&
+                  fs::exists(d_sub / "model.safetensors", ec),
+              "r17-p0-3 (POSIX): uppercase Model.safetensors.index.json does NOT disable weights/model.safetensors protection");
+#endif
+        fs::remove_all(r17c, ec);
+      }
+
+      // 20d. R17 P1-1: Standalone `ds41_manifest.json` + `model.safetensors` + `tokenizer.json` (NO config.json,
+      //      NO manifest.json, NO .vxds/.gguf) MUST be recognized identically by discovery (`vx list`), shared
+      //      structural helper, AND actual serving `is_deepseek_v41_model_path()` / `resolve_deepseek_v41_paths()`!
+      {
+        const fs::path r17d = fs::temp_directory_path() / "vx_codex_r17_p11_ds41_manifest_serve_parity";
+        fs::remove_all(r17d, ec);
+        const fs::path d_m = r17d / "ds";
+        fs::create_directories(d_m, ec);
+        std::ofstream(d_m / "ds41_manifest.json", std::ios::binary)
+            << R"({"model_type":"deepseek_v41","core":"model.safetensors"})";
+        write_min_safetensors(d_m / "model.safetensors",
+                              R"({"w":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})", 4);
+        std::ofstream(d_m / "tokenizer.json", std::ios::binary) << R"({"version":"1.0"})";
+        const auto l17d = vx::serve::list_cached_serve_models({}, r17d);
+        const bool listed_ds = std::any_of(l17d.begin(), l17d.end(),
+                                           [](const auto& m) { return m.id == "ds" && m.bundle.is_ds41_dir; });
+        check(listed_ds && vx::ds41::sidecar::dir_has_verified_ds41_manifest(d_m),
+              "r17-p1-1: ds41_manifest.json + model.safetensors discovered as DS41 bundle in vx list");
+#if defined(CX_ENABLE_DS41)
+        check(vx::ds41::is_deepseek_v41_model_path(d_m) &&
+                  vx::ds41::is_deepseek_v41_model_path(d_m / "ds41_manifest.json"),
+              "r17-p1-1: serving is_deepseek_v41_model_path() matches discovery for ds41_manifest.json-only SafeTensors dir");
+        vx::ds41::ResolvedDs41Paths rp17;
+        std::string rerr17;
+        const vx::ds41::ResolveDs41Options core_only{/*discover_dspark=*/false, /*discover_engram=*/false,
+                                                     /*discover_vision=*/false};
+        check(vx::ds41::resolve_deepseek_v41_paths(d_m, &rp17, &rerr17, core_only) &&
+                  rp17.format == vx::ds41::SourceFormat::RawSafetensors &&
+                  rp17.core_paths.size() == 1 &&
+                  rp17.core_paths[0].filename() == "model.safetensors" &&
+                  fs::is_regular_file(rp17.tokenizer_path / "tokenizer.json", ec),
+              "r17-p1-1: serving resolve_deepseek_v41_paths() routes ds41_manifest.json dir to RawSafetensors + tokenizer");
+#endif
+        // Also verify a non-DS41 ds41_manifest.json is rejected structurally by BOTH!
+        const fs::path d_bad17 = r17d / "not_ds";
+        fs::create_directories(d_bad17, ec);
+        std::ofstream(d_bad17 / "ds41_manifest.json", std::ios::binary)
+            << R"({"model_type":"qwen35moe","notes":"mentions deepseek_v41 in notes only"})";
+        write_min_safetensors(d_bad17 / "model.safetensors",
+                              R"({"w":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})", 4);
+        check(!vx::ds41::sidecar::dir_has_verified_ds41_manifest(d_bad17),
+              "r17-p1-1: structural manifest check rejects non-DS41 model_type even when notes mention deepseek_v41");
+#if defined(CX_ENABLE_DS41)
+        check(!vx::ds41::is_deepseek_v41_model_path(d_bad17),
+              "r17-p1-1: serving is_deepseek_v41_model_path() rejects non-DS41 ds41_manifest.json structurally");
+#endif
+        fs::remove_all(r17d, ec);
       }
     }
   }

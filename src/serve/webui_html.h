@@ -666,6 +666,33 @@ function hasFailedReadForDraft(did, maxSeq = Infinity){
 function clearFailedReadsForDraft(did){
   if (did) failedReadsByDraft.delete(did);
 }
+// P2 (R17): When a user explicitly re-attaches a previously failed filename and it reads cleanly,
+// clear only earlier failures of that same filename so valid re-attach doesn't trigger a spurious block!
+function clearFailedReadByName(did, name, okSeq){
+  if (!did || !name) return false;
+  const arr = failedReadsByDraft.get(did);
+  if (!arr || !arr.length) return false;
+  const rest = arr.filter(x => !(x.name === name && x.seq < okSeq));
+  if (rest.length === arr.length) return false;
+  if (rest.length) failedReadsByDraft.set(did, rest);
+  else failedReadsByDraft.delete(did);
+  return true;
+}
+// P1-2 (R17): Single shared draft-presence predicate including `hasFailedReadForDraft(did)` so
+// follow-up drafts carrying a failed image read are NEVER overwritten as "empty"!
+function draftHasState(text, images, did, trimText = false){
+  const hasTxt = trimText ? Boolean((text || "").trim()) : Boolean(text);
+  return hasTxt || Boolean(images && images.length) ||
+         hasPendingReadForDraft(did) || hasFailedReadForDraft(did);
+}
+function clearActiveErrorIfNoDraftAlert(){
+  const curDid = orphanedDraft
+    ? orphanedDraft.id
+    : (editingState ? editingState.draftId : getPlainDraftId(activeChatId));
+  if (!orphanedDraft && !hasFailedReadForDraft(curDid)){
+    activeErrorMsg = "";
+  }
+}
 function transferFailedReads(fromDid, toDid){
   if (!fromDid || !toDid || fromDid === toDid) return;
   const src = failedReadsByDraft.get(fromDid);
@@ -701,8 +728,7 @@ function syncRemoteTombstones(){
 // in `recoveredDrafts` under their own unique `draftId` so zero text or in-flight images are lost or cross-mixed!
 function stashRecoveredDraft(entry){
   if (!entry || !entry.id) return false;
-  const hasContent = Boolean((entry.text || "").trim() || (entry.images && entry.images.length) || hasPendingReadForDraft(entry.id));
-  if (!hasContent) return false;
+  if (!draftHasState(entry.text, entry.images, entry.id, true)) return false;
   for (const rec of activeReads){
     if (!rec.cancelled && rec.draftId === entry.id){
       rec.ownerKind = "recovered";
@@ -868,11 +894,7 @@ function exitEditMode(mode = "discard", maxCancelSeq = Infinity){
     if (prevEd && prevEd.chatId && isChatDeleted(prevEd.chatId)){
       // P0-5 (R9): Target chat was remotely deleted before `storage` event arrived -> promote `stashed` plain
       // draft (text + images + in-flight reads) through unified remote-delete recovery instead of discarding it!
-      const hasStashed = Boolean(
-        stashed &&
-        ((stashed.text || "").trim() || (stashed.images && stashed.images.length) ||
-         hasPendingReadForDraft(stashed.draftId))
-      );
+      const hasStashed = Boolean(stashed && draftHasState(stashed.text, stashed.images, stashed.draftId, true));
       if (hasStashed){
         if (stashed.draftId) plainDraftIds.set(prevEd.chatId, stashed.draftId);
         promptEl.value = stashed.text || "";
@@ -892,7 +914,7 @@ function exitEditMode(mode = "discard", maxCancelSeq = Infinity){
       if (stashed.draftId) plainDraftIds.set(activeChatId, stashed.draftId);
       promptEl.value = stashed.text || "";
       pendingImages = cloneImagesWithSeqs(stashed.images || []);
-      const hasRestored = Boolean(promptEl.value || pendingImages.length || hasPendingReadForDraft(stashed.draftId));
+      const hasRestored = draftHasState(promptEl.value, pendingImages, stashed.draftId, false);
       draftChatId = hasRestored ? activeChatId : "";
       if (promptEl.value || pendingImages.length){
         chatDrafts.set(activeChatId, { text: promptEl.value, images: cloneImagesWithSeqs(pendingImages) });
@@ -976,7 +998,7 @@ function moveOrphanDraftTo(targetId){
   }
   draftChatId = (promptEl.value || pendingImages.length || transferredPending > 0) ? targetId : "";
   draftEpoch++;
-  activeErrorMsg = "";
+  clearActiveErrorIfNoDraftAlert();
   const b = $("loadBanner");
   if (b) b.classList.remove("show");
   renderImageStrip();
@@ -1002,11 +1024,9 @@ function handleActiveChatRemotelyDeleted(prevActive){
     ? orphanedDraft.id
     : (prevEd ? prevEd.draftId : getPlainDraftId(orphanFrom));
   const hasActiveRead = hasPendingReadForDraft(activeDraftId);
-  const hasComposer = Boolean(promptEl.value.trim() || pendingImages.length || hasActiveRead);
+  const hasComposer = draftHasState(promptEl.value, pendingImages, activeDraftId, true);
   const hasStashedPlain = Boolean(
-    stashedPlain &&
-    ((stashedPlain.text || "").trim() || (stashedPlain.images && stashedPlain.images.length) ||
-     hasPendingReadForDraft(stashedPlain.draftId))
+    stashedPlain && draftHasState(stashedPlain.text, stashedPlain.images, stashedPlain.draftId, true)
   );
   activeChatId = chats[0].id;
   if (hasComposer){
@@ -1113,7 +1133,7 @@ function renderOrphanBanner(){
   dc.textContent = lang === "ko" ? "초안 폐기" : "Discard";
   dc.onclick = () => {
     clearOrphanDraft(true);
-    activeErrorMsg = "";
+    clearActiveErrorIfNoDraftAlert();
     const b = $("loadBanner");
     if (b) b.classList.remove("show");
     // P0-5: Immediately restore the active chat's stored draft so switching away never wipes chatDrafts[activeChatId]!
@@ -1509,7 +1529,7 @@ function renderImageStrip(){
       removeImageAt(pendingImages, i);
       if (orphanedDraft){
         orphanedDraft.images = cloneImagesWithSeqs(pendingImages);
-        if (!promptEl.value.trim() && !pendingImages.length && !hasPendingReadForDraft(orphanedDraft.id)){
+        if (!draftHasState(promptEl.value, pendingImages, orphanedDraft.id, true)){
           clearOrphanDraft(false);
           loadComposerDraftFor(activeChat().id);
           return;
@@ -1600,6 +1620,15 @@ function addImageFiles(files){
         if (b){ b.textContent = activeErrorMsg; b.classList.add("show"); }
         rec.finish(false);
         return;
+      }
+      if (clearFailedReadByName(rec.draftId, rec.fileName, rec.seq) &&
+          !hasFailedReadForDraft(rec.draftId) && !orphanedDraft){
+        const curDid = editingState ? editingState.draftId : getPlainDraftId(activeChatId);
+        if (rec.draftId === curDid){
+          activeErrorMsg = "";
+          const b = $("loadBanner");
+          if (b) b.classList.remove("show");
+        }
       }
       if (rec.ownerKind === "parked"){
         const pd = parkedDrafts.get(rec.draftId);
@@ -1765,7 +1794,7 @@ async function ensureModelLoaded(modelId){
     banner.classList.add("show");
     throw new Error(`Failed to load model '${modelId}' (HTTP ${r.status}): ${errTxt}`);
   }
-  activeErrorMsg = "";
+  clearActiveErrorIfNoDraftAlert();
   await pollStatus();
   return true;
 }
@@ -1780,7 +1809,7 @@ async function ensureModelLoaded(modelId){
   const streamEditEpoch = (opts && typeof opts.expectedEditEpoch === "number" && Number.isFinite(opts.expectedEditEpoch))
     ? opts.expectedEditEpoch
     : (Number(startChat.editEpoch) || 0);
-  activeErrorMsg = "";
+  clearActiveErrorIfNoDraftAlert();
   const apiMessages = [];
   const sys = ($("sysPrompt").value || "").trim();
   if (sys) apiMessages.push({ role: "system", content: sys });
@@ -2137,7 +2166,7 @@ async function ensureModelLoaded(modelId){
   const postDetachEpoch = draftEpoch;
 
   sendingPending = true;
-  activeErrorMsg = "";
+  clearActiveErrorIfNoDraftAlert();
   const uMsgId = makeMsgId();
   let abortReason = "";
   try {
@@ -2207,13 +2236,12 @@ async function ensureModelLoaded(modelId){
 
     const storedFollowup = chatDrafts.get(cId);
     const hasFollowup =
-      (activeChatId === cId && (Boolean(promptEl.value) || pendingImages.length > 0)) ||
-      Boolean(storedFollowup && (storedFollowup.text || (storedFollowup.images && storedFollowup.images.length))) ||
-      hasPendingReadForDraft(followupDraftId);
+      (activeChatId === cId && draftHasState(promptEl.value, pendingImages, followupDraftId, false)) ||
+      Boolean(storedFollowup && draftHasState(storedFollowup.text, storedFollowup.images, followupDraftId, false)) ||
+      hasPendingReadForDraft(followupDraftId) ||
+      hasFailedReadForDraft(followupDraftId);
     const hasSavedPlain = Boolean(
-      parkedPlain &&
-      ((parkedPlain.text || "").trim() || (parkedPlain.images && parkedPlain.images.length) ||
-       hasPendingReadForDraft(parkedPlain.id))
+      parkedPlain && draftHasState(parkedPlain.text, parkedPlain.images, parkedPlain.id, true)
     );
     if (abortReason){
       const recoveredSubmitImgs = cloneImagesWithSeqs(parkedSubmit.images);
@@ -2386,6 +2414,9 @@ async function ensureModelLoaded(modelId){
 promptEl.addEventListener("keydown", e => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229){
     e.preventDefault();
+    // P0-5 (R17): Ignore key auto-repeat on Enter so holding Enter after a read-failure abort NEVER
+    // immediately fires a second send that drops the failed image or truncates edited history!
+    if (e.repeat) return;
     sendOrStop();
   }
 });
@@ -2393,7 +2424,7 @@ promptEl.addEventListener("input", () => {
   draftEpoch++;
   if (orphanedDraft){
     orphanedDraft.text = promptEl.value;
-    if (!promptEl.value.trim() && !pendingImages.length && !hasPendingReadForDraft(orphanedDraft.id)){
+    if (!draftHasState(promptEl.value, pendingImages, orphanedDraft.id, true)){
       clearOrphanDraft(false);
       loadComposerDraftFor(activeChat().id);
       return;
@@ -2472,7 +2503,7 @@ $("modelSelect").onchange = async () => {
   const id = $("modelSelect").value;
   const st = modelLoadState.get(id);
   if (!id || (serverInfo.loaded !== false && st !== false && id === serverInfo.model)) return;
-  activeErrorMsg = "";
+  clearActiveErrorIfNoDraftAlert();
   try {
     $("loadBanner").textContent = t("loadingModel") + " (" + id + ")";
     $("loadBanner").classList.add("show");

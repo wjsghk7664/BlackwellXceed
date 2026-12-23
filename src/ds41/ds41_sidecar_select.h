@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -394,6 +395,147 @@ inline IndependentAuxResolution resolve_aux_roles_independent(
   (void)find_sidecar_gguf(dir, {"vision", "mmproj"}, own_core_paths, own_cores, other_cores, "Vision",
                           &res.vision_path, nullptr, &res.ambiguous_refs);
   return res;
+}
+
+// P1-1 (R17): Shared structural DS41 manifest/model_type recognition used identically by BOTH
+// `src/serve/bundle_discovery.cpp` (discovery & safe deletion) AND `src/ds41/vxds_format.cpp`
+// (`is_deepseek_v41_model_path()` / serving `load_model()`), active in BOTH `CX_ENABLE_DS41=ON` and `OFF`!
+inline bool is_verified_ds41_model_type(const std::string& lower_val) {
+  return lower_val == "deepseek_v4" || lower_val == "deepseek_v41" ||
+         lower_val == "deepseek_v4_1" || starts_with(lower_val, "deepseek_v4") ||
+         lower_val == "vxds";
+}
+
+inline bool is_verified_ds41_manifest_file(const std::filesystem::path& jp) {
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(jp, ec) || ec) return false;
+  std::ifstream in(jp, std::ios::binary);
+  if (!in) return false;
+  constexpr size_t kMaxBytes = 256 * 1024;
+  std::string raw(kMaxBytes, '\0');
+  in.read(raw.data(), static_cast<std::streamsize>(kMaxBytes));
+  raw.resize(static_cast<size_t>(in.gcount()));
+  if (raw.empty()) return false;
+  size_t pos = 0;
+  if (raw.size() >= 3 &&
+      static_cast<unsigned char>(raw[0]) == 0xEF &&
+      static_cast<unsigned char>(raw[1]) == 0xBB &&
+      static_cast<unsigned char>(raw[2]) == 0xBF) {
+    pos = 3;
+  }
+  const size_t n = raw.size();
+  auto skip_ws = [&]() {
+    while (pos < n && (raw[pos] == ' ' || raw[pos] == '\t' || raw[pos] == '\r' || raw[pos] == '\n')) ++pos;
+  };
+  auto parse_str = [&](std::string& out) -> bool {
+    skip_ws();
+    if (pos >= n || raw[pos] != '"') return false;
+    ++pos;
+    out.clear();
+    while (pos < n) {
+      const char c = raw[pos++];
+      if (c == '"') return true;
+      if (c == '\\') {
+        if (pos >= n) return false;
+        const char e = raw[pos++];
+        switch (e) {
+          case '"': case '\\': case '/': out.push_back(e); break;
+          case 'b': out.push_back('\b'); break;
+          case 'f': out.push_back('\f'); break;
+          case 'n': out.push_back('\n'); break;
+          case 'r': out.push_back('\r'); break;
+          case 't': out.push_back('\t'); break;
+          case 'u':
+            if (pos + 4 > n) return false;
+            pos += 4;
+            out.push_back('?');
+            break;
+          default: return false;
+        }
+      } else {
+        out.push_back(c);
+      }
+    }
+    return false;
+  };
+  auto skip_val = [&](auto&& self, int depth) -> bool {
+    if (depth > 32) return false;
+    skip_ws();
+    if (pos >= n) return false;
+    const char c = raw[pos];
+    if (c == '"') {
+      std::string dummy;
+      return parse_str(dummy);
+    }
+    if (c == '{') {
+      ++pos;
+      skip_ws();
+      if (pos < n && raw[pos] == '}') { ++pos; return true; }
+      while (pos < n) {
+        std::string dk;
+        if (!parse_str(dk)) return false;
+        skip_ws();
+        if (pos >= n || raw[pos] != ':') return false;
+        ++pos;
+        if (!self(self, depth + 1)) return false;
+        skip_ws();
+        if (pos < n && raw[pos] == ',') { ++pos; continue; }
+        if (pos < n && raw[pos] == '}') { ++pos; return true; }
+        return false;
+      }
+      return false;
+    }
+    if (c == '[') {
+      ++pos;
+      skip_ws();
+      if (pos < n && raw[pos] == ']') { ++pos; return true; }
+      while (pos < n) {
+        if (!self(self, depth + 1)) return false;
+        skip_ws();
+        if (pos < n && raw[pos] == ',') { ++pos; continue; }
+        if (pos < n && raw[pos] == ']') { ++pos; return true; }
+        return false;
+      }
+      return false;
+    }
+    while (pos < n && raw[pos] != ',' && raw[pos] != '}' && raw[pos] != ']' &&
+           raw[pos] != ' ' && raw[pos] != '\t' && raw[pos] != '\r' && raw[pos] != '\n') {
+      ++pos;
+    }
+    return true;
+  };
+
+  skip_ws();
+  if (pos >= n || raw[pos] != '{') return false;
+  ++pos;
+  skip_ws();
+  if (pos < n && raw[pos] == '}') return false;
+  while (pos < n) {
+    std::string key;
+    if (!parse_str(key)) return false;
+    skip_ws();
+    if (pos >= n || raw[pos] != ':') return false;
+    ++pos;
+    skip_ws();
+    const bool is_type_key = (key == "model_type" || key == "architecture" || key == "arch" || key == "format");
+    if (is_type_key && pos < n && raw[pos] == '"') {
+      std::string val;
+      if (!parse_str(val)) return false;
+      if (is_verified_ds41_model_type(to_lower_ascii(val))) return true;
+    } else {
+      if (!skip_val(skip_val, 0)) return false;
+    }
+    skip_ws();
+    if (pos < n && raw[pos] == ',') { ++pos; continue; }
+    if (pos < n && raw[pos] == '}') return false;
+    return false;
+  }
+  return false;
+}
+
+inline bool dir_has_verified_ds41_manifest(const std::filesystem::path& dir) {
+  return is_verified_ds41_manifest_file(dir / "ds41_manifest.json") ||
+         is_verified_ds41_manifest_file(dir / "manifest.json");
 }
 
 }  // namespace vx::ds41::sidecar

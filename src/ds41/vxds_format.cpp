@@ -815,7 +815,7 @@ bool is_safetensors_entrypoint_filename(const std::filesystem::path& p) {
 
 bool is_dir_metadata_json_filename(const std::filesystem::path& p) {
   const std::string fn = to_lower_ascii(p.filename().string());
-  return fn == "config.json" || fn == "manifest.json";
+  return fn == "config.json" || fn == "manifest.json" || fn == "ds41_manifest.json";
 }
 
 }  // namespace
@@ -848,8 +848,9 @@ bool is_deepseek_v41_model_path(const std::filesystem::path& path) {
         return true;
       }
     }
-    const auto man_txt = read_small_file_text(norm_dir / "manifest.json", 65536);
-    if (!man_txt.empty() && man_txt.find("deepseek_v41") != std::string::npos) {
+    // P1-1 (R17): Use the exact same structural manifest validator as `bundle_discovery.cpp`
+    // (supporting BOTH `ds41_manifest.json` and `manifest.json`) so discovery & serving agree 100%!
+    if (sidecar::dir_has_verified_ds41_manifest(norm_dir)) {
       return true;
     }
     for (const auto& ent : std::filesystem::directory_iterator(norm_dir, ec)) {
