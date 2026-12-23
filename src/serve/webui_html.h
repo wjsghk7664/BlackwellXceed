@@ -409,6 +409,7 @@ let abortCtrl = null;
 let sendingPending = false;
 let draftEpoch = 0;
 let activeStream = null;  // { chatId, msgId, replyTo, editEpoch, replaceMsgId }
+let renderedChatSnapshot = null;  // { chatId, editEpoch, msgIds } — immutable snapshot frozen inside renderChat()
 let activeErrorMsg = "";
 let serverInfo = { model: "", loaded: true, vision: false, max_context: 4096 };
 let modelLoadState = new Map();
@@ -637,8 +638,11 @@ function moveRecoveredDraftTo(did, targetId){
   if (!did || !targetId) return;
   const idx = recoveredDrafts.findIndex(e => e.id === did);
   if (idx === -1) return;
-  const entry = recoveredDrafts.splice(idx, 1)[0];
-  const targetPlainId = getPlainDraftId(targetId);
+  const entry = recoveredDrafts[idx];
+  const editingTarget = Boolean(editingState && editingState.chatId === targetId);
+  const targetPlainId = (editingTarget && savedPlainBeforeEdit && savedPlainBeforeEdit.chatId === targetId && savedPlainBeforeEdit.draftId)
+    ? savedPlainBeforeEdit.draftId
+    : getPlainDraftId(targetId);
   let transferred = 0;
   for (const rec of activeReads){
     if (!rec.cancelled && rec.draftId === entry.id){
@@ -649,7 +653,23 @@ function moveRecoveredDraftTo(did, targetId){
       transferred++;
     }
   }
-  if (!orphanedDraft && !editingState && activeChatId === targetId){
+  recoveredDrafts.splice(idx, 1);
+  if (editingTarget){
+    // P0-4 (R9): Target chat is currently in Edit mode -> merge moved text, images & in-flight reads directly
+    // into `savedPlainBeforeEdit` (and `chatDrafts`) so BOTH Cancel Edit and Submit Edit restore them intact!
+    const baseText = (savedPlainBeforeEdit && savedPlainBeforeEdit.chatId === targetId) ? (savedPlainBeforeEdit.text || "") : "";
+    const baseImgs = (savedPlainBeforeEdit && savedPlainBeforeEdit.chatId === targetId) ? (savedPlainBeforeEdit.images || []) : [];
+    const parts = [];
+    if (baseText) parts.push(baseText);
+    if (entry.text) parts.push(entry.text);
+    const mergedText = parts.join("\n\n");
+    const mergedImgs = baseImgs.concat(entry.images || []);
+    plainDraftIds.set(targetId, targetPlainId);
+    savedPlainBeforeEdit = { chatId: targetId, draftId: targetPlainId, text: mergedText, images: mergedImgs };
+    if (mergedText || mergedImgs.length){
+      chatDrafts.set(targetId, { text: mergedText, images: mergedImgs.slice() });
+    }
+  } else if (!orphanedDraft && !editingState && activeChatId === targetId){
     const parts = [];
     if (promptEl.value) parts.push(promptEl.value);
     if (entry.text) parts.push(entry.text);
@@ -726,7 +746,24 @@ function renderRecoveredBanner(){
 // finalized & cleared whenever `editingState` exits (never dangling after Edit conflict!).
 )HTML";
 
-    static constexpr std::string_view kPart3a = R"HTML(function exitEditMode(mode = "discard"){
+    static constexpr std::string_view kPart3a = R"HTML(// P0-5 + P1-1 (R9): Synchronously reconcile a remote deletion found in localStorage before the `storage` event
+// fires, so active drafts & in-flight `activeReads` are cleanly migrated to orphan/recovered owners without loss!
+function syncRemoteDeleteIfNeeded(targetCid){
+  if (!targetCid || !isChatDeleted(targetCid)) return false;
+  const latestRemote = readStoredState();
+  const latestMerged = mergeChatStates(chats, latestRemote.chats, deletedChats, latestRemote.tombs);
+  chats = latestMerged.chats;
+  deletedChats = latestMerged.tombs;
+  syncRemoteTombstones();
+  if (!chats.some(c => c.id === activeChatId)){
+    handleActiveChatRemotelyDeleted(activeChatId);
+    renderSidebar();
+    renderChat();
+    return true;
+  }
+  return false;
+}
+function exitEditMode(mode = "discard"){
   const prevEd = editingState;
   const stashed = savedPlainBeforeEdit;
   editingState = null;
@@ -738,6 +775,29 @@ function renderRecoveredBanner(){
   }
   if (mode === "restore"){
     draftEpoch++;
+    if (prevEd && prevEd.chatId && isChatDeleted(prevEd.chatId)){
+      // P0-5 (R9): Target chat was remotely deleted before `storage` event arrived -> promote `stashed` plain
+      // draft (text + images + in-flight reads) through unified remote-delete recovery instead of discarding it!
+      const hasStashed = Boolean(
+        stashed &&
+        ((stashed.text || "").trim() || (stashed.images && stashed.images.length) ||
+         hasPendingReadForDraft(stashed.draftId))
+      );
+      if (hasStashed){
+        if (stashed.draftId) plainDraftIds.set(prevEd.chatId, stashed.draftId);
+        promptEl.value = stashed.text || "";
+        pendingImages = (stashed.images || []).slice();
+        draftChatId = prevEd.chatId;
+      } else {
+        promptEl.value = "";
+        pendingImages = [];
+        draftChatId = "";
+      }
+      promptEl.style.height = "auto";
+      renderImageStrip();
+      syncRemoteDeleteIfNeeded(prevEd.chatId);
+      return stashed;
+    }
     if (stashed && stashed.chatId === activeChatId && !orphanedDraft && !isChatDeleted(activeChatId)){
       if (stashed.draftId) plainDraftIds.set(activeChatId, stashed.draftId);
       promptEl.value = stashed.text || "";
@@ -1094,13 +1154,23 @@ function renderSidebar(){
     edBtn.textContent = t("edit");
     edBtn.onclick = () => {
       if (abortCtrl || sendingPending) return;
-      // P0-2 (R8): Capture the rendered chat's `editEpoch` & `tailMsgIds` STRICTLY BEFORE merging localStorage
-      // so unseen remote follow-up messages `[newQ, newA]` are NEVER adopted into the edit baseline!
-      const prevChat = activeChat();
-      const prevChatId = prevChat.id;
-      const prevEpoch = Number(prevChat.editEpoch) || 0;
-      const prevIdx = prevChat.messages.findIndex(m => m.id === msg.id);
-      const prevTailIds = prevIdx >= 0 ? prevChat.messages.slice(prevIdx + 1).filter(m => !m.draft).map(m => m.id) : [];
+      // P0-3 (R9): Pin the edit baseline from `renderedChatSnapshot` (frozen inside `renderChat()`), NOT
+      // `activeChat()`, so async `saveChats()` merges from unrelated actions (e.g. deleting chat Z) that
+      // updated memory without re-rendering X NEVER adopt unseen `[newQ, newA]` into `tailMsgIds`!
+      const snap = (renderedChatSnapshot && renderedChatSnapshot.chatId === activeChatId)
+        ? renderedChatSnapshot
+        : (() => {
+            const fb = activeChat();
+            return {
+              chatId: fb.id,
+              editEpoch: Number(fb.editEpoch) || 0,
+              msgIds: fb.messages.filter(m => !m.draft && !m.hiddenForRegen).map(m => m.id)
+            };
+          })();
+      const prevChatId = snap.chatId;
+      const prevEpoch = snap.editEpoch;
+      const prevIdx = snap.msgIds.indexOf(msg.id);
+      const prevTailIds = prevIdx >= 0 ? snap.msgIds.slice(prevIdx + 1) : [];
 
       const latestRemote = readStoredState();
       const latestMerged = mergeChatStates(chats, latestRemote.chats, deletedChats, latestRemote.tombs);
@@ -1248,6 +1318,12 @@ function renderChat(){
   chatEl.innerHTML = "";
   const c = activeChat();
   const visible = c.messages.filter(m => !m.hiddenForRegen);
+  // P0-3 (R9): Freeze immutable snapshot of what is actually displayed on screen!
+  renderedChatSnapshot = Object.freeze({
+    chatId: c.id,
+    editEpoch: Number(c.editEpoch) || 0,
+    msgIds: Object.freeze(visible.filter(m => !m.draft).map(m => m.id))
+  });
   if (!visible.length){
     chatEl.innerHTML = `<div class="empty"><h2>${t("emptyTitle")}</h2><p>${t("emptyDesc")}</p></div>`;
     return;
@@ -1314,6 +1390,13 @@ function addImageFiles(files){
     r.onerror = dropRead;
     r.onabort = dropRead;
     r.onload = () => {
+      // P1-1 (R9): BEFORE removing `rec` from `activeReads`, check if `rec.chatId` was remotely deleted in
+      // localStorage prior to the `storage` event! Synchronously running remote-delete evacuation while `rec`
+      // is still in `activeReads` migrates its owner (`orphan` / `recovered`) so the loaded image is NEVER dropped!
+      if (!rec.cancelled && (rec.ownerKind === "plain" || rec.ownerKind === "edit") &&
+          rec.chatId && isChatDeleted(rec.chatId)){
+        syncRemoteDeleteIfNeeded(rec.chatId);
+      }
       dropRead();
       if (rec.cancelled || !rec.draftId) return;
       if (rec.ownerKind === "recovered"){

@@ -6532,9 +6532,22 @@ void test_v040_usability_suite() {
     const fs::path d_fitq = tmp / "muse-fitq";
     fs::create_directories(d_gguf, ec);
     fs::create_directories(d_fitq, ec);
+    auto write_min_gguf = [](const fs::path& p, size_t total_size = 24) {
+      std::ofstream f(p, std::ios::binary);
+      const uint32_t ver = 3;
+      const uint64_t zero = 0;
+      f.write("GGUF", 4);
+      f.write(reinterpret_cast<const char*>(&ver), 4);
+      f.write(reinterpret_cast<const char*>(&zero), 8);
+      f.write(reinterpret_cast<const char*>(&zero), 8);
+      if (total_size > 24) {
+        std::string pad(total_size - 24, '\0');
+        f.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+      }
+    };
     {
-      std::ofstream(d_gguf / "qwen-Q4_K_M-00001-of-00002.gguf", std::ios::binary) << std::string(1000, 'Q');
-      std::ofstream(d_gguf / "qwen-Q4_K_M-00002-of-00002.gguf", std::ios::binary) << std::string(1500, 'W');
+      write_min_gguf(d_gguf / "qwen-Q4_K_M-00001-of-00002.gguf", 1000);
+      write_min_gguf(d_gguf / "qwen-Q4_K_M-00002-of-00002.gguf", 1500);
       std::ofstream(d_gguf / "qwen-mtp.vxd", std::ios::binary) << std::string(128, 'M');
       std::ofstream(d_gguf / "qwen-mmproj.gguf", std::ios::binary) << std::string(256, 'V');
       std::ofstream(d_fitq / "muse-FITQ_T3P5.fitq", std::ios::binary) << std::string(2048, 'F');
@@ -6938,18 +6951,27 @@ void test_v040_usability_suite() {
     fs::create_directories(rtmp / "org__demo", ec);
     fs::create_directories(rtmp / "org__multi", ec);
     {
+      auto write_min_gguf_r12 = [](const fs::path& p) {
+        std::ofstream f(p, std::ios::binary);
+        const uint32_t ver = 3;
+        const uint64_t zero = 0;
+        f.write("GGUF", 4);
+        f.write(reinterpret_cast<const char*>(&ver), 4);
+        f.write(reinterpret_cast<const char*>(&zero), 8);
+        f.write(reinterpret_cast<const char*>(&zero), 8);
+      };
       // Incomplete split (missing shard 2) must be rejected
-      std::ofstream(rtmp / "broken-00001-of-00002.gguf", std::ios::binary) << "BAD";
+      write_min_gguf_r12(rtmp / "broken-00001-of-00002.gguf");
       // Coexisting (coex, 2) and (coex, 3) split groups
-      std::ofstream(rtmp / "coex-00001-of-00002.gguf", std::ios::binary) << "A1";
-      std::ofstream(rtmp / "coex-00002-of-00002.gguf", std::ios::binary) << "A2";
-      std::ofstream(rtmp / "coex-00001-of-00003.gguf", std::ios::binary) << "B1";
-      std::ofstream(rtmp / "coex-00002-of-00003.gguf", std::ios::binary) << "B2";
-      std::ofstream(rtmp / "coex-00003-of-00003.gguf", std::ios::binary) << "B3";
+      write_min_gguf_r12(rtmp / "coex-00001-of-00002.gguf");
+      write_min_gguf_r12(rtmp / "coex-00002-of-00002.gguf");
+      write_min_gguf_r12(rtmp / "coex-00001-of-00003.gguf");
+      write_min_gguf_r12(rtmp / "coex-00002-of-00003.gguf");
+      write_min_gguf_r12(rtmp / "coex-00003-of-00003.gguf");
       // Single m.gguf + split m.gguf-00001-of-00002.gguf collision
       std::ofstream(rtmp / "m.gguf", std::ios::binary) << "SINGLE";
-      std::ofstream(rtmp / "m.gguf-00001-of-00002.gguf", std::ios::binary) << "SP1";
-      std::ofstream(rtmp / "m.gguf-00002-of-00002.gguf", std::ios::binary) << "SP2";
+      write_min_gguf_r12(rtmp / "m.gguf-00001-of-00002.gguf");
+      write_min_gguf_r12(rtmp / "m.gguf-00002-of-00002.gguf");
       // Repo-slug vs root model conflict
       std::ofstream(rtmp / "org__demo.gguf", std::ios::binary) << "ROOT_DEMO";
       std::ofstream(rtmp / "org__demo" / "inner.gguf", std::ios::binary) << "INNER_DEMO";
@@ -7178,17 +7200,26 @@ void test_v040_usability_suite() {
     fs::remove_all(p03, ec);
     fs::create_directories(p03, ec);
     {
-      std::ofstream(p03 / "ok-00001-of-00002.gguf", std::ios::binary) << "OK1";
-      std::ofstream(p03 / "ok-00002-of-00002.gguf", std::ios::binary) << "OK2";
+      auto write_min_gguf_p03 = [](const fs::path& p) {
+        std::ofstream f(p, std::ios::binary);
+        const uint32_t ver = 3;
+        const uint64_t zero = 0;
+        f.write("GGUF", 4);
+        f.write(reinterpret_cast<const char*>(&ver), 4);
+        f.write(reinterpret_cast<const char*>(&zero), 8);
+        f.write(reinterpret_cast<const char*>(&zero), 8);
+      };
+      write_min_gguf_p03(p03 / "ok-00001-of-00002.gguf");
+      write_min_gguf_p03(p03 / "ok-00002-of-00002.gguf");
       std::ofstream(p03 / "ok-00001-of-00002.gguf.keep", std::ios::binary) << "KEEP";
       // Out-of-range shard_idx=3 in a 2-shard group must mark group inconsistent and reject discovery/deletion
-      std::ofstream(p03 / "bad-00001-of-00002.gguf", std::ios::binary) << "BAD1";
-      std::ofstream(p03 / "bad-00002-of-00002.gguf", std::ios::binary) << "BAD2";
-      std::ofstream(p03 / "bad-00003-of-00002.gguf", std::ios::binary) << "BAD3";
+      write_min_gguf_p03(p03 / "bad-00001-of-00002.gguf");
+      write_min_gguf_p03(p03 / "bad-00002-of-00002.gguf");
+      write_min_gguf_p03(p03 / "bad-00003-of-00002.gguf");
       // Duplicate shard index via differing extension case (.gguf + .GGUF) on case-sensitive filesystems
-      std::ofstream(p03 / "dup-00001-of-00002.gguf", std::ios::binary) << "DUP1";
-      std::ofstream(p03 / "dup-00002-of-00002.gguf", std::ios::binary) << "DUP2A";
-      std::ofstream(p03 / "dup-00002-of-00002.GGUF", std::ios::binary) << "DUP2B";
+      write_min_gguf_p03(p03 / "dup-00001-of-00002.gguf");
+      write_min_gguf_p03(p03 / "dup-00002-of-00002.gguf");
+      write_min_gguf_p03(p03 / "dup-00002-of-00002.GGUF");
     }
     int dup_file_count = 0;
     for (const auto& ent : fs::directory_iterator(p03, ec)) {
@@ -7611,8 +7642,17 @@ void test_v040_usability_suite() {
     fs::remove_all(r1b, ec);
     fs::create_directories(r1b, ec);
     {
-      std::ofstream(r1b / "demo-0001-OF-0002.GGUF", std::ios::binary) << "SHARD1";
-      std::ofstream(r1b / "demo-0002-OF-0002.GGUF", std::ios::binary) << "SHARD2";
+      auto write_min_gguf_r1b = [](const fs::path& p) {
+        std::ofstream f(p, std::ios::binary);
+        const uint32_t ver = 3;
+        const uint64_t zero = 0;
+        f.write("GGUF", 4);
+        f.write(reinterpret_cast<const char*>(&ver), 4);
+        f.write(reinterpret_cast<const char*>(&zero), 8);
+        f.write(reinterpret_cast<const char*>(&zero), 8);
+      };
+      write_min_gguf_r1b(r1b / "demo-0001-OF-0002.GGUF");
+      write_min_gguf_r1b(r1b / "demo-0002-OF-0002.GGUF");
     }
     const auto b4 = vx::serve::discover_serve_bundle(r1b / "demo-0001-OF-0002.GGUF");
     const auto sc4 = vx::serve::scan_serve_models_dir(r1b);
@@ -8660,8 +8700,17 @@ void test_v040_usability_suite() {
       fs::create_directories(r3c / "org", ec);
       const fs::path sh1 = r3c / "org" / "sp-00001-of-00002.gguf";
       const fs::path sh2 = r3c / "org" / "sp-00002-of-00002.gguf";
-      std::ofstream(sh1, std::ios::binary) << "SHARD_1";
-      std::ofstream(sh2, std::ios::binary) << "SHARD_2";
+      auto write_min_gguf_r3c = [](const fs::path& p) {
+        std::ofstream f(p, std::ios::binary);
+        const uint32_t ver = 3;
+        const uint64_t zero = 0;
+        f.write("GGUF", 4);
+        f.write(reinterpret_cast<const char*>(&ver), 4);
+        f.write(reinterpret_cast<const char*>(&zero), 8);
+        f.write(reinterpret_cast<const char*>(&zero), 8);
+      };
+      write_min_gguf_r3c(sh1);
+      write_min_gguf_r3c(sh2);
       // Regular file at `<cache_root>/.vx_trash` blocks fs::create_directories(".vx_trash")!
       std::ofstream(r3c / ".vx_trash", std::ios::binary) << "BLOCKER";
 
@@ -9511,8 +9560,10 @@ void test_v040_usability_suite() {
                 r6_html.find("exitEditMode") != std::string::npos &&
                 r6_html.find("recoveredDrafts") != std::string::npos &&
                 r6_html.find("plainDraftIds") != std::string::npos &&
-                r6_html.find("stashRecoveredDraft") != std::string::npos,
-            "r6/r7/r8-webui: embedded WebUI contains R6/R7/R8 draft-id, edit-teardown & recovery markers");
+                r6_html.find("stashRecoveredDraft") != std::string::npos &&
+                r6_html.find("renderedChatSnapshot") != std::string::npos &&
+                r6_html.find("syncRemoteDeleteIfNeeded") != std::string::npos,
+            "r6/r7/r8/r9-webui: embedded WebUI contains R6-R9 draft-id, rendered-snapshot & remote-delete sync markers");
     }
 
     // 15) Codex Round 7 + Round 8 Comprehensive Regression Suite (build-option-independent: runs in BOTH DS41=ON & OFF!):
@@ -9728,6 +9779,101 @@ void test_v040_usability_suite() {
                 fs::exists(d_bad / "core-02-of-02.gguf", ec),
             "r8-p1-4: invalid short-digit DS41 split refuses both dir and shard-2 deletion");
       fs::remove_all(r8d, ec);
+
+      // 15e. R9 P0-1: 2-level nested ambiguous/invalid DS41 dir (`cache/org/ds/`) + `cache/backup/ds.gguf`:
+      //      `vx rm ds` & `vx rm DS` MUST refuse (preserving `backup/ds.gguf`), while `vx rm backup/ds` succeeds!
+      const fs::path r9a = fs::temp_directory_path() / "vx_codex_r9_p01_2level_ds41_alias";
+      fs::remove_all(r9a, ec);
+      const fs::path d2l = r9a / "org" / "ds";
+      fs::create_directories(d2l, ec);
+      fs::create_directories(r9a / "backup", ec);
+      std::ofstream(d2l / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
+      write_synth_gguf6(d2l / "core.gguf", {{"general.architecture", "deepseek_v41"}});
+      write_synth_gguf6(d2l / "qwen.gguf", {{"general.architecture", "qwen35moe"}});
+      write_synth_gguf6(r9a / "backup" / "ds.gguf", {{"general.architecture", "qwen35moe"}});
+      check(!vx::serve::remove_cached_serve_model("ds", rid, rerr, r9a) &&
+                !vx::serve::remove_cached_serve_model("DS", rid, rerr, r9a) &&
+                !vx::serve::remove_cached_serve_model("org/ds", rid, rerr, r9a) &&
+                fs::exists(r9a / "backup" / "ds.gguf", ec) &&
+                fs::exists(d2l / "core.gguf", ec),
+            "r9-p0-1: 2-level blocked `org/ds` reserves leaf alias `ds`/`DS` and NEVER alias-deletes backup/ds.gguf");
+      check(vx::serve::remove_cached_serve_model("backup/ds", rid, rerr, r9a) && rid == "backup/ds" &&
+                !fs::exists(r9a / "backup" / "ds.gguf", ec),
+            "r9-p0-1: explicit `vx rm backup/ds` still removes backup/ds.gguf cleanly");
+      fs::remove_all(r9a, ec);
+
+      // 15f. R9 P0-2 + P1-2: Corrupt/0-byte/LFS-pointer split shard #1 at root + healthy backup split in `backup/`:
+      //      Corrupt split is excluded from listing, reserves `core-00001-of-00002` & `core` so `vx rm` NEVER
+      //      alias-deletes `backup/core-00001-of-00002`, while explicit `vx rm backup/core-00001-of-00002` succeeds!
+      for (int kind = 0; kind < 3; ++kind) {
+        const fs::path r9b = fs::temp_directory_path() / ("vx_codex_r9_p02_p12_split_" + std::to_string(kind));
+        fs::remove_all(r9b, ec);
+        fs::create_directories(r9b / "backup", ec);
+        if (kind == 0) {
+          // Truncated tensor payload
+          write_truncated_tensor_gguf(r9b / "core-00001-of-00002.gguf",
+                                      {{"general.architecture", "deepseek_v41"}},
+                                      {{"split.count", static_cast<uint16_t>(2)}, {"split.no", static_cast<uint16_t>(0)}});
+        } else if (kind == 1) {
+          // 0-byte shard 1 (no GGUF magic!)
+          std::ofstream(r9b / "core-00001-of-00002.gguf", std::ios::binary);
+        } else {
+          // Git-LFS pointer text file (no GGUF magic!)
+          std::ofstream(r9b / "core-00001-of-00002.gguf", std::ios::binary)
+              << "version https://git-lfs.github.com/spec/v1\noid sha256:0000\nsize 123456\n";
+        }
+        write_synth_gguf6(r9b / "core-00002-of-00002.gguf",
+                          {}, {},
+                          {{"split.count", static_cast<uint16_t>(2)}, {"split.no", static_cast<uint16_t>(1)}});
+        write_synth_gguf6(r9b / "backup" / "core-00001-of-00002.gguf",
+                          {{"general.architecture", "qwen35moe"}}, {},
+                          {{"split.count", static_cast<uint16_t>(2)}, {"split.no", static_cast<uint16_t>(0)}});
+        write_synth_gguf6(r9b / "backup" / "core-00002-of-00002.gguf",
+                          {}, {},
+                          {{"split.count", static_cast<uint16_t>(2)}, {"split.no", static_cast<uint16_t>(1)}});
+
+        const auto lb9 = vx::serve::list_cached_serve_models({}, r9b);
+        check(lb9.size() == 1 && lb9[0].id == "backup/core-00001-of-00002",
+              "r9-p0-2/p1-2: truncated/0-byte/LFS split shard 1 is excluded from listing (only healthy backup listed)");
+        check(!vx::serve::remove_cached_serve_model("core-00001-of-00002", rid, rerr, r9b) &&
+                  !vx::serve::remove_cached_serve_model("CORE-00001-OF-00002", rid, rerr, r9b) &&
+                  !vx::serve::remove_cached_serve_model("core", rid, rerr, r9b) &&
+                  fs::exists(r9b / "backup" / "core-00001-of-00002.gguf", ec) &&
+                  fs::exists(r9b / "backup" / "core-00002-of-00002.gguf", ec),
+              "r9-p0-2/p1-2: blocked corrupt split reserves shard-1 ID & stem and NEVER alias-deletes backup split");
+        check(vx::serve::remove_cached_serve_model("backup/core-00001-of-00002", rid, rerr, r9b) &&
+                  rid == "backup/core-00001-of-00002" &&
+                  !fs::exists(r9b / "backup" / "core-00001-of-00002.gguf", ec) &&
+                  !fs::exists(r9b / "backup" / "core-00002-of-00002.gguf", ec) &&
+                  fs::exists(r9b / "core-00001-of-00002.gguf", ec),
+              "r9-p0-2/p1-2: explicit `vx rm backup/core-00001-of-00002` deletes only backup split cleanly");
+        fs::remove_all(r9b, ec);
+      }
+
+      // 15g. R9 P1-3: DS41 `config.json` + `model.safetensors.index.json` referencing missing shards (plus co-located
+      //      healthy `qwen.gguf`) MUST NOT register unrunnable `ds` while keeping `ds/qwen` discoverable!
+      const fs::path r9c = fs::temp_directory_path() / "vx_codex_r9_p13_missing_st_shards";
+      fs::remove_all(r9c, ec);
+      const fs::path dst = r9c / "ds";
+      fs::create_directories(dst, ec);
+      fs::create_directories(r9c / "backup", ec);
+      std::ofstream(dst / "config.json", std::ios::binary)
+          << R"({"model_type":"deepseek_v41","engram_layer_ids":[2]})";
+      std::ofstream(dst / "model.safetensors.index.json", std::ios::binary)
+          << R"({"metadata":{},"weight_map":{"model.embed.weight":"model-00001-of-00002.safetensors","lm_head.weight":"model-00002-of-00002.safetensors"}})";
+      // Intentionally omit both referenced .safetensors shards!
+      write_synth_gguf6(dst / "qwen.gguf", {{"general.architecture", "qwen35moe"}});
+      write_synth_gguf6(r9c / "backup" / "ds.gguf", {{"general.architecture", "qwen35moe"}});
+      const auto lc9 = vx::serve::list_cached_serve_models({}, r9c);
+      const bool saw_ds_st = std::any_of(lc9.begin(), lc9.end(), [](const auto& m) { return m.id == "ds"; });
+      const bool saw_ds_qwen9 = std::any_of(lc9.begin(), lc9.end(), [](const auto& m) { return m.id == "ds/qwen"; });
+      check(!saw_ds_st && saw_ds_qwen9,
+            "r9-p1-3: DS41 SafeTensors index with missing shards is NOT registered as runnable `ds`, while `ds/qwen` stays discoverable");
+      check(!vx::serve::remove_cached_serve_model("ds", rid, rerr, r9c) &&
+                fs::exists(r9c / "backup" / "ds.gguf", ec) &&
+                fs::exists(dst / "qwen.gguf", ec),
+            "r9-p1-3: invalid SafeTensors-index DS41 dir refuses `vx rm ds` and preserves backup/ds.gguf & ds/qwen");
+      fs::remove_all(r9c, ec);
     }
   }
 }

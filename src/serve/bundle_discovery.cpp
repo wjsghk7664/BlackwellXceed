@@ -522,6 +522,50 @@ bool validate_ds41_split_shards(const std::string& stem,
   return true;
 }
 
+// P1-2 (R9): Single shared split-GGUF validator used by BOTH discovery (`scan_runnable_entries_in_dir`)
+// and deletion (`remove_cached_serve_model`): requires EVERY shard to pass `header_valid && full_shard_valid`
+// (rejecting 0-byte files, Git-LFS pointers, and truncated payloads with ZERO `has_gguf_magic` bypass!).
+bool validate_split_gguf_group(const std::string& stem,
+                               int shard_total,
+                               const std::map<int, fs::path>& shards_by_idx,
+                               bool filename_inconsistent,
+                               bool all_standard_gguf_digits,
+                               std::string& err_out) {
+  if (filename_inconsistent || shard_total < 1 ||
+      static_cast<int>(shards_by_idx.size()) != shard_total ||
+      shards_by_idx.empty() || shards_by_idx.begin()->first != 1 ||
+      shards_by_idx.rbegin()->first != shard_total) {
+    int missing_idx = 1;
+    for (int idx = 1; idx <= shard_total; ++idx) {
+      if (!shards_by_idx.count(idx)) {
+        missing_idx = idx;
+        break;
+      }
+    }
+    err_out = "incomplete or inconsistent split GGUF set '" + stem + "': missing or duplicate shard " +
+              std::to_string(missing_idx) + " of " + std::to_string(shard_total);
+    return false;
+  }
+  bool any_ds41_shard = false;
+  for (int idx = 1; idx <= shard_total; ++idx) {
+    const fs::path& sp = shards_by_idx.at(idx);
+    const GgufSplitMetaPeek meta = peek_gguf_split_meta(sp, /*check_full_shard=*/true);
+    if (!meta.header_valid || !meta.full_shard_valid) {
+      err_out = "invalid, empty, or truncated GGUF split shard: " + vx::platform::path_to_utf8(sp.filename());
+      return false;
+    }
+    if (meta.arch.rfind("deepseek_v41", 0) == 0) any_ds41_shard = true;
+  }
+  if (!all_standard_gguf_digits && !any_ds41_shard) {
+    err_out = "non-standard split GGUF digit width for non-DS41 model '" + stem + "'";
+    return false;
+  }
+  if (any_ds41_shard) {
+    return validate_ds41_split_shards(stem, shard_total, shards_by_idx, false, err_out);
+  }
+  return true;
+}
+
 std::string peek_gguf_kv_string(const fs::path& p, std::string_view key, bool* out_valid_gguf = nullptr) {
   if (out_valid_gguf) *out_valid_gguf = false;
   if (!ends_with_ci(vx::platform::path_to_utf8(p.filename()), ".gguf")) return {};
@@ -983,11 +1027,19 @@ bool dir_has_non_ds41_models(const fs::path& dir,
 //   corrupted shard groups from generic fallback discovery while keeping healthy co-located models discoverable!
 enum class Ds41CheckStatus { NotDs41, Valid, DirAmbiguous, Invalid };
 
+struct BlockedSplitMeta {
+  std::string base_stem;
+  std::string primary_stem;
+  std::vector<std::string> shard_stems;
+  std::string reason;
+};
+
 struct Ds41DirEval {
   Ds41CheckStatus status = Ds41CheckStatus::NotDs41;
   std::vector<fs::path> owned_files;
   std::set<std::string> claimed_filenames;
   std::set<std::string> corrupted_filenames;
+  std::vector<BlockedSplitMeta> corrupted_splits;
   bool security_violation = false;
   std::string error;
 };
@@ -1086,24 +1138,62 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir, const fs::path* enforce_canon
     extract_ds41_manifest_file_refs(dir / "manifest.json");
   }
 
+  // P1-3 (R9): Parse `model.safetensors.index.json`, require a non-empty valid `weight_map`, and verify EVERY
+  // unique referenced shard exists on disk as a non-empty regular file BEFORE setting `has_ds41_st_core = true`!
   bool has_ds41_st_core = false;
+  std::string st_invalid_reason;
   if (ds41_owns_safetensors && fs::is_regular_file(dir / "model.safetensors.index.json", ec)) {
-    has_ds41_st_core = true;
     owned.insert("model.safetensors.index.json");
     const std::string raw = read_small_text_prefix(dir / "model.safetensors.index.json", 16 * 1024 * 1024);
+    std::set<std::string> idx_shards;
+    bool idx_valid = false;
     try {
       const auto j = nlohmann::json::parse(raw);
-      if (j.is_object() && j.contains("weight_map") && j["weight_map"].is_object()) {
+      if (j.is_object() && j.contains("weight_map") && j["weight_map"].is_object() && !j["weight_map"].empty()) {
+        idx_valid = true;
         for (const auto& [k, v] : j["weight_map"].items()) {
           (void)k;
-          if (v.is_string()) mark_if_present(v.get<std::string>());
+          if (!v.is_string() || v.get<std::string>().empty()) {
+            idx_valid = false;
+            break;
+          }
+          idx_shards.insert(v.get<std::string>());
         }
       }
     } catch (const std::exception&) {
+      idx_valid = false;
+    }
+    if (!idx_valid || idx_shards.empty()) {
+      st_invalid_reason = "DS41 model.safetensors.index.json has missing or empty weight_map";
+    } else {
+      bool all_shards_ok = true;
+      for (const auto& sh_ref : idx_shards) {
+        const fs::path sp = dir / vx::platform::utf8_path(sh_ref);
+        std::error_code sec;
+        const bool exists_reg = fs::is_regular_file(sp, sec) && !sec &&
+                                (!enforce_canon_root || is_strictly_inside_canonical_root(sp, *enforce_canon_root));
+        const uint64_t fsz = exists_reg ? fs::file_size(sp, sec) : 0;
+        if (!exists_reg || sec || fsz == 0) {
+          all_shards_ok = false;
+          if (st_invalid_reason.empty()) {
+            st_invalid_reason = "DS41 model.safetensors.index.json references missing or empty shard '" + sh_ref + "'";
+          }
+        } else {
+          mark_if_present(sh_ref);
+        }
+      }
+      if (all_shards_ok) {
+        has_ds41_st_core = true;
+      }
     }
   } else if (ds41_owns_safetensors && fs::is_regular_file(dir / "model.safetensors", ec)) {
-    has_ds41_st_core = true;
-    owned.insert("model.safetensors");
+    const uint64_t fsz = fs::file_size(dir / "model.safetensors", ec);
+    if (!ec && fsz > 0) {
+      has_ds41_st_core = true;
+      owned.insert("model.safetensors");
+    } else {
+      st_invalid_reason = "DS41 model.safetensors is empty";
+    }
   }
 
   // Build-option-independent audit of all GGUF files in `dir` (P0-1, P1-1, P1-2).
@@ -1195,7 +1285,18 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir, const fs::path* enforce_canon
     if (!is_ds41_group) continue;
     std::string gerr;
     if (!validate_ds41_split_shards(g.stem, g.total, g.shards_by_idx, g.inconsistent, gerr)) {
-      for (const auto& sfn : g.all_filenames) corrupted_gguf_files.insert(sfn);
+      BlockedSplitMeta bm;
+      bm.base_stem = g.stem;
+      bm.reason = gerr;
+      for (const auto& sfn : g.all_filenames) {
+        corrupted_gguf_files.insert(sfn);
+        const std::string st = vx::platform::path_to_utf8(vx::platform::utf8_path(sfn).stem());
+        bm.shard_stems.push_back(st);
+        const SplitShardInfo ssi = parse_split_gguf_name(sfn);
+        if (ssi.is_split && ssi.shard_idx == 1 && bm.primary_stem.empty()) bm.primary_stem = st;
+      }
+      if (bm.primary_stem.empty() && !bm.shard_stems.empty()) bm.primary_stem = bm.shard_stems.front();
+      ev.corrupted_splits.push_back(std::move(bm));
       if (invalid_reason.empty()) invalid_reason = std::move(gerr);
     } else {
       for (const auto& sfn : g.all_filenames) {
@@ -1206,6 +1307,9 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir, const fs::path* enforce_canon
   }
   if (invalid_reason.empty() && !missing_manifest_refs.empty()) {
     invalid_reason = "DS41 manifest references missing file '" + missing_manifest_refs.front() + "'";
+  }
+  if (invalid_reason.empty() && !st_invalid_reason.empty() && !has_vxds_core && healthy_ds41_gguf_files.empty()) {
+    invalid_reason = std::move(st_invalid_reason);
   }
 
   if (!invalid_reason.empty()) {
@@ -1422,12 +1526,21 @@ struct ScannedServeEntry {
   bool is_ds41_dir = false;
 };
 
-// Scans a single directory for complete, runnable model entries:
-// - Split GGUF groups are keyed strictly by `(base_stem, shard_total)` and MUST have exact 1-per-index
-//   shards `1..shard_total` with NO duplicate shard indices (e.g. `.gguf` + `.GGUF`)!
-// - Incomplete or inconsistent/duplicate-shard split groups are rejected rather than returned as broken bundles.
+struct BlockedServeEntry {
+  fs::path dir_path;
+  bool is_ds41_dir = false;
+  bool is_split = false;
+  std::string display_name;               // Leaf dir name (DS41) or base stem (split)
+  std::string primary_stem;               // Shard-1 stem (or first present shard stem) for split
+  std::vector<std::string> shard_stems;   // All present shard stems for split
+  std::string reason;
+};
+
+// Scans a single directory for complete, runnable model entries (and optionally collects rejected/blocked
+// DS41 directories and invalid/incomplete/corrupt split GGUF groups for `remove_cached_serve_model`!).
 std::vector<ScannedServeEntry> scan_runnable_entries_in_dir(const fs::path& dir,
-                                                            const fs::path* enforce_canon_root = nullptr) {
+                                                            const fs::path* enforce_canon_root = nullptr,
+                                                            std::vector<BlockedServeEntry>* blocked_out = nullptr) {
   std::vector<ScannedServeEntry> out;
   std::error_code ec;
   if (dir.empty() || !fs::is_directory(dir, ec)) return out;
@@ -1456,14 +1569,35 @@ std::vector<ScannedServeEntry> scan_runnable_entries_in_dir(const fs::path& dir,
     if (!dir_has_non_ds41_models(dir, enforce_canon_root, &ds41_skip_files)) {
       return out;
     }
-  } else if (ds_eval.status == Ds41CheckStatus::Invalid) {
-    ds41_skip_files = ds_eval.corrupted_filenames;
+  } else if (ds_eval.status == Ds41CheckStatus::Invalid || ds_eval.status == Ds41CheckStatus::DirAmbiguous) {
+    if (ds_eval.status == Ds41CheckStatus::Invalid) {
+      ds41_skip_files = ds_eval.corrupted_filenames;
+    }
+    if (blocked_out) {
+      BlockedServeEntry bd;
+      bd.dir_path = strip_trailing_separators(dir);
+      bd.is_ds41_dir = true;
+      bd.display_name = dir_label_for_model_id(bd.dir_path);
+      bd.reason = ds_eval.error;
+      blocked_out->push_back(std::move(bd));
+      for (const auto& cs : ds_eval.corrupted_splits) {
+        BlockedServeEntry bs;
+        bs.dir_path = strip_trailing_separators(dir);
+        bs.is_split = true;
+        bs.display_name = cs.base_stem;
+        bs.primary_stem = cs.primary_stem;
+        bs.shard_stems = cs.shard_stems;
+        bs.reason = cs.reason;
+        blocked_out->push_back(std::move(bs));
+      }
+    }
   }
 
   struct SplitGroup {
     fs::path shard1_path;
     uint64_t total_bytes = 0;
     std::map<int, fs::path> shard_paths;
+    std::vector<std::string> all_stems;
     bool inconsistent = false;
     bool all_standard_gguf_digits = true;
   };
@@ -1485,6 +1619,7 @@ std::vector<ScannedServeEntry> scan_runnable_entries_in_dir(const fs::path& dir,
       const uint64_t fsz = fs::file_size(e.path(), ec);
       if (sp.is_split) {
         auto& g = split_groups[{sp.base_stem, sp.shard_total}];
+        g.all_stems.push_back(vx::platform::path_to_utf8(e.path().stem()));
         if (!sp.standard_gguf_digits) g.all_standard_gguf_digits = false;
         if (sp.shard_idx < 1 || sp.shard_idx > sp.shard_total || sp.shard_total < 1) {
           g.inconsistent = true;
@@ -1519,31 +1654,23 @@ std::vector<ScannedServeEntry> scan_runnable_entries_in_dir(const fs::path& dir,
 
   for (const auto& [key, g] : split_groups) {
     const auto& [stem, shard_total] = key;
-    if (g.inconsistent || shard_total < 1 || g.shard1_path.empty()) continue;
-    if (static_cast<int>(g.shard_paths.size()) != shard_total ||
-        g.shard_paths.begin()->first != 1 || g.shard_paths.rbegin()->first != shard_total) {
+    std::string split_err;
+    if (!validate_split_gguf_group(stem, shard_total, g.shard_paths, g.inconsistent,
+                                   g.all_standard_gguf_digits, split_err) ||
+        g.shard1_path.empty()) {
+      if (blocked_out) {
+        BlockedServeEntry bs;
+        bs.dir_path = strip_trailing_separators(dir);
+        bs.is_split = true;
+        bs.display_name = stem;
+        bs.primary_stem = !g.shard1_path.empty()
+                              ? vx::platform::path_to_utf8(g.shard1_path.stem())
+                              : (!g.all_stems.empty() ? g.all_stems.front() : stem);
+        bs.shard_stems = g.all_stems;
+        bs.reason = split_err.empty() ? ("invalid or incomplete split GGUF set '" + stem + "'") : split_err;
+        blocked_out->push_back(std::move(bs));
+      }
       continue;
-    }
-    // P1-2 + P1-3 + P1-4: Use header-only GGUF metadata peek SEPARATELY from full shard integrity check so
-    // truncated tensor data on shard 1 NEVER hides `general.architecture == "deepseek_v41"` AND any split group
-    // with a corrupt/truncated GGUF shard is excluded from discovery (never re-registered or leaked!).
-    bool any_ds41_shard = false;
-    bool any_corrupt_gguf_shard = false;
-    for (const auto& [idx, spath] : g.shard_paths) {
-      (void)idx;
-      const GgufSplitMetaPeek meta = peek_gguf_split_meta(spath, /*check_full_shard=*/true);
-      if (meta.arch.rfind("deepseek_v41", 0) == 0) any_ds41_shard = true;
-      if (meta.has_gguf_magic && (!meta.header_valid || !meta.full_shard_valid)) {
-        any_corrupt_gguf_shard = true;
-      }
-    }
-    if (any_corrupt_gguf_shard) continue;
-    if (!g.all_standard_gguf_digits && !any_ds41_shard) continue;
-    if (any_ds41_shard) {
-      std::string ds_err;
-      if (!validate_ds41_split_shards(stem, shard_total, g.shard_paths, g.inconsistent, ds_err)) {
-        continue;
-      }
     }
     ScannedServeEntry e;
     e.path = g.shard1_path;
@@ -2231,41 +2358,93 @@ bool remove_cached_serve_model(std::string_view query,
     return s;
   };
 
-  // P0-1 (R8): Check cached DS41 directories that are Invalid or DirAmbiguous STRICTLY BEFORE alias /
-  // case-insensitive fallback so `vx rm ds` NEVER falls through to alias-deleting `backup/ds.gguf`!
-  auto check_blocked_ds41_dir = [&](bool exact_only) -> bool {
+  // P0-1 + P0-2 (R9): Collect ALL rejected/blocked entries in `root` (Invalid/DirAmbiguous DS41 dirs at ANY
+  // depth 1..2 AND rejected/incomplete/corrupt split GGUF groups at depth 0..2) and build their EXACT + CI
+  // alias sets using the SAME alias rules as runnable bundles (`rel_dir`, leaf `display_name`, shard-1 ID, stem)!
+  std::vector<BlockedServeEntry> blocked_entries;
+  {
     auto is_hidden_internal_dir = [](const fs::path& p) {
       const std::string fn = vx::platform::path_to_utf8(p.filename());
       return !fn.empty() && fn[0] == '.';
     };
-    auto test_dir = [&](const fs::path& d) -> bool {
-      std::error_code dec;
-      if (!fs::is_directory(d, dec) || dec || !is_strictly_inside_canonical_root(d, root)) return false;
-      const Ds41DirEval ds_eval = evaluate_ds41_dir(d, &root);
-      if (ds_eval.status == Ds41CheckStatus::Invalid || ds_eval.status == Ds41CheckStatus::DirAmbiguous) {
-        err_out = "refusing to delete incomplete or ambiguous DS41 bundle '" + std::string(query) + "': " + ds_eval.error;
-        return true;
-      }
-      return false;
-    };
-    if (test_dir(root / vx::platform::utf8_path(q))) return true;
+    (void)scan_runnable_entries_in_dir(root, &root, &blocked_entries);
     std::error_code itec;
     for (const auto& e1 : fs::directory_iterator(root, itec)) {
       const fs::path d1 = root / e1.path().filename();
       if (is_hidden_internal_dir(d1) || is_symlink_or_reparse_point(d1) || !e1.is_directory(itec)) continue;
-      const std::string lbl1 = relative_dir_label(d1, root);
-      const std::string raw1 = vx::platform::path_to_utf8(d1.filename());
-      const bool hit1_ex = (lbl1 == q || raw1 == q || raw1 == q_slug);
-      const bool hit1_ci = !exact_only && (to_lower_ascii(lbl1) == q_low || to_lower_ascii(raw1) == q_low ||
-                                           to_lower_ascii(raw1) == q_slug_low);
-      if ((hit1_ex || hit1_ci) && test_dir(d1)) return true;
+      if (is_hf_dflash_dir(d1)) continue;
+      (void)scan_runnable_entries_in_dir(d1, &root, &blocked_entries);
       for (const auto& e2 : fs::directory_iterator(d1, itec)) {
         const fs::path d2 = d1 / e2.path().filename();
         if (is_hidden_internal_dir(d2) || is_symlink_or_reparse_point(d2) || !e2.is_directory(itec)) continue;
-        const std::string lbl2 = relative_dir_label(d2, root);
-        const bool hit2_ex = (lbl2 == q);
-        const bool hit2_ci = !exact_only && (to_lower_ascii(lbl2) == q_low);
-        if ((hit2_ex || hit2_ci) && test_dir(d2)) return true;
+        if (is_hf_dflash_dir(d2)) continue;
+        (void)scan_runnable_entries_in_dir(d2, &root, &blocked_entries);
+      }
+    }
+  }
+
+  struct BlockedAliasRecord {
+    const BlockedServeEntry* entry = nullptr;
+    std::set<std::string> canonical_exact;
+    std::set<std::string> all_exact;
+    std::set<std::string> all_ci;
+  };
+  std::vector<BlockedAliasRecord> blocked_records;
+  blocked_records.reserve(blocked_entries.size());
+  for (const auto& be : blocked_entries) {
+    BlockedAliasRecord rec;
+    rec.entry = &be;
+    const std::string rel_dir = (be.dir_path == root) ? std::string() : relative_dir_label(be.dir_path, root);
+    const bool in_subdir = !rel_dir.empty();
+    auto add_b = [&](const std::string& a, bool is_canonical) {
+      if (a.empty()) return;
+      if (is_canonical) rec.canonical_exact.insert(a);
+      rec.all_exact.insert(a);
+      rec.all_ci.insert(to_lower_ascii(a));
+    };
+    if (be.is_ds41_dir) {
+      const std::string raw_dir = vx::platform::path_to_utf8(be.dir_path.filename());
+      add_b(rel_dir, true);
+      add_b(be.display_name, false);  // Reserves leaf name e.g. "ds" for 2-level `cache/org/ds/` (P0-1)!
+      if (raw_dir != rel_dir) add_b(raw_dir, raw_dir.find("__") != std::string::npos);
+    } else if (be.is_split) {
+      const std::string canon = in_subdir ? (rel_dir + "/" + be.primary_stem) : be.primary_stem;
+      add_b(canon, true);
+      add_b(be.primary_stem, !in_subdir);  // Reserves shard-1 ID e.g. "core-00001-of-00002" (P0-2)!
+      add_b(be.display_name, false);       // Reserves stem e.g. "core" (P0-2)!
+      if (in_subdir) {
+        add_b(rel_dir + "/" + be.display_name, false);
+        add_b(rel_dir + "/" + be.primary_stem, true);
+      }
+      for (const auto& sst : be.shard_stems) {
+        add_b(sst, false);
+        if (in_subdir) add_b(rel_dir + "/" + sst, false);
+      }
+    }
+    blocked_records.push_back(std::move(rec));
+  }
+
+  auto check_blocked_match = [&](bool canonical_only, const UnifiedModelEntry* same_dir_exact) -> bool {
+    for (const auto& rec : blocked_records) {
+      bool hit = false;
+      if (canonical_only) {
+        hit = (rec.canonical_exact.count(q) > 0);
+        if (!hit && same_dir_exact && rec.entry->is_split && rec.entry->display_name == q) {
+          const fs::path sd = strip_trailing_separators(vx::platform::utf8_path(same_dir_exact->bundle.source_dir));
+          std::error_code eqec;
+          if (sd == rec.entry->dir_path || (fs::equivalent(sd, rec.entry->dir_path, eqec) && !eqec)) {
+            hit = true;
+          }
+        }
+      } else {
+        hit = (rec.all_exact.count(q) > 0) || (rec.all_ci.count(q_low) > 0) ||
+              (rec.all_exact.count(q_slug) > 0) || (rec.all_ci.count(q_slug_low) > 0);
+      }
+      if (hit) {
+        const char* kind = rec.entry->is_ds41_dir ? "DS41 bundle" : "split GGUF model";
+        err_out = std::string("refusing to delete incomplete, invalid, or ambiguous ") + kind + " '" +
+                  std::string(query) + "': " + rec.entry->reason;
+        return true;
       }
     }
     return false;
@@ -2273,7 +2452,7 @@ bool remove_cached_serve_model(std::string_view query,
 
   const UnifiedModelEntry* target_entry = nullptr;
   if (final_exact.size() == 1) {
-    if (check_blocked_ds41_dir(/*exact_only=*/true)) return false;
+    if (check_blocked_match(/*canonical_only=*/true, final_exact[0])) return false;
     if (!final_exact[0]->is_cache) {
       err_out = "model '" + final_exact[0]->final_id +
                 "' is in an external directory (not cache); vx rm only removes cached models";
@@ -2306,8 +2485,8 @@ bool remove_cached_serve_model(std::string_view query,
               "; use the exact listed ID or 'hf:org/repo'";
     return false;
   } else {
-    // P0-1 (R8): Check blocked DS41 directories STRICTLY BEFORE alias or case-insensitive matching!
-    if (check_blocked_ds41_dir(/*exact_only=*/false)) return false;
+    // P0-1 + P0-2 (R9): Check blocked DS41 dirs AND blocked split groups STRICTLY BEFORE alias or CI fallback!
+    if (check_blocked_match(/*canonical_only=*/false, nullptr)) return false;
     if (alias_exact.size() == 1) {
       if (!alias_exact[0]->is_cache) {
         err_out = "model '" + alias_exact[0]->final_id +
@@ -2393,6 +2572,7 @@ bool remove_cached_serve_model(std::string_view query,
     };
     if (target_si.is_split) {
       std::map<int, fs::path> verified_shards;
+      bool all_std_digits = true;
       for (const auto& ent : fs::directory_iterator(sd, ec)) {
         if (ec) {
           err_out = "failed scanning directory for split model '" + target_entry->final_id + "'";
@@ -2403,6 +2583,7 @@ bool remove_cached_serve_model(std::string_view query,
         if (!si.is_split || si.base_stem != target_si.base_stem || si.shard_total != target_si.shard_total) {
           continue;
         }
+        if (!si.standard_gguf_digits) all_std_digits = false;
         if (is_symlink_or_reparse_point(ep) || !is_strictly_inside_canonical_root(ep, root)) {
           err_out = "refusing to delete symlink/junction or path outside cache directory";
           return false;
@@ -2424,23 +2605,13 @@ bool remove_cached_serve_model(std::string_view query,
         err_out = "refusing to delete incomplete or modified split model '" + target_entry->final_id + "'";
         return false;
       }
-      // P0-1 + P1-2 + P1-3: Defense-in-depth — header-only arch detection + full shard integrity validation
-      // before deleting ANY split GGUF (manifest-less DS41 or truncated GGUF shard)!
-      bool any_ds41_shard = false;
-      for (const auto& [idx, spath] : verified_shards) {
-        (void)idx;
-        const GgufSplitMetaPeek meta = peek_gguf_split_meta(spath, /*check_full_shard=*/true);
-        if (meta.arch.rfind("deepseek_v41", 0) == 0) any_ds41_shard = true;
-        if (meta.has_gguf_magic && (!meta.header_valid || !meta.full_shard_valid)) {
-          err_out = "refusing to delete invalid or truncated GGUF split model '" + target_entry->final_id +
-                    "': corrupt shard " + vx::platform::path_to_utf8(spath.filename());
-          return false;
-        }
-      }
-      if (any_ds41_shard) {
-        std::string ds_err;
-        if (!validate_ds41_split_shards(target_si.base_stem, target_si.shard_total, verified_shards, false, ds_err)) {
-          err_out = "refusing to delete invalid DS41 split model '" + target_entry->final_id + "': " + ds_err;
+      // P1-2 (R9): Shared split-GGUF integrity validator (exact same rules as discovery — rejects 0-byte, LFS
+      // pointer, truncated shard, or invalid DS41 split metadata with ZERO bypass!).
+      {
+        std::string split_err;
+        if (!validate_split_gguf_group(target_si.base_stem, target_si.shard_total, verified_shards,
+                                       /*filename_inconsistent=*/false, all_std_digits, split_err)) {
+          err_out = "refusing to delete invalid split model '" + target_entry->final_id + "': " + split_err;
           return false;
         }
       }
