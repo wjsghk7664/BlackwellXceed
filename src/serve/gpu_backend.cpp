@@ -450,10 +450,12 @@ class GpuBackend final : public Backend {
       }
     }
     const bool drafter_is_auto = (o.count("drafter-auto") > 0);
+    const bool env_drafter_explicit_early =
+        env_drafter_early && !env_drafter_early->empty() && !is_off_opt(*env_drafter_early);
     const bool has_explicit_non_d2_drafter =
         draft_enabled_opt &&
         ((o.count("drafter") > 0 && !drafter_opt_is_dflash2_dir && !drafter_is_auto) ||
-         (!o.count("drafter") && env_drafter_early && !env_drafter_early->empty() && !is_off_opt(*env_drafter_early)));
+         ((!o.count("drafter") || drafter_is_auto) && env_drafter_explicit_early));
     std::string discovered_d2_dir;
     if (draft_enabled_opt) {
       if (!explicit_d2_dir.empty()) discovered_d2_dir = explicit_d2_dir;
@@ -1450,7 +1452,10 @@ class GpuBackend final : public Backend {
     const bool d2_can_attach_topology =
         spec::dflash2::topology_allows_attach(has_multi_stages, n_planned_stages, planned_tp_ep);
     const bool d2_standalone = d2_model_on && spec::dflash2::live_enabled() && !d2_hybrid_mtp && d2_can_attach_topology;
-    sc.drafter = (draft_enabled_opt && !drafter_opt_is_dflash2_dir) ? get(o, "drafter", "") : std::string();
+    const bool env_overrides_auto_drafter = drafter_is_auto && env_drafter_explicit_early;
+    sc.drafter = (draft_enabled_opt && !drafter_opt_is_dflash2_dir && !env_overrides_auto_drafter)
+                     ? get(o, "drafter", "")
+                     : std::string();
     sc.draft_vocab = get(o, "draft-vocab", "");
     if (spec::dflash2::is_full_draft_vocab_spec(sc.draft_vocab)) {
       sc.draft_vocab.clear();
@@ -1543,7 +1548,7 @@ class GpuBackend final : public Backend {
         }
         return pick_valid_drafter(d_cands);
       };
-      if (sc.drafter.empty() && !o.count("drafter") && draft_enabled_opt) {
+      if (sc.drafter.empty() && (!o.count("drafter") || drafter_is_auto) && draft_enabled_opt) {
         const auto env_drafter = platform::env_utf8("VX_DRAFTER");
         const bool explicit_env_drafter = (env_drafter && !env_drafter->empty() && !is_off_opt(*env_drafter));
         if (explicit_env_drafter) {

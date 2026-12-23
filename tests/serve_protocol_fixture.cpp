@@ -9131,6 +9131,244 @@ void test_v040_usability_suite() {
       fs::remove_all(r4d, ec);
     }
   }
+
+  // 13) Codex Round 5 Comprehensive Regression Suite:
+  //    13a. P0-1: Structural JSON check for DS41 `config.json` — preserves DeepSeek-V3 SafeTensors/config/tokenizer
+  //               AND Qwen `config.json` with `"_name_or_path": "D:/models/ds41"`!
+  //    13b. P0-2: Foreign `mmproj-DeepSeek-VL2-F16.gguf` preserved in DS41 dir (no generic `"deepseek"` match)!
+  //    13c. P1-1: DS41 verified 2-shard `SourceFormat::VtqGguf` (shard 2 omits `general.architecture`) sums both
+  //               shards in `vx list` and deletes both shards in `vx rm`; incomplete split set fails BEFORE deleting!
+  //    13d. P1-2: Explicit `VX_DRAFTER=B.vxd` overrides sibling auto-discovered `mtp.vxd` + `DFlash2-DMTP/` in catalog load!
+  //    13e. P1-3: DFlash2 omitting `hidden_size` resolves CUDA loader's default `2560` (rejected for 2048 Qwen, accepted for 2560)!
+  //    13f. WebUI R5 markers (`chatDraftEpochs`, `handleActiveChatRemotelyDeleted`, `moveOrphanDraftTo`)!
+  {
+    std::error_code ec;
+    auto write_synth_gguf5 = [](const fs::path& p,
+                                const std::vector<std::pair<std::string, std::string>>& str_kvs,
+                                const std::vector<std::pair<std::string, uint32_t>>& u32_kvs = {},
+                                const std::vector<std::pair<std::string, uint16_t>>& u16_kvs = {}) {
+      std::ofstream out(p, std::ios::binary);
+      auto put_u16 = [&](uint16_t v) { out.write(reinterpret_cast<const char*>(&v), 2); };
+      auto put_u32 = [&](uint32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); };
+      auto put_u64 = [&](uint64_t v) { out.write(reinterpret_cast<const char*>(&v), 8); };
+      auto put_str = [&](const std::string& s) {
+        put_u64(static_cast<uint64_t>(s.size()));
+        if (!s.empty()) out.write(s.data(), static_cast<std::streamsize>(s.size()));
+      };
+      out.write("GGUF", 4);
+      put_u32(3);
+      put_u64(0);
+      put_u64(static_cast<uint64_t>(str_kvs.size() + u32_kvs.size() + u16_kvs.size()));
+      for (const auto& [k, v] : str_kvs) {
+        put_str(k);
+        put_u32(8);
+        put_str(v);
+      }
+      for (const auto& [k, v] : u32_kvs) {
+        put_str(k);
+        put_u32(4);
+        put_u32(v);
+      }
+      for (const auto& [k, v] : u16_kvs) {
+        put_str(k);
+        put_u32(2);
+        put_u16(v);
+      }
+    };
+
+    // 13a. P0-1: DeepSeek-V3 config + Qwen `_name_or_path` containing "ds41" MUST NOT be claimed as DS41!
+    {
+      const fs::path r5a = fs::temp_directory_path() / "vx_codex_r5_p01_ds41_cfg";
+      fs::remove_all(r5a, ec);
+      const fs::path d_v3 = r5a / "ds_v3_co";
+      const fs::path d_qw = r5a / "ds_qwen_namepath";
+      fs::create_directories(d_v3, ec);
+      fs::create_directories(d_qw, ec);
+
+      std::ofstream(d_v3 / "core.vxds", std::ios::binary) << "DS41_VXDS";
+      std::ofstream(d_v3 / "config.json", std::ios::binary)
+          << R"({"model_type":"deepseek_v3","architectures":["DeepseekV3ForCausalLM"],"hidden_size":7168})";
+      std::ofstream(d_v3 / "model.safetensors.index.json", std::ios::binary)
+          << R"({"weight_map":{"w":"model-00001-of-00001.safetensors"}})";
+      std::ofstream(d_v3 / "model-00001-of-00001.safetensors", std::ios::binary) << "V3_SHARD";
+      std::ofstream(d_v3 / "tokenizer.json", std::ios::binary) << "{}";
+
+      std::ofstream(d_qw / "core.vxds", std::ios::binary) << "DS41_VXDS_2";
+      std::ofstream(d_qw / "config.json", std::ios::binary)
+          << R"({"model_type":"qwen3_5_moe","_name_or_path":"D:/models/ds41","hidden_size":2048})";
+      std::ofstream(d_qw / "model.safetensors", std::ios::binary) << "QWEN_ST";
+      std::ofstream(d_qw / "tokenizer.json", std::ios::binary) << "{}";
+
+      std::string rid, rerr;
+      check(vx::serve::remove_cached_serve_model("ds_v3_co", rid, rerr, r5a) &&
+                !fs::exists(d_v3 / "core.vxds", ec) &&
+                fs::exists(d_v3 / "config.json", ec) &&
+                fs::exists(d_v3 / "model.safetensors.index.json", ec) &&
+                fs::exists(d_v3 / "model-00001-of-00001.safetensors", ec) &&
+                fs::exists(d_v3 / "tokenizer.json", ec),
+            "r5-p0-1: DS41 rm preserves co-located DeepSeek-V3 config.json, safetensors index/shards, and tokenizer.json");
+      check(vx::serve::remove_cached_serve_model("ds_qwen_namepath", rid, rerr, r5a) &&
+                !fs::exists(d_qw / "core.vxds", ec) &&
+                fs::exists(d_qw / "config.json", ec) &&
+                fs::exists(d_qw / "model.safetensors", ec) &&
+                fs::exists(d_qw / "tokenizer.json", ec),
+            "r5-p0-1: DS41 rm preserves Qwen config.json/model.safetensors even when _name_or_path contains 'ds41'");
+      fs::remove_all(r5a, ec);
+    }
+
+    // 13b. P0-2: Foreign `mmproj-DeepSeek-VL2-F16.gguf` preserved in DS41 dir (no generic `"deepseek"` match)!
+    {
+      const fs::path r5b = fs::temp_directory_path() / "vx_codex_r5_p02_ds_vl2";
+      fs::remove_all(r5b, ec);
+      const fs::path ddir = r5b / "ds";
+      fs::create_directories(ddir, ec);
+      std::ofstream(ddir / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
+      write_synth_gguf5(ddir / "core.gguf", {{"general.architecture", "deepseek_v41"}});
+      write_synth_gguf5(ddir / "mmproj-DeepSeek-VL2-F16.gguf", {{"general.architecture", "clip"}},
+                        {{"clip.vision.projection_dim", 2048}});
+      std::string rid, rerr;
+      check(vx::serve::remove_cached_serve_model("ds", rid, rerr, r5b) &&
+                !fs::exists(ddir / "manifest.json", ec) &&
+                !fs::exists(ddir / "core.gguf", ec) &&
+                fs::exists(ddir / "mmproj-DeepSeek-VL2-F16.gguf", ec),
+            "r5-p0-2: DS41 rm preserves foreign mmproj-DeepSeek-VL2-F16.gguf (no generic 'deepseek' ownership)");
+      fs::remove_all(r5b, ec);
+    }
+
+    // 13c. P1-1: Verified 2-shard DS41 VtqGguf (shard 2 omits general.architecture) -> list sums BOTH, rm deletes BOTH;
+    //      incomplete DS41 split GGUF refuses deletion BEFORE removing any file!
+    {
+      const fs::path r5c = fs::temp_directory_path() / "vx_codex_r5_p11_ds41_split";
+      fs::remove_all(r5c, ec);
+      const fs::path d_ok = r5c / "ds_split_ok";
+      const fs::path d_inc = r5c / "ds_split_inc";
+      fs::create_directories(d_ok, ec);
+      fs::create_directories(d_inc, ec);
+
+      std::ofstream(d_ok / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
+      write_synth_gguf5(d_ok / "core-00001-of-00002.gguf",
+                        {{"general.architecture", "deepseek_v41"}}, {},
+                        {{"split.count", static_cast<uint16_t>(2)}, {"split.no", static_cast<uint16_t>(0)}});
+      write_synth_gguf5(d_ok / "core-00002-of-00002.gguf",
+                        {}, {},
+                        {{"split.count", static_cast<uint16_t>(2)}, {"split.no", static_cast<uint16_t>(1)}});
+      const uint64_t expected_ok_bytes =
+          fs::file_size(d_ok / "manifest.json", ec) +
+          fs::file_size(d_ok / "core-00001-of-00002.gguf", ec) +
+          fs::file_size(d_ok / "core-00002-of-00002.gguf", ec);
+
+      std::ofstream(d_inc / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
+      write_synth_gguf5(d_inc / "core-00001-of-00002.gguf",
+                        {{"general.architecture", "deepseek_v41"}}, {},
+                        {{"split.count", static_cast<uint16_t>(2)}, {"split.no", static_cast<uint16_t>(0)}});
+
+#if defined(CX_ENABLE_DS41)
+      const auto listed = vx::serve::list_cached_serve_models({}, r5c);
+      auto it_ok = std::find_if(listed.begin(), listed.end(), [](const auto& m) { return m.id == "ds_split_ok"; });
+      check(it_ok != listed.end() && it_ok->bundle.total_bytes == expected_ok_bytes,
+            "r5-p1-1: vx list counts BOTH shards of verified DS41 split VtqGguf (including shard 2 omitting arch)");
+
+      std::string rid, rerr;
+      check(vx::serve::remove_cached_serve_model("ds_split_ok", rid, rerr, r5c) &&
+                !fs::exists(d_ok / "manifest.json", ec) &&
+                !fs::exists(d_ok / "core-00001-of-00002.gguf", ec) &&
+                !fs::exists(d_ok / "core-00002-of-00002.gguf", ec),
+            "r5-p1-1: vx rm deletes ALL verified DS41 split VtqGguf shards atomically");
+
+      check(!vx::serve::remove_cached_serve_model("ds_split_inc", rid, rerr, r5c) &&
+                rerr.find("incomplete") != std::string::npos &&
+                fs::exists(d_inc / "manifest.json", ec) &&
+                fs::exists(d_inc / "core-00001-of-00002.gguf", ec),
+            "r5-p1-1: incomplete DS41 split GGUF refuses deletion BEFORE removing manifest or shard 1");
+#endif
+      fs::remove_all(r5c, ec);
+    }
+
+    // 13d & 13e: P1-2 (VX_DRAFTER priority in catalog load) & P1-3 (omitted hidden_size -> CUDA default 2560!)
+    {
+      const fs::path r5d = fs::temp_directory_path() / "vx_codex_r5_p12_p13";
+      fs::remove_all(r5d, ec);
+      const fs::path d_cat = r5d / "models";
+      const fs::path d_omit_2048 = r5d / "omit_2048";
+      const fs::path d_omit_2560 = r5d / "omit_2560";
+      fs::create_directories(d_cat / "DFlash2-DMTP", ec);
+      fs::create_directories(d_omit_2048 / "dflash_omit", ec);
+      fs::create_directories(d_omit_2560 / "dflash_omit", ec);
+
+      write_synth_gguf5(d_cat / "q.gguf", {{"general.architecture", "qwen35moe"}}, {{"qwen35moe.embedding_length", 2048}});
+      std::ofstream(d_cat / "mtp.vxd", std::ios::binary) << "MTP_SIBLING";
+      std::ofstream(d_cat / "DFlash2-DMTP" / "config.json", std::ios::binary)
+          << R"({"model_type":"dflash","hidden_size":2048})";
+      std::ofstream(d_cat / "DFlash2-DMTP" / "model.safetensors", std::ios::binary) << "DMTP";
+      std::ofstream(r5d / "B.vxd", std::ios::binary) << "EXPLICIT_ENV_B";
+
+      std::map<std::string, vx::serve::DiscoveredServeBundle> cat_map;
+      for (auto& b : vx::serve::scan_serve_models_dir(d_cat)) cat_map[b.model_id] = b;
+
+      struct EnvGuard5 {
+        std::string key;
+        std::optional<std::string> prev;
+        explicit EnvGuard5(const char* k) : key(k) {
+          if (const char* v = std::getenv(k)) prev = std::string(v);
+        }
+        void set(const char* v) const {
+#if defined(_WIN32)
+          _putenv_s(key.c_str(), v ? v : "");
+#else
+          if (v && *v) setenv(key.c_str(), v, 1);
+          else unsetenv(key.c_str());
+#endif
+        }
+        ~EnvGuard5() { set(prev ? prev->c_str() : ""); }
+      };
+      {
+        EnvGuard5 g_dr("VX_DRAFTER"), g_d2("VX_DFLASH2_MODEL"), g_mm("VX_MMPROJ");
+        g_d2.set("");
+        g_mm.set("");
+        const std::string b_vxd = (r5d / "B.vxd").string();
+        g_dr.set(b_vxd.c_str());
+        std::map<std::string, std::string> out_opt;
+        std::string out_pos0;
+        check(vx::serve::resolve_serve_catalog_or_initial_opts(
+                  "q", "", {}, "", cat_map, false, false, out_opt, out_pos0) &&
+                  out_opt.count("drafter") == 0 && out_opt.count("drafter-auto") == 0 &&
+                  out_opt.count("dflash2-dir") == 0,
+              "r5-p1-2: explicit VX_DRAFTER=B.vxd prevents catalog load from inserting sibling mtp.vxd or DFlash2-DMTP");
+
+        g_dr.set("");
+        std::map<std::string, std::string> out_opt_auto;
+        check(vx::serve::resolve_serve_catalog_or_initial_opts(
+                  "q", "", {}, "", cat_map, false, false, out_opt_auto, out_pos0) &&
+                  out_opt_auto.count("drafter") == 1 && out_opt_auto.count("drafter-auto") == 1 &&
+                  out_opt_auto.count("dflash2-dir") == 1,
+              "r5-p1-2: when VX_DRAFTER is unset, catalog load still auto-attaches sibling mtp.vxd (drafter-auto=1) + DFlash2-DMTP");
+      }
+
+      // P1-3: Omitted hidden_size in DFlash2 config.json defaults to CUDA loader's 2560 (NOT main_hidden!)
+      write_synth_gguf5(d_omit_2048 / "qwen2048.gguf", {{"general.architecture", "qwen35moe"}},
+                        {{"qwen35moe.embedding_length", 2048}});
+      std::ofstream(d_omit_2048 / "dflash_omit" / "config.json", std::ios::binary) << R"({"model_type":"dflash"})";
+      std::ofstream(d_omit_2048 / "dflash_omit" / "model.safetensors", std::ios::binary) << "DF_DEF_2560";
+      check(vx::serve::discover_serve_bundle(d_omit_2048 / "qwen2048.gguf").dflash_dir.empty(),
+            "r5-p1-3: DFlash2 config omitting hidden_size defaults to 2560 and is REJECTED for 2048 Qwen model");
+
+      write_synth_gguf5(d_omit_2560 / "qwen2560.gguf", {{"general.architecture", "qwen35moe"}},
+                        {{"qwen35moe.embedding_length", 2560}});
+      std::ofstream(d_omit_2560 / "dflash_omit" / "config.json", std::ios::binary) << R"({"model_type":"dflash"})";
+      std::ofstream(d_omit_2560 / "dflash_omit" / "model.safetensors", std::ios::binary) << "DF_DEF_2560";
+      check(vx::serve::discover_serve_bundle(d_omit_2560 / "qwen2560.gguf").dflash_dir.filename() == "dflash_omit",
+            "r5-p1-3: DFlash2 config omitting hidden_size defaults to 2560 and is ACCEPTED for 2560 Qwen model");
+
+      // 13f. WebUI R5 markers
+      const std::string& r5_html = vx::serve::webui_playground_html();
+      check(r5_html.find("chatDraftEpochs") != std::string::npos &&
+                r5_html.find("handleActiveChatRemotelyDeleted") != std::string::npos &&
+                r5_html.find("moveOrphanDraftTo") != std::string::npos,
+            "r5-webui: embedded WebUI contains R5 P0-3/P0-4/P0-5 markers");
+
+      fs::remove_all(r5d, ec);
+    }
+  }
 }
 
 }  // namespace

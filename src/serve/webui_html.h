@@ -394,6 +394,7 @@ let chats = initState.chats.length ? initState.chats : [makeChat()];
 let deletedChats = initState.tombs;
 let activeChatId = chats[0].id;
 const chatDrafts = new Map();
+const chatDraftEpochs = new Map();
 let draftChatId = "";
 let orphanedDraft = null;  // { fromChatId, text, images }
 let pendingImages = [];
@@ -428,7 +429,7 @@ function saveChatsSyncNow(){
   const merged = mergeChatStates(chats, remote.chats, deletedChats, remote.tombs);
   chats = merged.chats;
   deletedChats = merged.tombs;
-  if (!chats.some(c => c.id === activeChatId)) activeChatId = chats[0].id;
+  if (!chats.some(c => c.id === activeChatId)) handleActiveChatRemotelyDeleted(activeChatId);
   try {
     localStorage.setItem(CHATS_KEY, JSON.stringify(stripDraftsForStorage(chats)));
     localStorage.setItem(TOMB_KEY, JSON.stringify(deletedChats));
@@ -568,12 +569,20 @@ function wireCopyButtons(container, blocks){
 }
 )HTML";
 
-    static constexpr std::string_view kPart3 = R"HTML(function clearEditMode(resetDraft = false){
+    static constexpr std::string_view kPart3 = R"HTML(function getChatDraftEpoch(id){
+  return id ? (chatDraftEpochs.get(id) || 0) : 0;
+}
+function bumpChatDraftEpoch(id){
+  if (id) chatDraftEpochs.set(id, (chatDraftEpochs.get(id) || 0) + 1);
+}
+function clearEditMode(resetDraft = false){
+  const edChatId = editingState ? editingState.chatId : activeChatId;
   editingState = null;
   const eb = $("editBanner");
   if (eb) eb.remove();
   if (resetDraft) {
     draftEpoch++;
+    bumpChatDraftEpoch(edChatId);
     promptEl.value = "";
     promptEl.style.height = "auto";
     pendingImages = [];
@@ -582,12 +591,64 @@ function wireCopyButtons(container, blocks){
   }
 }
 function clearOrphanDraft(resetComposer = false){
+  const prevFrom = orphanedDraft ? orphanedDraft.fromChatId : "";
   orphanedDraft = null;
   const ob = $("orphanBanner");
   if (ob) ob.remove();
+  if (prevFrom) bumpChatDraftEpoch(prevFrom);
   if (resetComposer){
     clearEditMode(true);
     draftChatId = "";
+  }
+}
+function moveOrphanDraftTo(targetId){
+  if (!targetId) return;
+  const orphanText = promptEl.value || "";
+  const orphanImgs = pendingImages.slice();
+  const prevTarget = chatDrafts.get(targetId);
+  clearOrphanDraft(false);
+  if (prevTarget && (prevTarget.text || (prevTarget.images && prevTarget.images.length))){
+    // P0-5: Preserve target chat's existing draft cleanly when moving an orphaned draft into it!
+    const parts = [];
+    if (prevTarget.text) parts.push(prevTarget.text);
+    if (orphanText) parts.push(orphanText);
+    promptEl.value = parts.join("\n\n");
+    pendingImages = (prevTarget.images || []).concat(orphanImgs);
+    chatDrafts.set(targetId, { text: promptEl.value, images: pendingImages.slice() });
+  } else {
+    promptEl.value = orphanText;
+    pendingImages = orphanImgs;
+  }
+  draftChatId = (promptEl.value || pendingImages.length) ? targetId : "";
+  draftEpoch++;
+  activeErrorMsg = "";
+  const b = $("loadBanner");
+  if (b) b.classList.remove("show");
+  renderImageStrip();
+  renderOrphanBanner();
+}
+function handleActiveChatRemotelyDeleted(prevActive){
+  if (prevActive) chatDrafts.delete(prevActive);
+  const hasComposer = Boolean(promptEl.value.trim() || pendingImages.length);
+  const orphanFrom = (orphanedDraft && orphanedDraft.fromChatId)
+    || (editingState && editingState.chatId)
+    || draftChatId
+    || prevActive;
+  clearEditMode(false);
+  activeChatId = chats[0].id;
+  if (hasComposer){
+    orphanedDraft = { fromChatId: orphanFrom, text: promptEl.value, images: pendingImages.slice() };
+    draftChatId = orphanFrom;
+    activeErrorMsg = lang === "ko"
+      ? "오류: 작성 중이던 대화가 다른 탭에서 삭제되었습니다. 초안을 현재 대화로 이동하거나 폐기할 때까지 전송이 차단됩니다."
+      : "Error: The chat for your draft was deleted in another tab. Sending is blocked until you move the draft to the current chat or discard it.";
+    const b = $("loadBanner");
+    if (b){ b.textContent = activeErrorMsg; b.classList.add("show"); }
+    renderOrphanBanner();
+  } else {
+    if (prevActive) bumpChatDraftEpoch(prevActive);
+    clearOrphanDraft(false);
+    loadComposerDraftFor(activeChatId);
   }
 }
 function renderOrphanBanner(){
@@ -615,13 +676,7 @@ function renderOrphanBanner(){
   mv.className = "msg-act";
   mv.textContent = lang === "ko" ? "현재 대화로 이동" : "Move to current chat";
   mv.onclick = () => {
-    orphanedDraft = null;
-    draftChatId = activeChat().id;
-    draftEpoch++;
-    activeErrorMsg = "";
-    const b = $("loadBanner");
-    if (b) b.classList.remove("show");
-    renderOrphanBanner();
+    moveOrphanDraftTo(activeChat().id);
   };
   const dc = document.createElement("button");
   dc.id = "orphanDiscardBtn";
@@ -629,10 +684,11 @@ function renderOrphanBanner(){
   dc.textContent = lang === "ko" ? "초안 폐기" : "Discard";
   dc.onclick = () => {
     clearOrphanDraft(true);
-    draftChatId = "";
     activeErrorMsg = "";
     const b = $("loadBanner");
     if (b) b.classList.remove("show");
+    // P0-5: Immediately restore the active chat's stored draft so switching away never wipes chatDrafts[activeChatId]!
+    loadComposerDraftFor(activeChat().id);
   };
   acts.appendChild(mv);
   acts.appendChild(dc);
@@ -706,6 +762,7 @@ function renderSidebar(){
     del.onclick = e => {
       e.stopPropagation();
       chatDrafts.delete(c.id);
+      bumpChatDraftEpoch(c.id);
       const deletingEdited = Boolean(editingState && editingState.chatId === c.id);
       if (deletingEdited || c.id === activeChatId) {
         clearEditMode(deletingEdited);
@@ -737,7 +794,9 @@ function renderSidebar(){
   }
 }
 
-function buildMsgNode(msg, idx){
+)HTML";
+
+    static constexpr std::string_view kPart3b = R"HTML(function buildMsgNode(msg, idx){
   const d = document.createElement("div");
   d.className = "msg " + msg.role;
   d.dataset.msgId = msg.id;
@@ -887,7 +946,11 @@ function renderImageStrip(){
       pendingImages.splice(i, 1);
       if (orphanedDraft){
         orphanedDraft.images = pendingImages.slice();
-        if (!promptEl.value.trim() && !pendingImages.length){ clearOrphanDraft(false); draftChatId = ""; }
+        if (!promptEl.value.trim() && !pendingImages.length){
+          clearOrphanDraft(false);
+          loadComposerDraftFor(activeChat().id);
+          return;
+        }
       } else if (!promptEl.value && !pendingImages.length){
         draftChatId = "";
       }
@@ -900,15 +963,44 @@ function renderImageStrip(){
 }
 
 function addImageFiles(files){
+  // P0-3: Pin originating chatId + monotonic draft epoch BEFORE async FileReader starts so switching chats,
+  // submitting, or discarding before onload NEVER leaks an image into another chat!
+  const attachIsOrphan = Boolean(orphanedDraft);
+  const attachChatId = attachIsOrphan ? orphanedDraft.fromChatId : activeChat().id;
+  const attachEpoch = getChatDraftEpoch(attachChatId);
   for (const f of files){
     if (!f || !f.type.startsWith("image/")) continue;
     const r = new FileReader();
     r.onload = () => {
-      draftEpoch++;
-      pendingImages.push(r.result);
-      if (orphanedDraft) orphanedDraft.images = pendingImages.slice();
-      else draftChatId = activeChat().id;
-      renderImageStrip();
+      if (!attachChatId || getChatDraftEpoch(attachChatId) !== attachEpoch) return;
+      if (attachIsOrphan){
+        if (!orphanedDraft || orphanedDraft.fromChatId !== attachChatId) return;
+        draftEpoch++;
+        pendingImages.push(r.result);
+        orphanedDraft.images = pendingImages.slice();
+        renderImageStrip();
+        return;
+      }
+      if (isChatDeleted(attachChatId) || !findChatById(attachChatId)){
+        if (orphanedDraft && orphanedDraft.fromChatId === attachChatId){
+          draftEpoch++;
+          pendingImages.push(r.result);
+          orphanedDraft.images = pendingImages.slice();
+          renderImageStrip();
+        }
+        return;
+      }
+      if (activeChatId === attachChatId && !orphanedDraft){
+        draftEpoch++;
+        pendingImages.push(r.result);
+        draftChatId = attachChatId;
+        renderImageStrip();
+      } else {
+        const cur = chatDrafts.get(attachChatId) || { text: "", images: [] };
+        cur.images = (cur.images || []).slice();
+        cur.images.push(r.result);
+        chatDrafts.set(attachChatId, cur);
+      }
     };
     r.readAsDataURL(f);
   }
@@ -1378,6 +1470,7 @@ async function runAssistantTurn(targetChatId, replyToMsgId, opts){
       clearEditMode(false);
     }
     chatDrafts.delete(cId);
+    bumpChatDraftEpoch(cId);
     // Clear composer ONLY if user did not switch chats or modify the draft while awaiting the storage lock.
     if (draftEpoch === startDraftEpoch && activeChatId === cId){
       promptEl.value = "";
@@ -1407,9 +1500,22 @@ promptEl.addEventListener("input", () => {
   draftEpoch++;
   if (orphanedDraft){
     orphanedDraft.text = promptEl.value;
-    if (!promptEl.value.trim() && !pendingImages.length){ clearOrphanDraft(false); draftChatId = ""; }
+    if (!promptEl.value.trim() && !pendingImages.length){
+      clearOrphanDraft(false);
+      loadComposerDraftFor(activeChat().id);
+      return;
+    }
   } else {
-    draftChatId = (promptEl.value || pendingImages.length) ? activeChat().id : "";
+    const curId = activeChat().id;
+    if (!promptEl.value && !pendingImages.length){
+      draftChatId = "";
+    } else if (!draftChatId || draftChatId === curId){
+      draftChatId = curId;
+    } else if (isChatDeleted(draftChatId) || !findChatById(draftChatId)){
+      // Defense-in-depth (P0-4): NEVER re-bind a deleted chat's draft onto the current chat on typing!
+      orphanedDraft = { fromChatId: draftChatId, text: promptEl.value, images: pendingImages.slice() };
+      renderOrphanBanner();
+    }
   }
   promptEl.style.height = "auto";
   promptEl.style.height = Math.min(200, promptEl.scrollHeight) + "px";
@@ -1493,28 +1599,14 @@ window.addEventListener("storage", e => {
     const parentMissing = lc && Boolean(activeStream.replyTo) && !lc.messages.some(m => m.id === activeStream.replyTo);
     if (deleted || epochChanged || parentMissing) abortCtrl.abort();
   }
-  if (!chats.some(c => c.id === activeChatId)){
-    const prevActive = activeChatId;
-    const hasComposer = Boolean(promptEl.value.trim() || pendingImages.length);
-    const orphanFrom = (orphanedDraft && orphanedDraft.fromChatId)
-      || (editingState && editingState.chatId)
-      || draftChatId
-      || prevActive;
-    clearEditMode(false);
-    activeChatId = chats[0].id;
-    if (hasComposer){
-      orphanedDraft = { fromChatId: orphanFrom, text: promptEl.value, images: pendingImages.slice() };
-      draftChatId = orphanFrom;
-      activeErrorMsg = lang === "ko"
-        ? "오류: 작성 중이던 대화가 다른 탭에서 삭제되었습니다. 초안을 현재 대화로 이동하거나 폐기할 때까지 전송이 차단됩니다."
-        : "Error: The chat for your draft was deleted in another tab. Sending is blocked until you move the draft to the current chat or discard it.";
-      const b = $("loadBanner");
-      if (b){ b.textContent = activeErrorMsg; b.classList.add("show"); }
-      renderOrphanBanner();
-    } else {
-      clearOrphanDraft(false);
-      loadComposerDraftFor(activeChatId);
+  for (const cid of Object.keys(deletedChats)){
+    if (Number(deletedChats[cid]) > 0 && cid !== activeChatId){
+      chatDrafts.delete(cid);
+      bumpChatDraftEpoch(cid);
     }
+  }
+  if (!chats.some(c => c.id === activeChatId)){
+    handleActiveChatRemotelyDeleted(activeChatId);
   }
   renderSidebar();
   if (!abortCtrl) renderChat();
@@ -1531,10 +1623,11 @@ setInterval(pollStatus, 4000);
 )HTML";
 
     std::string combined;
-    combined.reserve(kPart1.size() + kPart2.size() + kPart3.size() + kPart4.size() + kPart5.size());
+    combined.reserve(kPart1.size() + kPart2.size() + kPart3.size() + kPart3b.size() + kPart4.size() + kPart5.size());
     combined.append(kPart1);
     combined.append(kPart2);
     combined.append(kPart3);
+    combined.append(kPart3b);
     combined.append(kPart4);
     combined.append(kPart5);
     return combined;

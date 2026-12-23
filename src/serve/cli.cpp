@@ -428,7 +428,21 @@ Args parse(int argc, char** argv, int from) {
   return a;
 }
 
-void apply_serve_bundle_discovery(Args& a) {
+struct ExplicitDrafterEnvState {
+  bool effective_no_drafter = false;
+  bool explicit_drafter = false;
+  bool explicit_dflash2 = false;
+  bool effective_no_vision = false;
+  bool explicit_mmproj = false;
+};
+
+// P1-2: Unified CLI + environment drafter/vision explicit-override resolver shared between
+// direct startup (`apply_serve_bundle_discovery`) and Router catalog loads (`resolve_serve_catalog_or_initial_opts`).
+ExplicitDrafterEnvState inspect_explicit_drafter_vision_state(
+    const std::map<std::string, std::string>& opt,
+    bool force_no_drafter = false,
+    bool force_no_vision = false) {
+  ExplicitDrafterEnvState st;
   auto is_off_val = [](std::string_view v) {
     const std::string lo = to_lower_copy(v);
     return lo == "0" || lo == "off" || lo == "none" || lo == "false";
@@ -436,45 +450,59 @@ void apply_serve_bundle_discovery(Args& a) {
   const auto env_mmproj = platform::env_utf8("VX_MMPROJ");
   const auto env_drafter = platform::env_utf8("VX_DRAFTER");
   const auto env_dflash2 = platform::env_utf8("VX_DFLASH2_MODEL");
-  const bool no_drafter_cli = a.get("no-drafter", "0") != "0";
-  const bool no_vision_cli = a.has("no-vision");
-  const bool mmproj_env_off = !a.has("mmproj") && env_mmproj && is_off_val(*env_mmproj);
-  const bool mmproj_opt_off = a.has("mmproj") && is_off_val(a.get("mmproj"));
-  const bool no_vision = no_vision_cli || mmproj_env_off || mmproj_opt_off;
-  if (no_vision) {
+
+  const bool has_mm_opt = opt.count("mmproj") > 0;
+  const bool mm_opt_is_auto = opt.count("mmproj-auto") > 0;
+  const bool mm_opt_explicit = has_mm_opt && !mm_opt_is_auto;
+  const bool mmproj_opt_off = mm_opt_explicit && is_off_val(opt.at("mmproj"));
+  const bool mmproj_env_off = !mm_opt_explicit && env_mmproj && is_off_val(*env_mmproj);
+  const bool no_vision_opt = (opt.count("no-vision") > 0 && opt.at("no-vision") != "0");
+  st.effective_no_vision = force_no_vision || no_vision_opt || mmproj_opt_off || mmproj_env_off;
+  const bool mmproj_env_set = env_mmproj && !env_mmproj->empty() && !is_off_val(*env_mmproj);
+  st.explicit_mmproj = !st.effective_no_vision && (mm_opt_explicit || mmproj_env_set);
+
+  const bool has_dr_opt = opt.count("drafter") > 0;
+  const bool dr_opt_is_auto = opt.count("drafter-auto") > 0;
+  const bool dr_opt_explicit = has_dr_opt && !dr_opt_is_auto;
+  const bool drafter_opt_off = dr_opt_explicit && is_off_val(opt.at("drafter"));
+  const bool drafter_env_off = !dr_opt_explicit && env_drafter && is_off_val(*env_drafter);
+  const bool no_drafter_opt = (opt.count("no-drafter") > 0 && opt.at("no-drafter") != "0");
+  st.effective_no_drafter = force_no_drafter || no_drafter_opt || drafter_opt_off || drafter_env_off;
+  const bool drafter_env_set = env_drafter && !env_drafter->empty() && !is_off_val(*env_drafter);
+  const bool dflash2_env_set = env_dflash2 && !env_dflash2->empty() && !is_off_val(*env_dflash2);
+  st.explicit_drafter = !st.effective_no_drafter && (dr_opt_explicit || drafter_env_set);
+  st.explicit_dflash2 = !st.effective_no_drafter && ((opt.count("dflash2-dir") > 0) || dflash2_env_set);
+  return st;
+}
+
+void apply_serve_bundle_discovery(Args& a) {
+  const auto st = inspect_explicit_drafter_vision_state(a.opt);
+  if (st.effective_no_vision) {
     // Explicit off sentinel prevents GpuBackend/Gemma4Backend/Ds41Backend from re-discovering mmproj or enabling embedded ViT tensors.
     a.opt["mmproj"] = "off";
     a.opt["no-vision"] = "1";
     a.opt.erase("no-external-mmproj");
+    a.opt.erase("mmproj-auto");
   }
-  const bool drafter_opt_off = a.has("drafter") && is_off_val(a.get("drafter"));
-  const bool drafter_env_off = !a.has("drafter") && env_drafter && is_off_val(*env_drafter);
-  const bool no_drafter = no_drafter_cli || drafter_opt_off || drafter_env_off;
-  if (no_drafter) {
+  if (st.effective_no_drafter) {
     // Normalize CLI/env off-sentinels to `no-drafter=1` so backends never interpret "off" as a drafter file path.
     a.opt.erase("drafter");
     a.opt.erase("drafter-auto");
     a.opt.erase("dflash2-dir");
     a.opt["no-drafter"] = "1";
   }
-  const bool mmproj_env_set = env_mmproj && !env_mmproj->empty() && !is_off_val(*env_mmproj);
-  const bool drafter_env_set = env_drafter && !env_drafter->empty() && !is_off_val(*env_drafter);
-  const bool dflash2_env_set = env_dflash2 && !env_dflash2->empty() && !is_off_val(*env_dflash2);
-  // P1-2: Capture explicit user drafter status BEFORE auto-discovery runs so auto-discovered sibling `mtp.vxd`
-  // (`drafter-auto=1`) coexists with a co-located compatible HF `DFlash2-DMTP/` dir, while explicit `--drafter` still wins!
-  const bool user_explicit_drafter = a.has("drafter") || drafter_env_set;
 
   const std::string raw = a.has("model") ? a.get("model") : (!a.pos.empty() ? a.pos[0] : std::string());
   if (raw.empty()) return;
   const fs::path p = utf8_path(raw);
   std::error_code ec;
   if (!fs::exists(p, ec)) return;
-  const DiscoveredServeBundle b = discover_serve_bundle(p, no_drafter, no_vision);
+  const DiscoveredServeBundle b = discover_serve_bundle(p, st.effective_no_drafter, st.effective_no_vision);
   if (b.model_path.empty()) return;
   const std::string resolved = path_to_utf8(b.model_path);
   if (a.has("model")) a.opt["model"] = resolved;
   else if (!a.pos.empty()) a.pos[0] = resolved;
-  if (!no_drafter && !user_explicit_drafter && !b.drafter_path.empty()) {
+  if (!st.effective_no_drafter && !st.explicit_drafter && !b.drafter_path.empty()) {
     a.opt["drafter"] = path_to_utf8(b.drafter_path);
     a.opt["drafter-auto"] = "1";
   } else {
@@ -482,11 +510,10 @@ void apply_serve_bundle_discovery(Args& a) {
   }
   // P1-2 & P1-3: Explicit user `--drafter` / `VX_DRAFTER` blocks auto `dflash2-dir`, while auto-discovered
   // sibling `mtp.vxd` (`drafter-auto=1`) allows co-located compatible HF `DFlash2-DMTP/` to activate alongside it!
-  if (!no_drafter && !user_explicit_drafter && !a.has("dflash2-dir") && !dflash2_env_set &&
-      !b.dflash_dir.empty()) {
+  if (!st.effective_no_drafter && !st.explicit_drafter && !st.explicit_dflash2 && !b.dflash_dir.empty()) {
     a.opt["dflash2-dir"] = path_to_utf8(b.dflash_dir);
   }
-  if (!no_vision && !a.has("mmproj") && !mmproj_env_set) {
+  if (!st.effective_no_vision && !st.explicit_mmproj) {
     if (!b.vision_path.empty()) {
       a.opt["mmproj"] = path_to_utf8(b.vision_path);
       // P1-2: Distinguish auto-discovered mmproj from explicit user `--mmproj` so backend still enforces hidden-size checks.
@@ -4923,34 +4950,38 @@ bool resolve_serve_catalog_or_initial_opts(
   out_opt.erase("drafter");
   out_opt.erase("drafter-auto");
   out_opt.erase("dflash2-dir");
+  out_opt.erase("no-drafter");
+  out_opt.erase("mmproj");
+  out_opt.erase("no-vision");
   out_opt.erase("no-external-mmproj");
   out_opt.erase("mmproj-auto");
   const auto& b = cat_it->second;
   out_pos0 = path_to_utf8(b.model_path);
   out_opt["model-id"] = b.model_id;
-  if (effective_no_drafter) {
+  // P1-2: Use the EXACT same explicit drafter/vision env+flag resolver as direct startup so `VX_DRAFTER`,
+  // `VX_DFLASH2_MODEL`, and `VX_MMPROJ` strictly override catalog auto-discovery!
+  const auto st = inspect_explicit_drafter_vision_state(out_opt, effective_no_drafter, effective_no_vision);
+  if (st.effective_no_drafter) {
     out_opt["no-drafter"] = "1";
   } else {
-    out_opt.erase("no-drafter");
-    if (!b.drafter_path.empty()) {
+    if (!st.explicit_drafter && !b.drafter_path.empty()) {
       out_opt["drafter"] = path_to_utf8(b.drafter_path);
       out_opt["drafter-auto"] = "1";
     }
-    if (!b.dflash_dir.empty()) out_opt["dflash2-dir"] = path_to_utf8(b.dflash_dir);
+    if (!st.explicit_drafter && !st.explicit_dflash2 && !b.dflash_dir.empty()) {
+      out_opt["dflash2-dir"] = path_to_utf8(b.dflash_dir);
+    }
   }
-  if (effective_no_vision) {
+  if (st.effective_no_vision) {
     out_opt["mmproj"] = "off";
     out_opt["no-vision"] = "1";
-    out_opt.erase("mmproj-auto");
-  } else if (!b.vision_path.empty()) {
-    out_opt["mmproj"] = path_to_utf8(b.vision_path);
-    out_opt["mmproj-auto"] = "1";
-    out_opt.erase("no-vision");
-  } else {
-    out_opt.erase("mmproj");
-    out_opt.erase("mmproj-auto");
-    out_opt.erase("no-vision");
-    if (b.vision_external_suppressed) out_opt["no-external-mmproj"] = "1";
+  } else if (!st.explicit_mmproj) {
+    if (!b.vision_path.empty()) {
+      out_opt["mmproj"] = path_to_utf8(b.vision_path);
+      out_opt["mmproj-auto"] = "1";
+    } else if (b.vision_external_suppressed) {
+      out_opt["no-external-mmproj"] = "1";
+    }
   }
   return true;
 }
