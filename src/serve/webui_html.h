@@ -395,11 +395,14 @@ let deletedChats = initState.tombs;
 const knownDeletedIds = new Set(Object.keys(deletedChats).filter(id => Number(deletedChats[id]) > 0));
 let activeChatId = chats[0].id;
 const chatDrafts = new Map();
-const activeReads = [];  // { seq, ownerKind: "plain"|"edit"|"orphan", chatId, editMsgId, cancelled }
+const plainDraftIds = new Map();  // chatId -> unique draftId string
+const activeReads = [];  // { seq, draftId, ownerKind: "plain"|"edit"|"orphan"|"recovered", chatId, editMsgId, cancelled }
 let readSeq = 0;
-let savedPlainBeforeEdit = null;  // { chatId, text, images }
+let draftSeq = 0;
+let savedPlainBeforeEdit = null;  // { chatId, draftId, text, images } — ONLY non-null while editingState != null
 let draftChatId = "";
-let orphanedDraft = null;  // { fromChatId, text, images }
+let orphanedDraft = null;  // { id, fromChatId, kind, text, images }
+const recoveredDrafts = [];  // [{ id, fromChatId, kind, text, images }]
 let pendingImages = [];
 let editingState = null;  // { chatId, msgId, baseRev, editEpoch, tailMsgIds }
 let abortCtrl = null;
@@ -467,8 +470,9 @@ function applyI18n(){
   $("themeBtn").textContent = theme === "dark" ? "Light" : "Dark";
   sendBtn.textContent = abortCtrl ? t("stop") : t("send");
   document.querySelectorAll("[data-i18n]").forEach(el => { el.textContent = t(el.dataset.i18n); });
-  if (editingState) showEditMode(editingState.chatId, editingState.msgId, editingState.baseRev, editingState.editEpoch, editingState.tailMsgIds);
+  if (editingState) showEditMode(editingState.chatId, editingState.msgId, editingState.baseRev, editingState.editEpoch, editingState.tailMsgIds, editingState.draftId);
   if (orphanedDraft) renderOrphanBanner();
+  if (recoveredDrafts.length) renderRecoveredBanner();
   renderChat();
 }
 
@@ -573,13 +577,28 @@ function wireCopyButtons(container, blocks){
 }
 )HTML";
 
-    static constexpr std::string_view kPart3 = R"HTML(function cancelReadsFor(pred){
+    static constexpr std::string_view kPart3 = R"HTML(function nextDraftId(){ return "d_" + (++draftSeq); }
+function getPlainDraftId(cid){
+  if (!cid) return "";
+  let id = plainDraftIds.get(cid);
+  if (!id){ id = nextDraftId(); plainDraftIds.set(cid, id); }
+  return id;
+}
+function rotatePlainDraftId(cid){
+  if (!cid) return "";
+  const id = nextDraftId();
+  plainDraftIds.set(cid, id);
+  return id;
+}
+function hasPendingReadForDraft(did){
+  return Boolean(did) && activeReads.some(r => !r.cancelled && r.draftId === did);
+}
+function cancelReadsFor(pred){
   for (const rec of activeReads){
     if (pred(rec)) rec.cancelled = true;
   }
 }
-// P1-3: Only invalidate drafts & in-flight reads for NEWLY detected remote tombstones (never cancelling
-// an active `orphanedDraft.fromChatId` or active chat Y's in-flight reads on unrelated `storage` events!).
+// P1-3: Only invalidate drafts & non-orphan/non-recovered reads for NEWLY detected remote tombstones!
 function syncRemoteTombstones(){
   for (const cid of Object.keys(deletedChats)){
     if (Number(deletedChats[cid]) <= 0) continue;
@@ -587,49 +606,178 @@ function syncRemoteTombstones(){
     knownDeletedIds.add(cid);
     if (cid !== activeChatId && !(orphanedDraft && orphanedDraft.fromChatId === cid)){
       chatDrafts.delete(cid);
-      cancelReadsFor(r => r.chatId === cid);
+      plainDraftIds.delete(cid);
+      cancelReadsFor(r => r.chatId === cid && r.ownerKind !== "orphan" && r.ownerKind !== "recovered");
     }
   }
 }
-// P0-2: Separate Edit-mode lifetime from plain-draft lifetime: cancelling Edit cancels ONLY Edit-mode
-// in-flight reads and restores any `savedPlainBeforeEdit` plain draft (text + ready/late images) intact!
-function clearEditMode(restorePlain = false){
+// P0-3 + P1-1: Preserve secondary plain drafts (e.g. savedPlainBeforeEdit when deleted or conflicted during Edit)
+// in `recoveredDrafts` under their own unique `draftId` so zero text or in-flight images are lost or cross-mixed!
+function stashRecoveredDraft(entry){
+  if (!entry || !entry.id) return false;
+  const hasContent = Boolean((entry.text || "").trim() || (entry.images && entry.images.length) || hasPendingReadForDraft(entry.id));
+  if (!hasContent) return false;
+  for (const rec of activeReads){
+    if (!rec.cancelled && rec.draftId === entry.id){
+      rec.ownerKind = "recovered";
+      rec.editMsgId = null;
+    }
+  }
+  recoveredDrafts.push({
+    id: entry.id,
+    fromChatId: entry.fromChatId || "",
+    kind: entry.kind || "plain",
+    text: entry.text || "",
+    images: (entry.images || []).slice()
+  });
+  renderRecoveredBanner();
+  return true;
+}
+function moveRecoveredDraftTo(did, targetId){
+  if (!did || !targetId) return;
+  const idx = recoveredDrafts.findIndex(e => e.id === did);
+  if (idx === -1) return;
+  const entry = recoveredDrafts.splice(idx, 1)[0];
+  const targetPlainId = getPlainDraftId(targetId);
+  let transferred = 0;
+  for (const rec of activeReads){
+    if (!rec.cancelled && rec.draftId === entry.id){
+      rec.ownerKind = "plain";
+      rec.chatId = targetId;
+      rec.draftId = targetPlainId;
+      rec.editMsgId = null;
+      transferred++;
+    }
+  }
+  if (!orphanedDraft && !editingState && activeChatId === targetId){
+    const parts = [];
+    if (promptEl.value) parts.push(promptEl.value);
+    if (entry.text) parts.push(entry.text);
+    promptEl.value = parts.join("\n\n");
+    pendingImages = pendingImages.concat(entry.images || []);
+    draftChatId = (promptEl.value || pendingImages.length || transferred > 0) ? targetId : "";
+    if (promptEl.value || pendingImages.length){
+      chatDrafts.set(targetId, { text: promptEl.value, images: pendingImages.slice() });
+    }
+    draftEpoch++;
+    renderImageStrip();
+  } else {
+    const prev = chatDrafts.get(targetId);
+    const parts = [];
+    if (prev && prev.text) parts.push(prev.text);
+    if (entry.text) parts.push(entry.text);
+    const mergedImgs = ((prev && prev.images) || []).concat(entry.images || []);
+    if (parts.length || mergedImgs.length){
+      chatDrafts.set(targetId, { text: parts.join("\n\n"), images: mergedImgs });
+    }
+  }
+  renderRecoveredBanner();
+}
+function discardRecoveredDraft(did){
+  const idx = recoveredDrafts.findIndex(e => e.id === did);
+  if (idx !== -1) recoveredDrafts.splice(idx, 1);
+  if (did) cancelReadsFor(r => r.draftId === did);
+  renderRecoveredBanner();
+}
+function renderRecoveredBanner(){
+  const existing = $("recoveredBanner");
+  if (!recoveredDrafts.length){
+    if (existing) existing.remove();
+    return;
+  }
+  let rb = existing;
+  if (!rb){
+    rb = document.createElement("div");
+    rb.id = "recoveredBanner";
+    rb.style.cssText = "display:flex;flex-direction:column;gap:4px;padding:6px 10px;margin-bottom:6px;border-radius:8px;background:rgba(59,130,246,.14);border:1px solid rgba(59,130,246,.4);font-size:12px;";
+    const anchor = $("orphanBanner") || promptEl;
+    promptEl.parentNode.insertBefore(rb, anchor);
+  }
+  rb.innerHTML = "";
+  for (const entry of recoveredDrafts){
+    const row = document.createElement("div");
+    row.className = "recovered-item";
+    row.dataset.draftId = entry.id;
+    row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;";
+    const sp = document.createElement("span");
+    const imgCnt = (entry.images || []).length;
+    const preview = (entry.text || "").trim().slice(0, 32);
+    sp.textContent = lang === "ko"
+      ? `보존된 일반 초안${preview ? `: "${preview}"` : ""}${imgCnt ? ` (이미지 ${imgCnt})` : ""}`
+      : `Preserved plain draft${preview ? `: "${preview}"` : ""}${imgCnt ? ` (${imgCnt} img)` : ""}`;
+    const acts = document.createElement("span");
+    acts.style.cssText = "display:flex;gap:6px;flex-shrink:0;";
+    const mv = document.createElement("button");
+    mv.className = "msg-act recovered-move-btn";
+    mv.textContent = lang === "ko" ? "현재 대화로 이동" : "Move to current chat";
+    mv.onclick = () => moveRecoveredDraftTo(entry.id, activeChat().id);
+    const dc = document.createElement("button");
+    dc.className = "msg-act recovered-discard-btn";
+    dc.textContent = lang === "ko" ? "초안 폐기" : "Discard";
+    dc.onclick = () => discardRecoveredDraft(entry.id);
+    acts.appendChild(mv);
+    acts.appendChild(dc);
+    row.appendChild(sp);
+    row.appendChild(acts);
+    rb.appendChild(row);
+  }
+}
+// P0-2 + P1-1: Single unified Edit-mode teardown helper — guarantees `savedPlainBeforeEdit` is ALWAYS
+// finalized & cleared whenever `editingState` exits (never dangling after Edit conflict!).
+)HTML";
+
+    static constexpr std::string_view kPart3a = R"HTML(function exitEditMode(mode = "discard"){
   const prevEd = editingState;
+  const stashed = savedPlainBeforeEdit;
   editingState = null;
+  savedPlainBeforeEdit = null;
   const eb = $("editBanner");
   if (eb) eb.remove();
-  if (prevEd){
-    cancelReadsFor(r => r.ownerKind === "edit" && r.chatId === prevEd.chatId);
+  if (prevEd && prevEd.draftId){
+    cancelReadsFor(r => r.draftId === prevEd.draftId);
   }
-  if (restorePlain) {
+  if (mode === "restore"){
     draftEpoch++;
-    const stashed = savedPlainBeforeEdit;
-    savedPlainBeforeEdit = null;
-    if (stashed && stashed.chatId === activeChatId && !orphanedDraft && !isChatDeleted(activeChatId)) {
+    if (stashed && stashed.chatId === activeChatId && !orphanedDraft && !isChatDeleted(activeChatId)){
+      if (stashed.draftId) plainDraftIds.set(activeChatId, stashed.draftId);
       promptEl.value = stashed.text || "";
       pendingImages = (stashed.images || []).slice();
-      draftChatId = (promptEl.value || pendingImages.length) ? activeChatId : "";
+      const hasRestored = Boolean(promptEl.value || pendingImages.length || hasPendingReadForDraft(stashed.draftId));
+      draftChatId = hasRestored ? activeChatId : "";
       if (promptEl.value || pendingImages.length){
         chatDrafts.set(activeChatId, { text: promptEl.value, images: pendingImages.slice() });
+      } else {
+        chatDrafts.delete(activeChatId);
       }
-    } else if (!orphanedDraft) {
+    } else if (!orphanedDraft){
       promptEl.value = "";
       pendingImages = [];
       draftChatId = "";
     }
     promptEl.style.height = "auto";
     renderImageStrip();
+  } else if (mode === "conflict"){
+    if (stashed && stashed.draftId){
+      const rescued = stashRecoveredDraft({
+        id: stashed.draftId, fromChatId: stashed.chatId, kind: "plain",
+        text: stashed.text, images: stashed.images
+      });
+      if (rescued && plainDraftIds.get(stashed.chatId) === stashed.draftId){
+        rotatePlainDraftId(stashed.chatId);
+      }
+    }
   }
+  return stashed;
 }
-// P1-3: Scoped orphan cleanup — cancelling on Discard invalidates ONLY the discarded orphan's own reads,
-// NEVER bumping or cancelling active chat Y's in-flight reads!
+// P1-3 + P0-3: Scoped orphan cleanup — cancelling on Discard invalidates ONLY this orphan's own `draftId` reads,
+// NEVER cancelling active chat Y's in-flight reads or separate recovered plain drafts!
 function clearOrphanDraft(cancelOrphanReads = false){
-  const prevFrom = orphanedDraft ? orphanedDraft.fromChatId : "";
+  const prevOrphanId = orphanedDraft ? orphanedDraft.id : "";
   orphanedDraft = null;
   const ob = $("orphanBanner");
   if (ob) ob.remove();
   if (cancelOrphanReads){
-    cancelReadsFor(r => r.ownerKind === "orphan" || (prevFrom && r.chatId === prevFrom));
+    if (prevOrphanId) cancelReadsFor(r => r.draftId === prevOrphanId);
     draftEpoch++;
     promptEl.value = "";
     promptEl.style.height = "auto";
@@ -639,17 +787,19 @@ function clearOrphanDraft(cancelOrphanReads = false){
   }
 }
 function moveOrphanDraftTo(targetId){
-  if (!targetId) return;
-  const prevFrom = orphanedDraft ? orphanedDraft.fromChatId : "";
+  if (!targetId || !orphanedDraft) return;
+  const movedDraftId = orphanedDraft.id;
   const orphanText = promptEl.value || "";
   const orphanImgs = pendingImages.slice();
   const prevTarget = chatDrafts.get(targetId);
-  // P1-3: Transfer BOTH completed images AND still-reading in-flight attachments from deleted X to target Y!
+  const targetPlainId = getPlainDraftId(targetId);
+  // P0-3 + P1-3: Transfer ONLY in-flight reads explicitly owned by THIS moved orphan's `draftId`!
   let transferredPending = 0;
   for (const rec of activeReads){
-    if (!rec.cancelled && (rec.ownerKind === "orphan" || (prevFrom && rec.chatId === prevFrom))){
+    if (!rec.cancelled && rec.draftId === movedDraftId){
       rec.ownerKind = "plain";
       rec.chatId = targetId;
+      rec.draftId = targetPlainId;
       rec.editMsgId = null;
       transferredPending++;
     }
@@ -679,45 +829,96 @@ function moveOrphanDraftTo(targetId){
   renderOrphanBanner();
 }
 function handleActiveChatRemotelyDeleted(prevActive){
+  const prevEd = editingState;
+  const stashedPlain = savedPlainBeforeEdit;
+  editingState = null;
+  savedPlainBeforeEdit = null;
+  const eb = $("editBanner");
+  if (eb) eb.remove();
   if (prevActive){
     knownDeletedIds.add(prevActive);
     chatDrafts.delete(prevActive);
-    if (savedPlainBeforeEdit && savedPlainBeforeEdit.chatId === prevActive) savedPlainBeforeEdit = null;
   }
   const orphanFrom = (orphanedDraft && orphanedDraft.fromChatId)
-    || (editingState && editingState.chatId)
+    || (prevEd && prevEd.chatId)
     || draftChatId
     || prevActive;
   if (orphanFrom) knownDeletedIds.add(orphanFrom);
-  const wasEditing = Boolean(editingState);
-  const hasPendingRead = activeReads.some(
-    r => !r.cancelled && r.chatId === orphanFrom && (!wasEditing || r.ownerKind === "edit")
+  const activeDraftId = orphanedDraft
+    ? orphanedDraft.id
+    : (prevEd ? prevEd.draftId : getPlainDraftId(orphanFrom));
+  const hasActiveRead = hasPendingReadForDraft(activeDraftId);
+  const hasComposer = Boolean(promptEl.value.trim() || pendingImages.length || hasActiveRead);
+  const hasStashedPlain = Boolean(
+    stashedPlain &&
+    ((stashedPlain.text || "").trim() || (stashedPlain.images && stashedPlain.images.length) ||
+     hasPendingReadForDraft(stashedPlain.draftId))
   );
-  const hasComposer = Boolean(promptEl.value.trim() || pendingImages.length || hasPendingRead);
-  editingState = null;
-  const eb = $("editBanner");
-  if (eb) eb.remove();
   activeChatId = chats[0].id;
   if (hasComposer){
+    // P0-3: Retarget ONLY reads owned by THIS active draft's `draftId` (never mixing plain reads into edit!).
     for (const rec of activeReads){
-      if (!rec.cancelled && rec.chatId === orphanFrom && (!wasEditing || rec.ownerKind === "edit")){
+      if (!rec.cancelled && rec.draftId === activeDraftId){
         rec.ownerKind = "orphan";
         rec.editMsgId = null;
       }
     }
-    orphanedDraft = { fromChatId: orphanFrom, text: promptEl.value, images: pendingImages.slice() };
+    orphanedDraft = {
+      id: activeDraftId,
+      fromChatId: orphanFrom,
+      kind: prevEd ? "edit" : (orphanedDraft ? orphanedDraft.kind : "plain"),
+      text: promptEl.value,
+      images: pendingImages.slice()
+    };
     draftChatId = orphanFrom;
+    // P0-3: Preserve pre-edit plain draft (text + ready images + in-flight reads) separately under its own draftId!
+    if (hasStashedPlain){
+      stashRecoveredDraft({
+        id: stashedPlain.draftId,
+        fromChatId: stashedPlain.chatId || orphanFrom,
+        kind: "plain",
+        text: stashedPlain.text,
+        images: stashedPlain.images
+      });
+    }
     activeErrorMsg = lang === "ko"
       ? "오류: 작성 중이던 대화가 다른 탭에서 삭제되었습니다. 초안을 현재 대화로 이동하거나 폐기할 때까지 전송이 차단됩니다."
       : "Error: The chat for your draft was deleted in another tab. Sending is blocked until you move the draft to the current chat or discard it.";
     const b = $("loadBanner");
     if (b){ b.textContent = activeErrorMsg; b.classList.add("show"); }
     renderOrphanBanner();
+    renderRecoveredBanner();
+  } else if (hasStashedPlain){
+    for (const rec of activeReads){
+      if (!rec.cancelled && rec.draftId === stashedPlain.draftId){
+        rec.ownerKind = "orphan";
+        rec.editMsgId = null;
+      }
+    }
+    promptEl.value = stashedPlain.text || "";
+    pendingImages = (stashedPlain.images || []).slice();
+    orphanedDraft = {
+      id: stashedPlain.draftId,
+      fromChatId: stashedPlain.chatId || orphanFrom,
+      kind: "plain",
+      text: promptEl.value,
+      images: pendingImages.slice()
+    };
+    draftChatId = orphanedDraft.fromChatId;
+    activeErrorMsg = lang === "ko"
+      ? "오류: 작성 중이던 대화가 다른 탭에서 삭제되었습니다. 초안을 현재 대화로 이동하거나 폐기할 때까지 전송이 차단됩니다."
+      : "Error: The chat for your draft was deleted in another tab. Sending is blocked until you move the draft to the current chat or discard it.";
+    const b = $("loadBanner");
+    if (b){ b.textContent = activeErrorMsg; b.classList.add("show"); }
+    renderImageStrip();
+    renderOrphanBanner();
   } else {
-    if (prevActive) cancelReadsFor(r => r.chatId === prevActive);
+    if (activeDraftId) cancelReadsFor(r => r.draftId === activeDraftId);
+    if (stashedPlain && stashedPlain.draftId) cancelReadsFor(r => r.draftId === stashedPlain.draftId);
     clearOrphanDraft(false);
     loadComposerDraftFor(activeChatId);
   }
+  if (prevActive) plainDraftIds.delete(prevActive);
 }
 function renderOrphanBanner(){
   const existing = $("orphanBanner");
@@ -763,7 +964,7 @@ function renderOrphanBanner(){
   ob.appendChild(sp);
   ob.appendChild(acts);
 }
-function showEditMode(chatId, msgId, baseRev, editEpoch, tailMsgIds){
+function showEditMode(chatId, msgId, baseRev, editEpoch, tailMsgIds, draftId){
   const ec = findChatById(chatId);
   const curIdx = ec ? ec.messages.findIndex(m => m.id === msgId) : -1;
   const pinnedTail = Array.isArray(tailMsgIds)
@@ -772,7 +973,8 @@ function showEditMode(chatId, msgId, baseRev, editEpoch, tailMsgIds){
   const pinnedEpoch = (typeof editEpoch === "number" && Number.isFinite(editEpoch))
     ? editEpoch
     : (ec ? (Number(ec.editEpoch) || 0) : 0);
-  editingState = { chatId, msgId, baseRev: Number(baseRev) || 0, editEpoch: pinnedEpoch, tailMsgIds: pinnedTail };
+  const edDraftId = draftId || ((editingState && editingState.chatId === chatId && editingState.msgId === msgId) ? editingState.draftId : nextDraftId());
+  editingState = { chatId, msgId, draftId: edDraftId, baseRev: Number(baseRev) || 0, editEpoch: pinnedEpoch, tailMsgIds: pinnedTail };
   let eb = $("editBanner");
   if (!eb) {
     eb = document.createElement("div");
@@ -787,7 +989,7 @@ function showEditMode(chatId, msgId, baseRev, editEpoch, tailMsgIds){
   cb.className = "msg-act";
   cb.textContent = lang === "ko" ? "취소" : "Cancel";
   cb.onclick = () => {
-    clearEditMode(true);
+    exitEditMode("restore");
   };
   eb.appendChild(cb);
 }
@@ -831,11 +1033,11 @@ function renderSidebar(){
       e.stopPropagation();
       knownDeletedIds.add(c.id);
       chatDrafts.delete(c.id);
-      cancelReadsFor(r => r.chatId === c.id);
-      if (savedPlainBeforeEdit && savedPlainBeforeEdit.chatId === c.id) savedPlainBeforeEdit = null;
+      plainDraftIds.delete(c.id);
+      cancelReadsFor(r => r.chatId === c.id && r.ownerKind !== "orphan" && r.ownerKind !== "recovered");
       const deletingEdited = Boolean(editingState && editingState.chatId === c.id);
       if (deletingEdited || c.id === activeChatId) {
-        clearEditMode(false);
+        exitEditMode("discard");
       }
       deletedChats[c.id] = Date.now();
       chats = chats.filter(x => x.id !== c.id);
@@ -850,8 +1052,7 @@ function renderSidebar(){
       if (c.id !== activeChatId){
         if (!orphanedDraft && !editingState) saveComposerDraftFor(activeChatId);
         if (editingState){
-          savedPlainBeforeEdit = null;
-          clearEditMode(false);
+          exitEditMode("discard");
         }
         draftEpoch++;
         activeChatId = c.id;
@@ -893,15 +1094,21 @@ function renderSidebar(){
     edBtn.textContent = t("edit");
     edBtn.onclick = () => {
       if (abortCtrl || sendingPending) return;
-      // P0-2: Sync latest localStorage deletion state BEFORE entering Edit mode so a remote delete arriving
-      // before the `storage` event evacuates the active chat's draft to `orphanedDraft` instead of overwriting it!
+      // P0-2 (R8): Capture the rendered chat's `editEpoch` & `tailMsgIds` STRICTLY BEFORE merging localStorage
+      // so unseen remote follow-up messages `[newQ, newA]` are NEVER adopted into the edit baseline!
+      const prevChat = activeChat();
+      const prevChatId = prevChat.id;
+      const prevEpoch = Number(prevChat.editEpoch) || 0;
+      const prevIdx = prevChat.messages.findIndex(m => m.id === msg.id);
+      const prevTailIds = prevIdx >= 0 ? prevChat.messages.slice(prevIdx + 1).filter(m => !m.draft).map(m => m.id) : [];
+
       const latestRemote = readStoredState();
       const latestMerged = mergeChatStates(chats, latestRemote.chats, deletedChats, latestRemote.tombs);
       chats = latestMerged.chats;
       deletedChats = latestMerged.tombs;
       syncRemoteTombstones();
-      if (!chats.some(c => c.id === activeChatId)){
-        handleActiveChatRemotelyDeleted(activeChatId);
+      if (!chats.some(c => c.id === prevChatId)){
+        handleActiveChatRemotelyDeleted(prevChatId);
         renderSidebar(); renderChat();
         return;
       }
@@ -915,35 +1122,42 @@ function renderSidebar(){
         renderOrphanBanner();
         return;
       }
-      const ac = activeChat();
+      const ac = findChatById(prevChatId);
+      const freshIdx = ac ? ac.messages.findIndex(m => m.id === msg.id) : -1;
+      const prevTailSet = new Set(prevTailIds);
+      const freshTailIds = (ac && freshIdx >= 0) ? ac.messages.slice(freshIdx + 1).filter(m => !m.draft).map(m => m.id) : [];
+      const remoteChanged = !ac || freshIdx === -1 ||
+        (Number(ac.editEpoch) || 0) !== prevEpoch ||
+        freshTailIds.some(id => !prevTailSet.has(id));
+      if (remoteChanged){
+        activeErrorMsg = lang === "ko"
+          ? "오류: 다른 탭에서 새 메시지가 추가되거나 대화가 변경되어 편집을 중단하고 최신 대화를 반영했습니다."
+          : "Error: Chat changed in another tab before editing started; refreshed latest messages and preserved your draft.";
+        const b = $("loadBanner");
+        if (b){ b.textContent = activeErrorMsg; b.classList.add("show"); }
+        renderSidebar(); renderChat();
+        return;
+      }
       if (!editingState){
-        // P0-2: Always stash current plain composer draft BEFORE entering Edit mode (even if empty, so any
-        // in-flight plain-draft FileReader completing during Edit lands inside `savedPlainBeforeEdit`!).
+        // P0-2 + P1-2: Treat the live composer (even when empty!) as the sole authoritative plain draft —
+        // NEVER fall back to stale `chatDrafts` after image removal!
         const curText = promptEl.value || "";
         const curImgs = pendingImages.slice();
-        if (curText || curImgs.length){
-          savedPlainBeforeEdit = { chatId: ac.id, text: curText, images: curImgs };
-          chatDrafts.set(ac.id, { text: curText, images: curImgs.slice() });
-        } else {
-          const existingDraft = chatDrafts.get(ac.id);
-          savedPlainBeforeEdit = {
-            chatId: ac.id,
-            text: (existingDraft && existingDraft.text) ? existingDraft.text : "",
-            images: (existingDraft && existingDraft.images) ? existingDraft.images.slice() : []
-          };
-        }
+        const curPlainId = getPlainDraftId(ac.id);
+        savedPlainBeforeEdit = { chatId: ac.id, draftId: curPlainId, text: curText, images: curImgs };
+        if (curText || curImgs.length) chatDrafts.set(ac.id, { text: curText, images: curImgs.slice() });
+        else chatDrafts.delete(ac.id);
       } else {
-        // R6 P0-3: Switching Edit Msg 1 -> Msg 2 invalidates ONLY previous Edit-mode reads (preserves plain draft/reads!).
-        cancelReadsFor(r => r.ownerKind === "edit" && r.chatId === editingState.chatId);
+        // R6 P0-3: Switching Edit Msg 1 -> Msg 2 invalidates ONLY previous Edit-mode draftId reads!
+        if (editingState.draftId) cancelReadsFor(r => r.draftId === editingState.draftId);
       }
+      const newEditDraftId = nextDraftId();
       draftEpoch++;
       draftChatId = ac.id;
       promptEl.value = msg.text || "";
       pendingImages = (msg.images || []).slice();
       renderImageStrip();
-      const curIdx = ac.messages.findIndex(m => m.id === msg.id);
-      const tailIds = curIdx >= 0 ? ac.messages.slice(curIdx + 1).filter(m => !m.draft).map(m => m.id) : [];
-      showEditMode(ac.id, msg.id, Number(ac.rev) || 0, Number(ac.editEpoch) || 0, tailIds);
+      showEditMode(ac.id, msg.id, Number(ac.rev) || 0, prevEpoch, prevTailIds, newEditDraftId);
       promptEl.focus();
     };
     acts.appendChild(edBtn);
@@ -953,7 +1167,7 @@ function renderSidebar(){
     rgBtn.textContent = t("regen");
     rgBtn.onclick = () => {
       if (abortCtrl || sendingPending) return;
-      clearEditMode(Boolean(editingState));
+      if (editingState) exitEditMode("restore");
       const ac = activeChat();
       const targetChatId = ac.id;
       const targetReplaceMsgId = msg.id;
@@ -1059,13 +1273,15 @@ function renderImageStrip(){
       pendingImages.splice(i, 1);
       if (orphanedDraft){
         orphanedDraft.images = pendingImages.slice();
-        if (!promptEl.value.trim() && !pendingImages.length){
+        if (!promptEl.value.trim() && !pendingImages.length && !hasPendingReadForDraft(orphanedDraft.id)){
           clearOrphanDraft(false);
           loadComposerDraftFor(activeChat().id);
           return;
         }
-      } else if (!promptEl.value && !pendingImages.length){
-        draftChatId = "";
+      } else {
+        if (!promptEl.value && !pendingImages.length) draftChatId = "";
+        // P1-2: Sync image removal immediately to `chatDrafts` so removed images NEVER resurrect after Edit -> Cancel!
+        if (!editingState) saveComposerDraftFor(activeChat().id);
       }
       renderImageStrip();
     };
@@ -1076,17 +1292,19 @@ function renderImageStrip(){
 }
 
 function addImageFiles(files){
-  // P0-3 + P1-3: Track every async FileReader with an explicit ownership record in `activeReads`
-  // (`plain` | `edit` | `orphan`) so Move retargets in-flight orphan reads to Y, Discard cancels ONLY
-  // orphan reads (never Y's reads), and Edit switching cancels ONLY Edit reads (never plain draft reads)!
+  // P0-3 + P1-1 + P1-3: Bind every async FileReader strictly to its originating `draftId` + `ownerKind`
+  // (`plain` | `edit` | `orphan` | `recovered`) so Move/Discard/Edit-switch/Conflict NEVER cross-mix or drop reads!
   const ownerKind = orphanedDraft ? "orphan" : (editingState ? "edit" : "plain");
   const ownerChatId = ownerKind === "orphan"
     ? orphanedDraft.fromChatId
     : (ownerKind === "edit" ? editingState.chatId : activeChat().id);
+  const ownerDraftId = ownerKind === "orphan"
+    ? orphanedDraft.id
+    : (ownerKind === "edit" ? editingState.draftId : getPlainDraftId(ownerChatId));
   const ownerEditMsgId = (ownerKind === "edit") ? editingState.msgId : null;
   for (const f of files){
     if (!f || !f.type.startsWith("image/")) continue;
-    const rec = { seq: ++readSeq, ownerKind, chatId: ownerChatId, editMsgId: ownerEditMsgId, cancelled: false };
+    const rec = { seq: ++readSeq, draftId: ownerDraftId, ownerKind, chatId: ownerChatId, editMsgId: ownerEditMsgId, cancelled: false };
     activeReads.push(rec);
     const r = new FileReader();
     const dropRead = () => {
@@ -1097,9 +1315,17 @@ function addImageFiles(files){
     r.onabort = dropRead;
     r.onload = () => {
       dropRead();
-      if (rec.cancelled || !rec.chatId) return;
+      if (rec.cancelled || !rec.draftId) return;
+      if (rec.ownerKind === "recovered"){
+        const entry = recoveredDrafts.find(e => e.id === rec.draftId);
+        if (entry){
+          entry.images.push(r.result);
+          renderRecoveredBanner();
+        }
+        return;
+      }
       if (rec.ownerKind === "orphan"){
-        if (!orphanedDraft || orphanedDraft.fromChatId !== rec.chatId) return;
+        if (!orphanedDraft || orphanedDraft.id !== rec.draftId) return;
         draftEpoch++;
         pendingImages.push(r.result);
         orphanedDraft.images = pendingImages.slice();
@@ -1108,7 +1334,7 @@ function addImageFiles(files){
       }
       if (rec.ownerKind === "edit"){
         if (orphanedDraft || !editingState || activeChatId !== rec.chatId ||
-            editingState.chatId !== rec.chatId || editingState.msgId !== rec.editMsgId) return;
+            editingState.draftId !== rec.draftId || editingState.msgId !== rec.editMsgId) return;
         draftEpoch++;
         pendingImages.push(r.result);
         draftChatId = rec.chatId;
@@ -1116,26 +1342,22 @@ function addImageFiles(files){
         return;
       }
       // rec.ownerKind === "plain"
-      if (isChatDeleted(rec.chatId) || !findChatById(rec.chatId)){
-        if (orphanedDraft && orphanedDraft.fromChatId === rec.chatId){
-          draftEpoch++;
-          pendingImages.push(r.result);
-          orphanedDraft.images = pendingImages.slice();
-          renderImageStrip();
-        }
-        return;
-      }
-      if (savedPlainBeforeEdit && savedPlainBeforeEdit.chatId === rec.chatId){
-        // User entered Edit mode while a plain-draft image was still reading -> preserve inside saved plain draft!
+      if (isChatDeleted(rec.chatId) || !findChatById(rec.chatId)) return;
+      // P1-1: Route plain-draft late reads into `savedPlainBeforeEdit` ONLY while `editingState` is genuinely active
+      // AND `draftId` matches!
+      if (editingState && savedPlainBeforeEdit && savedPlainBeforeEdit.chatId === rec.chatId &&
+          savedPlainBeforeEdit.draftId === rec.draftId){
         savedPlainBeforeEdit.images.push(r.result);
         chatDrafts.set(rec.chatId, { text: savedPlainBeforeEdit.text, images: savedPlainBeforeEdit.images.slice() });
         return;
       }
+      if (plainDraftIds.get(rec.chatId) && plainDraftIds.get(rec.chatId) !== rec.draftId) return;
       if (activeChatId === rec.chatId && !orphanedDraft && !editingState){
         draftEpoch++;
         pendingImages.push(r.result);
         draftChatId = rec.chatId;
         renderImageStrip();
+        saveComposerDraftFor(rec.chatId);
       } else {
         const cur = chatDrafts.get(rec.chatId) || { text: "", images: [] };
         cur.images = (cur.images || []).slice();
@@ -1535,6 +1757,7 @@ async function runAssistantTurn(targetChatId, replyToMsgId, opts){
   }
   const imgs = pendingImages.slice();
   const edSnap = editingState ? Object.assign({}, editingState, { tailMsgIds: (editingState.tailMsgIds || []).slice() }) : null;
+  const submittedPlainDraftId = edSnap ? "" : getPlainDraftId(cId);
   const startDraftEpoch = draftEpoch;
   sendingPending = true;
   activeErrorMsg = "";
@@ -1585,15 +1808,32 @@ async function runAssistantTurn(targetChatId, replyToMsgId, opts){
       });
     }
     if (abortReason){
-      clearEditMode(false);
-      if (draftEpoch === startDraftEpoch){
-        promptEl.value = rawVal;
-        pendingImages = imgs.slice();
-        renderImageStrip();
-        if (abortReason === "chat_deleted"){
-          orphanedDraft = { fromChatId: cId, text: rawVal, images: imgs.slice() };
-          draftChatId = cId;
-          renderOrphanBanner();
+      if (abortReason === "chat_deleted"){
+        exitEditMode("conflict");
+        if (draftEpoch === startDraftEpoch){
+          promptEl.value = rawVal;
+          pendingImages = imgs.slice();
+          renderImageStrip();
+          if (!orphanedDraft){
+            const odId = edSnap ? edSnap.draftId : (submittedPlainDraftId || nextDraftId());
+            for (const rec of activeReads){
+              if (!rec.cancelled && rec.draftId === odId){ rec.ownerKind = "orphan"; rec.editMsgId = null; }
+            }
+            orphanedDraft = { id: odId, fromChatId: cId, kind: edSnap ? "edit" : "plain", text: rawVal, images: imgs.slice() };
+            draftChatId = cId;
+            renderOrphanBanner();
+          }
+        }
+      } else {
+        // P1-1: Unify conflict teardown through `exitEditMode("conflict")` so `savedPlainBeforeEdit` is ALWAYS
+        // cleared & rescued cleanly and subsequent plain attachments go straight into the live composer!
+        exitEditMode("conflict");
+        if (draftEpoch === startDraftEpoch){
+          promptEl.value = rawVal;
+          pendingImages = imgs.slice();
+          draftChatId = (rawVal || imgs.length) ? activeChat().id : "";
+          renderImageStrip();
+          saveComposerDraftFor(activeChat().id);
         }
       }
       if (abortReason === "chat_deleted"){
@@ -1614,19 +1854,16 @@ async function runAssistantTurn(targetChatId, replyToMsgId, opts){
       renderSidebar(); renderChat();
       return;
     }
-    if (edSnap && editingState && editingState.chatId === edSnap.chatId && editingState.msgId === edSnap.msgId){
-      clearEditMode(false);
-    }
     if (edSnap){
-      cancelReadsFor(r => r.ownerKind === "edit" && r.chatId === cId);
-      const stashed = (savedPlainBeforeEdit && savedPlainBeforeEdit.chatId === cId) ? savedPlainBeforeEdit : null;
-      savedPlainBeforeEdit = null;
+      const stashed = exitEditMode("submitted");
+      if (edSnap.draftId) cancelReadsFor(r => r.draftId === edSnap.draftId);
       if (draftEpoch === startDraftEpoch && activeChatId === cId){
-        if (stashed && (stashed.text || (stashed.images && stashed.images.length))){
+        if (stashed && stashed.chatId === cId && (stashed.text || (stashed.images && stashed.images.length) || hasPendingReadForDraft(stashed.draftId))){
+          if (stashed.draftId) plainDraftIds.set(cId, stashed.draftId);
           promptEl.value = stashed.text || "";
           pendingImages = (stashed.images || []).slice();
           draftChatId = cId;
-          chatDrafts.set(cId, { text: promptEl.value, images: pendingImages.slice() });
+          if (promptEl.value || pendingImages.length) chatDrafts.set(cId, { text: promptEl.value, images: pendingImages.slice() });
         } else {
           promptEl.value = "";
           pendingImages = [];
@@ -1637,7 +1874,8 @@ async function runAssistantTurn(targetChatId, replyToMsgId, opts){
       }
     } else {
       chatDrafts.delete(cId);
-      cancelReadsFor(r => r.ownerKind === "plain" && r.chatId === cId);
+      if (submittedPlainDraftId) cancelReadsFor(r => r.draftId === submittedPlainDraftId);
+      rotatePlainDraftId(cId);
       // Clear composer ONLY if user did not switch chats or modify the draft while awaiting the storage lock.
       if (draftEpoch === startDraftEpoch && activeChatId === cId){
         promptEl.value = "";
@@ -1668,7 +1906,7 @@ promptEl.addEventListener("input", () => {
   draftEpoch++;
   if (orphanedDraft){
     orphanedDraft.text = promptEl.value;
-    if (!promptEl.value.trim() && !pendingImages.length){
+    if (!promptEl.value.trim() && !pendingImages.length && !hasPendingReadForDraft(orphanedDraft.id)){
       clearOrphanDraft(false);
       loadComposerDraftFor(activeChat().id);
       return;
@@ -1677,11 +1915,17 @@ promptEl.addEventListener("input", () => {
     const curId = activeChat().id;
     if (!promptEl.value && !pendingImages.length){
       draftChatId = "";
+      if (!editingState) saveComposerDraftFor(curId);
     } else if (!draftChatId || draftChatId === curId){
       draftChatId = curId;
+      if (!editingState) saveComposerDraftFor(curId);
     } else if (isChatDeleted(draftChatId) || !findChatById(draftChatId)){
       // Defense-in-depth (P0-4): NEVER re-bind a deleted chat's draft onto the current chat on typing!
-      orphanedDraft = { fromChatId: draftChatId, text: promptEl.value, images: pendingImages.slice() };
+      const odId = getPlainDraftId(draftChatId);
+      for (const rec of activeReads){
+        if (!rec.cancelled && rec.draftId === odId){ rec.ownerKind = "orphan"; rec.editMsgId = null; }
+      }
+      orphanedDraft = { id: odId, fromChatId: draftChatId, kind: "plain", text: promptEl.value, images: pendingImages.slice() };
       renderOrphanBanner();
     }
   }
@@ -1706,8 +1950,7 @@ $("maxTok").onchange = () => { $("maxTok").dataset.touched = "1"; };
 $("newChatBtn").onclick = () => {
   if (!orphanedDraft && !editingState) saveComposerDraftFor(activeChatId);
   if (editingState){
-    savedPlainBeforeEdit = null;
-    clearEditMode(false);
+    exitEditMode("discard");
   }
   draftEpoch++;
   const nc = makeChat();
@@ -1789,10 +2032,11 @@ setInterval(pollStatus, 4000);
 )HTML";
 
     std::string combined;
-    combined.reserve(kPart1.size() + kPart2.size() + kPart3.size() + kPart3b.size() + kPart4.size() + kPart5.size());
+    combined.reserve(kPart1.size() + kPart2.size() + kPart3.size() + kPart3a.size() + kPart3b.size() + kPart4.size() + kPart5.size());
     combined.append(kPart1);
     combined.append(kPart2);
     combined.append(kPart3);
+    combined.append(kPart3a);
     combined.append(kPart3b);
     combined.append(kPart4);
     combined.append(kPart5);

@@ -6741,7 +6741,7 @@ void test_v040_usability_suite() {
                 r_ui->body.find("BlackwellXceed WebUI") != std::string::npos &&
                 r_ui->body.find("editingState") != std::string::npos &&
                 r_ui->body.find("editBanner") != std::string::npos &&
-                r_ui->body.find("clearEditMode") != std::string::npos &&
+                r_ui->body.find("exitEditMode") != std::string::npos &&
                 r_ui->body.find("Browser storage is full") != std::string::npos &&
                 r_ui->body.find("chats.slice(0, 40)") == std::string::npos &&
                 r_ui->body.find("ensureModelLoaded") != std::string::npos &&
@@ -9501,28 +9501,65 @@ void test_v040_usability_suite() {
       fs::remove_all(r6d, ec);
     }
 
-    // 14e. WebUI R6 + R7 markers
+    // 14e. WebUI R6 + R7 + R8 markers
     {
       const std::string& r6_html = vx::serve::webui_playground_html();
       check(r6_html.find("knownDeletedIds") != std::string::npos &&
                 r6_html.find("syncRemoteTombstones") != std::string::npos &&
                 r6_html.find("savedPlainBeforeEdit") != std::string::npos &&
-                r6_html.find("cancelReadsFor") != std::string::npos,
-            "r6/r7-webui: embedded WebUI contains R6/R7 attachment & draft-separation markers");
+                r6_html.find("cancelReadsFor") != std::string::npos &&
+                r6_html.find("exitEditMode") != std::string::npos &&
+                r6_html.find("recoveredDrafts") != std::string::npos &&
+                r6_html.find("plainDraftIds") != std::string::npos &&
+                r6_html.find("stashRecoveredDraft") != std::string::npos,
+            "r6/r7/r8-webui: embedded WebUI contains R6/R7/R8 draft-id, edit-teardown & recovery markers");
     }
 
-    // 15) Codex Round 7 Comprehensive Regression Suite (build-option-independent: runs in BOTH DS41=ON & OFF!):
-    //    15a. P0-1: Mixed-arch DS41 split (`deepseek_v41` shard 1 + `qwen35moe` shard 2) rejected in BOTH ON and OFF!
-    //    15b. P1-1: Mixed dir (`manifest.json` + healthy larger `core.gguf` + `qwen.gguf`) keeps `ds/core` & `ds/qwen`
-    //               individually discoverable, NO 0-byte `ds` model, `discover_serve_bundle` picks larger `core.gguf`,
-    //               and directory-level `vx rm ds` is strictly blocked!
-    //    15c. P1-2: Manifest-less DS41 split GGUF with `split.count` mismatch is excluded from `vx list` and refused by `vx rm`!
+    // 15) Codex Round 7 + Round 8 Comprehensive Regression Suite (build-option-independent: runs in BOTH DS41=ON & OFF!):
+    //    15a. R7 P0-1 + R8 P0-1: Mixed-arch DS41 split (`deepseek_v41` + `qwen35moe`) + coexisting `backup/ds.gguf`:
+    //         rejected in BOTH ON and OFF, and `vx rm ds` / `vx rm DS` NEVER alias-deletes `backup/ds.gguf`!
+    //    15b. R7 P1-1 + R8 P0-1 + R8 P1-5: Mixed dir (`manifest.json` + larger `core.gguf` + `qwen.gguf`) + `backup/ds.gguf`:
+    //         lists `ds/core`, `ds/qwen`, `backup/ds` with ZERO 0-byte `ds`; `vx rm ds` refuses & preserves `backup/ds.gguf`;
+    //         `vx rm ds/core` deletes core and subsequent `vx list` NEVER re-registers unrunnable `ds` while preserving `ds/qwen`!
+    //    15c. R7 P1-2 + R8 P1-3: Manifest-less DS41 split with `split.count` mismatch AND truncated tensor payload on shard 1:
+    //         excluded from `vx list` and refused by `vx rm`!
+    //    15d. R8 P1-4: Short 2-digit DS41 split (`core-01-of-02.gguf` + `core-02-of-02.gguf`) accepted when valid (no leaked
+    //         shard 2!) and excluded/refused as a whole group when invalid!
     {
-      // 15a. P0-1: Mixed-arch split shards (`deepseek_v41` + `qwen35moe`)
+      // Helper to write a GGUF v3 file with a tensor header whose tensor payload is intentionally truncated (R8 P1-3).
+      auto write_truncated_tensor_gguf = [](const fs::path& p,
+                                            const std::vector<std::pair<std::string, std::string>>& kvs_str,
+                                            const std::vector<std::pair<std::string, uint16_t>>& kvs_u16) {
+        std::ofstream f(p, std::ios::binary);
+        auto w_u32 = [&](uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); };
+        auto w_u64 = [&](uint64_t v) { f.write(reinterpret_cast<const char*>(&v), 8); };
+        auto w_u16 = [&](uint16_t v) { f.write(reinterpret_cast<const char*>(&v), 2); };
+        auto w_str = [&](const std::string& s) {
+          w_u64(s.size());
+          f.write(s.data(), static_cast<std::streamsize>(s.size()));
+        };
+        f.write("GGUF", 4);
+        w_u32(3);
+        w_u64(1);  // 1 tensor declaring 256 F32 elems (1024 bytes), but we truncate payload to 16 bytes!
+        w_u64(kvs_str.size() + kvs_u16.size());
+        for (const auto& [k, v] : kvs_str) { w_str(k); w_u32(8); w_str(v); }
+        for (const auto& [k, v] : kvs_u16) { w_str(k); w_u32(2); w_u16(v); }
+        // TensorInfo: name="tok_embd.weight", n_dims=1, dim[0]=256, type=0 (F32 -> 1024 bytes), offset=0
+        w_str("tok_embd.weight");
+        w_u32(1);
+        w_u64(256);
+        w_u32(0);
+        w_u64(0);
+        const std::string short_payload(16, '\0');
+        f.write(short_payload.data(), static_cast<std::streamsize>(short_payload.size()));
+      };
+
+      // 15a. R7 P0-1 + R8 P0-1: Mixed-arch split shards (`deepseek_v41` + `qwen35moe`) + coexisting `backup/ds.gguf`
       const fs::path r7a = fs::temp_directory_path() / "vx_codex_r7_p01_mixed_arch_split";
       fs::remove_all(r7a, ec);
       const fs::path da = r7a / "ds";
       fs::create_directories(da, ec);
+      fs::create_directories(r7a / "backup", ec);
       std::ofstream(da / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
       write_synth_gguf6(da / "core-00001-of-00002.gguf",
                         {{"general.architecture", "deepseek_v41"}}, {},
@@ -9530,24 +9567,28 @@ void test_v040_usability_suite() {
       write_synth_gguf6(da / "core-00002-of-00002.gguf",
                         {{"general.architecture", "qwen35moe"}}, {},
                         {{"split.count", static_cast<uint16_t>(2)}, {"split.no", static_cast<uint16_t>(1)}});
+      write_synth_gguf6(r7a / "backup" / "ds.gguf", {{"general.architecture", "qwen35moe"}});
       const auto la = vx::serve::list_cached_serve_models({}, r7a);
-      check(la.empty(),
-            "r7-p0-1: mixed-arch DS41+Qwen split shards are NOT listed as runnable or generic models");
+      check(la.size() == 1 && la[0].id == "backup/ds",
+            "r7/r8-p0-1: mixed-arch DS41+Qwen split shards are NOT listed (only healthy backup/ds appears)");
       std::string rid, rerr;
       check(!vx::serve::remove_cached_serve_model("ds", rid, rerr, r7a) &&
                 rerr.find("incompatible") != std::string::npos &&
+                !vx::serve::remove_cached_serve_model("DS", rid, rerr, r7a) &&
                 !vx::serve::remove_cached_serve_model("ds/core-00001-of-00002", rid, rerr, r7a) &&
+                fs::exists(r7a / "backup" / "ds.gguf", ec) &&
                 fs::exists(da / "manifest.json", ec) &&
                 fs::exists(da / "core-00001-of-00002.gguf", ec) &&
                 fs::exists(da / "core-00002-of-00002.gguf", ec),
-            "r7-p0-1: mixed-arch DS41+Qwen split refuses rm in BOTH CX_ENABLE_DS41=ON and OFF (preserves qwen35moe shard)");
+            "r7/r8-p0-1: invalid ds/ refuses `vx rm ds` & `vx rm DS` BEFORE alias fallback (preserves backup/ds.gguf and shards)");
       fs::remove_all(r7a, ec);
 
-      // 15b. P1-1: Mixed dir (`manifest.json` + larger healthy `core.gguf` + smaller `qwen.gguf`)
+      // 15b. R7 P1-1 + R8 P0-1 + R8 P1-5: Mixed dir (`manifest.json` + larger `core.gguf` + `qwen.gguf`) + `backup/ds.gguf`
       const fs::path r7b = fs::temp_directory_path() / "vx_codex_r7_p11_mixed_healthy_ds41";
       fs::remove_all(r7b, ec);
       const fs::path db = r7b / "ds";
       fs::create_directories(db, ec);
+      fs::create_directories(r7b / "backup", ec);
       std::ofstream(db / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
       write_synth_gguf6(db / "core.gguf", {{"general.architecture", "deepseek_v41"}});
       // Pad core.gguf so it is strictly larger than qwen.gguf (matches Codex R7 P1-1 repro!)
@@ -9557,6 +9598,7 @@ void test_v040_usability_suite() {
         pad.write(z.data(), static_cast<std::streamsize>(z.size()));
       }
       write_synth_gguf6(db / "qwen.gguf", {{"general.architecture", "qwen35moe"}});
+      write_synth_gguf6(r7b / "backup" / "ds.gguf", {{"general.architecture", "qwen35moe"}});
 
       const auto lb = vx::serve::list_cached_serve_models({}, r7b);
       const bool has_ds_core = std::any_of(lb.begin(), lb.end(), [](const auto& m) {
@@ -9575,13 +9617,35 @@ void test_v040_usability_suite() {
             "r7-p1-1: discover_serve_bundle on mixed dir selects the larger healthy DS41 core.gguf");
       check(!vx::serve::remove_cached_serve_model("ds", rid, rerr, r7b) &&
                 rerr.find("ambiguous") != std::string::npos &&
+                !vx::serve::remove_cached_serve_model("DS", rid, rerr, r7b) &&
+                fs::exists(r7b / "backup" / "ds.gguf", ec) &&
                 fs::exists(db / "manifest.json", ec) &&
                 fs::exists(db / "core.gguf", ec) &&
                 fs::exists(db / "qwen.gguf", ec),
-            "r7-p1-1: directory-level vx rm ds stays strictly blocked on ambiguous mixed dir");
+            "r8-p0-1: ambiguous ds/ refuses `vx rm ds` & `vx rm DS` BEFORE alias fallback (backup/ds.gguf preserved!)");
+
+      // R8 P1-5: Deleting `ds/core` leaves `manifest.json` + `qwen.gguf` -> MUST NOT re-register unrunnable `ds`,
+      // while keeping `ds/qwen` discoverable and still refusing `vx rm ds` (preserving `backup/ds.gguf`)!
+      check(vx::serve::remove_cached_serve_model("ds/core", rid, rerr, r7b) && rid == "ds/core" &&
+                !fs::exists(db / "core.gguf", ec) &&
+                fs::exists(db / "manifest.json", ec) &&
+                fs::exists(db / "qwen.gguf", ec),
+            "r8-p1-5: explicit `vx rm ds/core` removes core.gguf cleanly");
+      const auto lb_after = vx::serve::list_cached_serve_models({}, r7b);
+      const bool has_ds_after = std::any_of(lb_after.begin(), lb_after.end(), [](const auto& m) { return m.id == "ds"; });
+      const bool has_qwen_after = std::any_of(lb_after.begin(), lb_after.end(), [](const auto& m) { return m.id == "ds/qwen"; });
+      check(!has_ds_after && has_qwen_after,
+            "r8-p1-5: leftover manifest.json + qwen.gguf does NOT re-register unrunnable `ds` while preserving `ds/qwen`");
+      check(!vx::serve::remove_cached_serve_model("ds", rid, rerr, r7b) &&
+                fs::exists(r7b / "backup" / "ds.gguf", ec) &&
+                fs::exists(db / "qwen.gguf", ec),
+            "r8-p1-5: `vx rm ds` on leftover manifest-only dir refuses and never alias-deletes backup/ds.gguf");
+      check(vx::serve::remove_cached_serve_model("backup/ds", rid, rerr, r7b) && rid == "backup/ds" &&
+                !fs::exists(r7b / "backup" / "ds.gguf", ec),
+            "r8-p0-1: explicit `vx rm backup/ds` still removes backup/ds.gguf cleanly");
       fs::remove_all(r7b, ec);
 
-      // 15c. P1-2: Manifest-less DS41 split GGUF with split.count mismatch (3 vs 2)
+      // 15c. R7 P1-2 + R8 P1-3: Manifest-less DS41 split GGUF (split.count mismatch + truncated tensor data on shard 1!)
       const fs::path r7c = fs::temp_directory_path() / "vx_codex_r7_p12_manifestless_ds41_split";
       fs::remove_all(r7c, ec);
       const fs::path dc = r7c / "ds";
@@ -9601,6 +9665,69 @@ void test_v040_usability_suite() {
                 fs::exists(dc / "core-00002-of-00002.gguf", ec),
             "r7-p1-2: manifest-less DS41 split with split.count mismatch cannot enter generic vx rm");
       fs::remove_all(r7c, ec);
+
+      // R8 P1-3: Manifest-less DS41 shard 1 with valid header+arch but truncated tensor payload + arch-omitted shard 2
+      const fs::path r8c = fs::temp_directory_path() / "vx_codex_r8_p13_truncated_ds41_shard1";
+      fs::remove_all(r8c, ec);
+      const fs::path dt = r8c / "ds";
+      fs::create_directories(dt, ec);
+      write_truncated_tensor_gguf(dt / "core-00001-of-00002.gguf",
+                                  {{"general.architecture", "deepseek_v41"}},
+                                  {{"split.count", static_cast<uint16_t>(2)}, {"split.no", static_cast<uint16_t>(0)}});
+      write_synth_gguf6(dt / "core-00002-of-00002.gguf",
+                        {}, {},
+                        {{"split.count", static_cast<uint16_t>(2)}, {"split.no", static_cast<uint16_t>(1)}});
+      const auto lt = vx::serve::list_cached_serve_models({}, r8c);
+      check(lt.empty(),
+            "r8-p1-3: manifest-less DS41 split with truncated tensor payload on shard 1 is excluded from vx list");
+      check(!vx::serve::remove_cached_serve_model("ds/core-00001-of-00002", rid, rerr, r8c) &&
+                fs::exists(dt / "core-00001-of-00002.gguf", ec) &&
+                fs::exists(dt / "core-00002-of-00002.gguf", ec),
+            "r8-p1-3: truncated manifest-less DS41 split shard 1 cannot bypass validation into generic vx rm");
+      fs::remove_all(r8c, ec);
+
+      // 15d. R8 P1-4: Short 2-digit DS41 split filenames (`core-01-of-02.gguf` + `core-02-of-02.gguf`)
+      const fs::path r8d = fs::temp_directory_path() / "vx_codex_r8_p14_short_split_ds41";
+      fs::remove_all(r8d, ec);
+      const fs::path d_ok = r8d / "ds_ok";
+      const fs::path d_bad = r8d / "ds_bad";
+      fs::create_directories(d_ok, ec);
+      fs::create_directories(d_bad, ec);
+      std::ofstream(d_ok / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
+      write_synth_gguf6(d_ok / "core-01-of-02.gguf",
+                        {{"general.architecture", "deepseek_v41"}}, {},
+                        {{"split.count", static_cast<uint16_t>(2)}, {"split.no", static_cast<uint16_t>(0)}});
+      write_synth_gguf6(d_ok / "core-02-of-02.gguf",
+                        {}, {},
+                        {{"split.count", static_cast<uint16_t>(2)}, {"split.no", static_cast<uint16_t>(1)}});
+      const uint64_t ok_expected_bytes =
+          fs::file_size(d_ok / "manifest.json", ec) +
+          fs::file_size(d_ok / "core-01-of-02.gguf", ec) +
+          fs::file_size(d_ok / "core-02-of-02.gguf", ec);
+
+      // Invalid short split (`split.count=3` on shard 2) MUST exclude BOTH shards (zero shard-2 leak!)
+      std::ofstream(d_bad / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
+      write_synth_gguf6(d_bad / "core-01-of-02.gguf",
+                        {{"general.architecture", "deepseek_v41"}}, {},
+                        {{"split.count", static_cast<uint16_t>(2)}, {"split.no", static_cast<uint16_t>(0)}});
+      write_synth_gguf6(d_bad / "core-02-of-02.gguf",
+                        {}, {},
+                        {{"split.count", static_cast<uint16_t>(3)}, {"split.no", static_cast<uint16_t>(1)}});
+
+      const auto ld = vx::serve::list_cached_serve_models({}, r8d);
+      check(ld.size() == 1 && ld[0].id == "ds_ok" && ld[0].bundle.is_ds41_dir &&
+                ld[0].bundle.total_bytes == ok_expected_bytes,
+            "r8-p1-4: short 2-digit DS41 split (`core-01-of-02.gguf`) registers cleanly as `ds_ok` and invalid `ds_bad` leaks zero shards");
+      check(vx::serve::remove_cached_serve_model("ds_ok", rid, rerr, r8d) && rid == "ds_ok" &&
+                !fs::exists(d_ok / "core-01-of-02.gguf", ec) &&
+                !fs::exists(d_ok / "core-02-of-02.gguf", ec),
+            "r8-p1-4: `vx rm ds_ok` atomically removes manifest + both short-digit DS41 shards");
+      check(!vx::serve::remove_cached_serve_model("ds_bad", rid, rerr, r8d) &&
+                !vx::serve::remove_cached_serve_model("ds_bad/core-02-of-02", rid, rerr, r8d) &&
+                fs::exists(d_bad / "core-01-of-02.gguf", ec) &&
+                fs::exists(d_bad / "core-02-of-02.gguf", ec),
+            "r8-p1-4: invalid short-digit DS41 split refuses both dir and shard-2 deletion");
+      fs::remove_all(r8d, ec);
     }
   }
 }
