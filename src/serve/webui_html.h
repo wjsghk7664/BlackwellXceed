@@ -412,6 +412,7 @@ let activeChatId = chats[0].id;
 const chatDrafts = new Map();
 const plainDraftIds = new Map();  // chatId -> unique draftId string
 const activeReads = [];  // { seq, draftId, ownerKind: "plain"|"edit"|"orphan"|"recovered", chatId, editMsgId, cancelled }
+const failedReadsByDraft = new Map();  // P1-2 (R16): draftId -> [{ seq, name }] preserving pre-submit FileReader failures!
 let readSeq = 0;
 let draftSeq = 0;
 let savedPlainBeforeEdit = null;  // { chatId, draftId, text, images } — ONLY non-null while editingState != null
@@ -437,10 +438,15 @@ function cloneImagesWithSeqs(arr){
 }
 function concatImagesWithSeqs(a, b){
   const aa = a || [], bb = b || [];
-  const out = aa.concat(bb);
-  const sa = imgSeqMap.has(aa) ? getImgSeqs(aa).slice() : aa.map(() => 0);
-  const sb = imgSeqMap.has(bb) ? getImgSeqs(bb).slice() : bb.map(() => 0);
-  imgSeqMap.set(out, sa.concat(sb));
+  const sa = imgSeqMap.has(aa) ? getImgSeqs(aa) : aa.map(() => 0);
+  const sb = imgSeqMap.has(bb) ? getImgSeqs(bb) : bb.map(() => 0);
+  const pairs = [];
+  for (let i = 0; i < aa.length; i++) pairs.push({ url: aa[i], seq: sa[i] || 0, ord: pairs.length });
+  for (let i = 0; i < bb.length; i++) pairs.push({ url: bb[i], seq: sb[i] || 0, ord: pairs.length });
+  // P1-3 (R16): Always maintain strictly non-decreasing selection `seq` order across merges!
+  pairs.sort((x, y) => (x.seq - y.seq) || (x.ord - y.ord));
+  const out = pairs.map(p => p.url);
+  imgSeqMap.set(out, pairs.map(p => p.seq));
   return out;
 }
 function insertImageBySeq(arr, seq, url){
@@ -647,6 +653,28 @@ function rotatePlainDraftId(cid){
 function hasPendingReadForDraft(did){
   return Boolean(did) && activeReads.some(r => !r.cancelled && r.draftId === did);
 }
+function recordFailedRead(did, seq, name){
+  if (!did) return;
+  let arr = failedReadsByDraft.get(did);
+  if (!arr){ arr = []; failedReadsByDraft.set(did, arr); }
+  arr.push({ seq, name: name || "image" });
+}
+function hasFailedReadForDraft(did, maxSeq = Infinity){
+  const arr = did ? failedReadsByDraft.get(did) : null;
+  return Boolean(arr && arr.some(x => x.seq <= maxSeq));
+}
+function clearFailedReadsForDraft(did){
+  if (did) failedReadsByDraft.delete(did);
+}
+function transferFailedReads(fromDid, toDid){
+  if (!fromDid || !toDid || fromDid === toDid) return;
+  const src = failedReadsByDraft.get(fromDid);
+  if (!src || !src.length) return;
+  failedReadsByDraft.delete(fromDid);
+  let dst = failedReadsByDraft.get(toDid);
+  if (!dst){ dst = []; failedReadsByDraft.set(toDid, dst); }
+  for (const item of src) dst.push(item);
+}
 function cancelReadsFor(pred){
   for (const rec of activeReads){
     if (pred(rec)){
@@ -663,6 +691,7 @@ function syncRemoteTombstones(){
     knownDeletedIds.add(cid);
     if (cid !== activeChatId && !(orphanedDraft && orphanedDraft.fromChatId === cid)){
       chatDrafts.delete(cid);
+      clearFailedReadsForDraft(plainDraftIds.get(cid));
       plainDraftIds.delete(cid);
       cancelReadsFor(r => r.chatId === cid && r.ownerKind !== "orphan" && r.ownerKind !== "recovered" && r.ownerKind !== "parked");
     }
@@ -709,6 +738,7 @@ function moveRecoveredDraftTo(did, targetId){
       transferred++;
     }
   }
+  transferFailedReads(entry.id, targetPlainId);
   recoveredDrafts.splice(idx, 1);
   if (editingTarget){
     // P0-4 (R9): Target chat is currently in Edit mode -> merge moved text, images & in-flight reads directly
@@ -752,7 +782,10 @@ function moveRecoveredDraftTo(did, targetId){
 function discardRecoveredDraft(did){
   const idx = recoveredDrafts.findIndex(e => e.id === did);
   if (idx !== -1) recoveredDrafts.splice(idx, 1);
-  if (did) cancelReadsFor(r => r.draftId === did);
+  if (did){
+    cancelReadsFor(r => r.draftId === did);
+    clearFailedReadsForDraft(did);
+  }
   renderRecoveredBanner();
 }
 function renderRecoveredBanner(){
@@ -828,6 +861,7 @@ function exitEditMode(mode = "discard", maxCancelSeq = Infinity){
   if (eb) eb.remove();
   if (prevEd && prevEd.draftId){
     cancelReadsFor(r => r.draftId === prevEd.draftId && r.seq <= maxCancelSeq);
+    clearFailedReadsForDraft(prevEd.draftId);
   }
   if (mode === "restore"){
     draftEpoch++;
@@ -842,7 +876,7 @@ function exitEditMode(mode = "discard", maxCancelSeq = Infinity){
       if (hasStashed){
         if (stashed.draftId) plainDraftIds.set(prevEd.chatId, stashed.draftId);
         promptEl.value = stashed.text || "";
-        pendingImages = (stashed.images || []).slice();
+        pendingImages = cloneImagesWithSeqs(stashed.images || []);
         draftChatId = prevEd.chatId;
       } else {
         promptEl.value = "";
@@ -857,11 +891,11 @@ function exitEditMode(mode = "discard", maxCancelSeq = Infinity){
     if (stashed && stashed.chatId === activeChatId && !orphanedDraft && !isChatDeleted(activeChatId)){
       if (stashed.draftId) plainDraftIds.set(activeChatId, stashed.draftId);
       promptEl.value = stashed.text || "";
-      pendingImages = (stashed.images || []).slice();
+      pendingImages = cloneImagesWithSeqs(stashed.images || []);
       const hasRestored = Boolean(promptEl.value || pendingImages.length || hasPendingReadForDraft(stashed.draftId));
       draftChatId = hasRestored ? activeChatId : "";
       if (promptEl.value || pendingImages.length){
-        chatDrafts.set(activeChatId, { text: promptEl.value, images: pendingImages.slice() });
+        chatDrafts.set(activeChatId, { text: promptEl.value, images: cloneImagesWithSeqs(pendingImages) });
       } else {
         chatDrafts.delete(activeChatId);
       }
@@ -893,7 +927,10 @@ function clearOrphanDraft(cancelOrphanReads = false){
   const ob = $("orphanBanner");
   if (ob) ob.remove();
   if (cancelOrphanReads){
-    if (prevOrphanId) cancelReadsFor(r => r.draftId === prevOrphanId);
+    if (prevOrphanId){
+      cancelReadsFor(r => r.draftId === prevOrphanId);
+      clearFailedReadsForDraft(prevOrphanId);
+    }
     draftEpoch++;
     promptEl.value = "";
     promptEl.style.height = "auto";
@@ -906,7 +943,7 @@ function moveOrphanDraftTo(targetId){
   if (!targetId || !orphanedDraft) return;
   const movedDraftId = orphanedDraft.id;
   const orphanText = promptEl.value || "";
-  const orphanImgs = pendingImages.slice();
+  const orphanImgs = cloneImagesWithSeqs(pendingImages);
   const prevTarget = chatDrafts.get(targetId);
   const targetPlainId = getPlainDraftId(targetId);
   // P0-3 + P1-3: Transfer ONLY in-flight reads explicitly owned by THIS moved orphan's `draftId`!
@@ -920,20 +957,21 @@ function moveOrphanDraftTo(targetId){
       transferredPending++;
     }
   }
+  transferFailedReads(movedDraftId, targetPlainId);
   clearOrphanDraft(false);
   if (prevTarget && (prevTarget.text || (prevTarget.images && prevTarget.images.length))){
-    // P0-5: Preserve target chat's existing draft cleanly when moving an orphaned draft into it!
+    // P0-5 + P1-3: Preserve target chat's existing draft AND selection-order seqs cleanly!
     const parts = [];
     if (prevTarget.text) parts.push(prevTarget.text);
     if (orphanText) parts.push(orphanText);
     promptEl.value = parts.join("\n\n");
-    pendingImages = (prevTarget.images || []).concat(orphanImgs);
-    chatDrafts.set(targetId, { text: promptEl.value, images: pendingImages.slice() });
+    pendingImages = concatImagesWithSeqs(prevTarget.images || [], orphanImgs);
+    chatDrafts.set(targetId, { text: promptEl.value, images: cloneImagesWithSeqs(pendingImages) });
   } else {
     promptEl.value = orphanText;
-    pendingImages = orphanImgs;
+    pendingImages = cloneImagesWithSeqs(orphanImgs);
     if (promptEl.value || pendingImages.length){
-      chatDrafts.set(targetId, { text: promptEl.value, images: pendingImages.slice() });
+      chatDrafts.set(targetId, { text: promptEl.value, images: cloneImagesWithSeqs(pendingImages) });
     }
   }
   draftChatId = (promptEl.value || pendingImages.length || transferredPending > 0) ? targetId : "";
@@ -1029,8 +1067,14 @@ function handleActiveChatRemotelyDeleted(prevActive){
     renderImageStrip();
     renderOrphanBanner();
   } else {
-    if (activeDraftId) cancelReadsFor(r => r.draftId === activeDraftId);
-    if (stashedPlain && stashedPlain.draftId) cancelReadsFor(r => r.draftId === stashedPlain.draftId);
+    if (activeDraftId){
+      cancelReadsFor(r => r.draftId === activeDraftId);
+      clearFailedReadsForDraft(activeDraftId);
+    }
+    if (stashedPlain && stashedPlain.draftId){
+      cancelReadsFor(r => r.draftId === stashedPlain.draftId);
+      clearFailedReadsForDraft(stashedPlain.draftId);
+    }
     clearOrphanDraft(false);
     loadComposerDraftFor(activeChatId);
   }
@@ -1149,6 +1193,7 @@ function renderSidebar(){
       e.stopPropagation();
       knownDeletedIds.add(c.id);
       chatDrafts.delete(c.id);
+      clearFailedReadsForDraft(plainDraftIds.get(c.id));
       plainDraftIds.delete(c.id);
       cancelReadsFor(r => r.chatId === c.id && r.ownerKind !== "orphan" && r.ownerKind !== "recovered" && r.ownerKind !== "parked");
       const deletingEdited = Boolean(editingState && editingState.chatId === c.id);
@@ -1274,7 +1319,10 @@ function renderSidebar(){
         else chatDrafts.delete(ac.id);
       } else {
         // R6 P0-3: Switching Edit Msg 1 -> Msg 2 invalidates ONLY previous Edit-mode draftId reads!
-        if (editingState.draftId) cancelReadsFor(r => r.draftId === editingState.draftId);
+        if (editingState.draftId){
+        cancelReadsFor(r => r.draftId === editingState.draftId);
+        clearFailedReadsForDraft(editingState.draftId);
+      }
       }
       const newEditDraftId = nextDraftId();
       draftEpoch++;
@@ -1500,6 +1548,7 @@ function addImageFiles(files){
       ownerKind,
       chatId: ownerChatId,
       editMsgId: ownerEditMsgId,
+      fileName: f.name || "image",
       cancelled: false,
       failed: false,
       _settled: false,
@@ -1517,8 +1566,20 @@ function addImageFiles(files){
       const idx = activeReads.indexOf(rec);
       if (idx !== -1) activeReads.splice(idx, 1);
     };
-    r.onerror = () => { dropRead(); rec.finish(false); };
-    r.onabort = () => { dropRead(); rec.finish(false); };
+    const onReadFail = () => {
+      dropRead();
+      if (!rec.cancelled && rec.draftId){
+        recordFailedRead(rec.draftId, rec.seq, rec.fileName);
+        activeErrorMsg = lang === "ko"
+          ? `오류: 첨부 이미지(${rec.fileName})를 읽는 중 실패했습니다. 다시 첨부하거나 확인 후 전송해 주세요.`
+          : `Error: Failed to read attached image (${rec.fileName}). Please re-attach or confirm before sending.`;
+        const b = $("loadBanner");
+        if (b){ b.textContent = activeErrorMsg; b.classList.add("show"); }
+      }
+      rec.finish(false);
+    };
+    r.onerror = onReadFail;
+    r.onabort = onReadFail;
     r.onload = () => {
       // P1-1 (R9): BEFORE removing `rec` from `activeReads`, check if `rec.chatId` was remotely deleted in
       // localStorage prior to the `storage` event! Synchronously running remote-delete evacuation while `rec`
@@ -1530,7 +1591,16 @@ function addImageFiles(files){
       dropRead();
       if (rec.cancelled || !rec.draftId){ rec.finish(true); return; }
       const url = r.result;
-      if (typeof url !== "string" || !url){ rec.finish(false); return; }
+      if (typeof url !== "string" || !url){
+        recordFailedRead(rec.draftId, rec.seq, rec.fileName);
+        activeErrorMsg = lang === "ko"
+          ? `오류: 첨부 이미지(${rec.fileName})를 읽는 중 실패했습니다. 다시 첨부하거나 확인 후 전송해 주세요.`
+          : `Error: Failed to read attached image (${rec.fileName}). Please re-attach or confirm before sending.`;
+        const b = $("loadBanner");
+        if (b){ b.textContent = activeErrorMsg; b.classList.add("show"); }
+        rec.finish(false);
+        return;
+      }
       if (rec.ownerKind === "parked"){
         const pd = parkedDrafts.get(rec.draftId);
         if (pd) insertImageBySeq(pd.images, rec.seq, url);
@@ -1998,7 +2068,7 @@ async function ensureModelLoaded(modelId){
   const text = rawVal.trim();
   const cId = activeChat().id;
   const preCheckDraftId = editingState ? editingState.draftId : getPlainDraftId(cId);
-  if (!text && !pendingImages.length && !hasPendingReadForDraft(preCheckDraftId)) return;
+  if (!text && !pendingImages.length && !hasPendingReadForDraft(preCheckDraftId) && !hasFailedReadForDraft(preCheckDraftId)) return;
   // R4 P0-5: Block sending if composer draft belongs to a remotely deleted or different chat until user moves/discards it!
   if (orphanedDraft || (draftChatId && draftChatId !== cId)){
     activeErrorMsg = lang === "ko"
@@ -2015,6 +2085,7 @@ async function ensureModelLoaded(modelId){
   const submittedPlainDraftId = edSnap ? "" : getPlainDraftId(cId);
   const submittedDraftId = edSnap ? (edSnap.draftId || nextDraftId()) : (submittedPlainDraftId || nextDraftId());
   const submitReadSeq = readSeq;
+  const hadPreSubmitReadFailure = hasFailedReadForDraft(submittedDraftId, submitReadSeq);
 
   // P0-5 + P1-6 (R12) + P1-4 + P1-5 (R13) + P1-2 + P1-3 (R15): Atomically detach the submitted payload AND
   // pre-edit plain draft from the live composer BEFORE awaiting reads or Web Lock, parking both snapshots in
@@ -2073,15 +2144,16 @@ async function ensureModelLoaded(modelId){
     if (edSnap && edSnap.chatId !== cId){
       abortReason = "edit_conflict";
     } else {
-      // P1-2 (R15): Wait for all in-flight reads of THIS submitted draft before acquiring the store lock
-      // (unless target chat is already remotely deleted, in which case abort immediately and re-home reads!).
+      // P1-2 (R15 + R16): Wait for all in-flight reads of THIS submitted draft before acquiring the store lock
+      // AND honor ANY pre-submit read failure (`failedReadsByDraft`) recorded BEFORE Enter (unless target chat
+      // is already remotely deleted, in which case abort via `chat_deleted` and re-home valid reads/draft)!
       if (pendingSubmitReads.length && !isChatDeleted(cId)){
         await Promise.all(pendingSubmitReads.map(r => r.done));
-        if (pendingSubmitReads.some(r => r.failed)){
-          abortReason = "image_read_failed";
-        } else if (!text && !parkedSubmit.images.length){
-          abortReason = "image_read_failed";
-        }
+      }
+      if (!isChatDeleted(cId) &&
+          (hadPreSubmitReadFailure || hasFailedReadForDraft(submittedDraftId, submitReadSeq) ||
+           pendingSubmitReads.some(r => r.failed) || (!text && !parkedSubmit.images.length))){
+        abortReason = "image_read_failed";
       }
       if (!abortReason){
         await saveChats(() => {
@@ -2244,6 +2316,7 @@ async function ensureModelLoaded(modelId){
         }
       }
       if (abortReason === "image_read_failed"){
+        clearFailedReadsForDraft(submittedDraftId);
         activeErrorMsg = lang === "ko"
           ? "오류: 첨부 이미지를 읽는 중 실패하여 전송을 중단했습니다. 입력 내용과 읽힌 이미지를 유지했습니다."
           : "Error: Failed to read an attached image; send aborted and your draft was preserved.";
@@ -2267,6 +2340,7 @@ async function ensureModelLoaded(modelId){
     }
     // Send succeeded — now cancel any unfinished pre-submit reads for the submitted draft so they cannot leak!
     cancelReadsFor(r => r.draftId === submittedDraftId && r.seq <= submitReadSeq);
+    clearFailedReadsForDraft(submittedDraftId);
     if (edSnap && hasSavedPlain){
       if (!hasFollowup && draftEpoch === postDetachEpoch && activeChatId === cId && !orphanedDraft && !editingState && parkedPlain.chatId === cId){
         plainDraftIds.set(cId, parkedPlain.id);
@@ -2338,7 +2412,7 @@ promptEl.addEventListener("input", () => {
       for (const rec of activeReads){
         if (!rec.cancelled && rec.draftId === odId){ rec.ownerKind = "orphan"; rec.editMsgId = null; }
       }
-      orphanedDraft = { id: odId, fromChatId: draftChatId, kind: "plain", text: promptEl.value, images: pendingImages.slice() };
+      orphanedDraft = { id: odId, fromChatId: draftChatId, kind: "plain", text: promptEl.value, images: cloneImagesWithSeqs(pendingImages) };
       renderOrphanBanner();
     }
   }

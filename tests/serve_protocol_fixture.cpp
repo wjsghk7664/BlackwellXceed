@@ -9019,11 +9019,14 @@ void test_v040_usability_suite() {
       std::ofstream(d3 / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
       std::ofstream(d3 / "core.vxds", std::ios::binary) << "DS41_VXDS_3";
       write_st_stub_r4(d3 / "model.safetensors");
-      check(vx::serve::remove_cached_serve_model("ds_manifest_stray_st", rid, rerr, r4a) &&
-                !fs::exists(d3 / "manifest.json", ec) &&
-                !fs::exists(d3 / "core.vxds", ec) &&
+      // R16 P0-4: Loader (`vxds_format.cpp:982-996`) selects RawSafetensors before VXDS when no foreign-arch
+      // config.json exists, yet neither config.json nor manifest proves ownership of `model.safetensors` —
+      // `vx rm` MUST refuse deletion rather than switching to delete `core.vxds` or deleting unowned weights!
+      check(!vx::serve::remove_cached_serve_model("ds_manifest_stray_st", rid, rerr, r4a) &&
+                fs::exists(d3 / "manifest.json", ec) &&
+                fs::exists(d3 / "core.vxds", ec) &&
                 fs::exists(d3 / "model.safetensors", ec),
-            "r4-p0-1: DS41 manifest+vxds without DS41 config.json preserves unreferenced stray model.safetensors");
+            "r4-p0-1/r16-p0-4: DS41 manifest+vxds+unreferenced model.safetensors without config.json refuses deletion preserving all files");
       fs::remove_all(r4a, ec);
     }
 
@@ -11042,6 +11045,157 @@ void test_v040_usability_suite() {
                   fs::exists(ds_e / "weights" / "core.fitq", ec),
               "r15-p1-1: explicit `vx rm ds/core.fitq` (matching vx list ID) succeeds cleanly");
         fs::remove_all(r15e, ec);
+      }
+
+      // ---- 19. Codex Round 16 Regression Tests (unconditional in BOTH CX_ENABLE_DS41=ON and OFF!) ----
+      // 19a. R16 P0-1: Same-directory alternate SafeTensors index (`B/model.alt.safetensors.index.json`) sharing
+      //      `shared.safetensors` with `B/model.safetensors.index.json` MUST block `vx rm B`!
+      {
+        const fs::path r16a = fs::temp_directory_path() / "vx_codex_r16_p01_same_dir_alt_idx";
+        fs::remove_all(r16a, ec);
+        const fs::path dir_b = r16a / "B";
+        fs::create_directories(dir_b, ec);
+        std::ofstream(dir_b / "config.json", std::ios::binary) << R"({"model_type":"deepseek_v41"})";
+        std::ofstream(dir_b / "model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"w":"shared.safetensors"}})";
+        std::ofstream(dir_b / "model.alt.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"w":"shared.safetensors"}})";
+        write_min_safetensors(dir_b / "shared.safetensors",
+                              R"({"w":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})", 4);
+        check(!vx::serve::remove_cached_serve_model("B", rid, rerr, r16a) &&
+                  fs::exists(dir_b / "shared.safetensors", ec) &&
+                  fs::exists(dir_b / "model.alt.safetensors.index.json", ec),
+              "r16-p0-1: `vx rm B` refuses when same-dir model.alt.safetensors.index.json also references shared.safetensors");
+        fs::remove_all(r16a, ec);
+      }
+
+      // 19b. R16 P0-2: Config-less subdir `weights/` containing an auxiliary `adapter_model.safetensors.index.json`
+      //      AND `model.safetensors` (without default `model.safetensors.index.json`) MUST still protect
+      //      `weights/model.safetensors` from parent `vx rm ds`!
+      {
+        const fs::path r16b = fs::temp_directory_path() / "vx_codex_r16_p02_aux_sub_idx";
+        fs::remove_all(r16b, ec);
+        const fs::path d_par = r16b / "ds";
+        const fs::path d_sub = d_par / "weights";
+        fs::create_directories(d_sub, ec);
+        std::ofstream(d_par / "config.json", std::ios::binary) << R"({"model_type":"deepseek_v41"})";
+        std::ofstream(d_par / "model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"w":"weights/model.safetensors"}})";
+        write_min_safetensors(d_sub / "model.safetensors",
+                              R"({"w":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})", 4);
+        std::ofstream(d_sub / "adapter_model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"a":"adapter.safetensors"}})";
+        write_min_safetensors(d_sub / "adapter.safetensors",
+                              R"({"a":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})", 4);
+        check(!vx::serve::remove_cached_serve_model("ds", rid, rerr, r16b) &&
+                  fs::exists(d_sub / "model.safetensors", ec) &&
+                  fs::exists(d_sub / "adapter.safetensors", ec),
+              "r16-p0-2: auxiliary adapter_model.safetensors.index.json in weights/ does NOT disable weights/model.safetensors protection");
+        fs::remove_all(r16b, ec);
+      }
+
+      // 19c. R16 P0-3: Config-less sibling `A/model.safetensors.index.json` referencing `../B/shared.safetensors`
+      //      (in-cache relative path) OR escaping `../../outside.safetensors` MUST block `vx rm B` (fail-closed)!
+      {
+        const fs::path r16c = fs::temp_directory_path() / "vx_codex_r16_p03_dotdot_st_ref";
+        fs::remove_all(r16c, ec);
+        const fs::path cache_c = r16c / "cache";
+        const fs::path dir_a = cache_c / "A";
+        const fs::path dir_b = cache_c / "B";
+        fs::create_directories(dir_a, ec);
+        fs::create_directories(dir_b, ec);
+        write_min_safetensors(r16c / "outside.safetensors",
+                              R"({"o":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})", 4);
+        std::ofstream(dir_b / "config.json", std::ios::binary) << R"({"model_type":"deepseek_v41"})";
+        std::ofstream(dir_b / "model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"w":"shared.safetensors"}})";
+        write_min_safetensors(dir_b / "shared.safetensors",
+                              R"({"w":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})", 4);
+        // Case (1): In-cache relative `../B/shared.safetensors`
+        std::ofstream(dir_a / "model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"w":"../B/shared.safetensors"}})";
+        check(!vx::serve::remove_cached_serve_model("B", rid, rerr, cache_c) &&
+                  fs::exists(dir_b / "shared.safetensors", ec),
+              "r16-p0-3a: `vx rm B` refuses when sibling A/model.safetensors.index.json references ../B/shared.safetensors");
+        // Case (2): Escaping `../../outside.safetensors` -> fail-closed refusal!
+        std::ofstream(dir_a / "model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"w":"../../outside.safetensors"}})";
+        check(!vx::serve::remove_cached_serve_model("B", rid, rerr, cache_c) &&
+                  fs::exists(dir_b / "shared.safetensors", ec) &&
+                  fs::exists(r16c / "outside.safetensors", ec),
+              "r16-p0-3b: `vx rm B` fails closed when sibling A/model.safetensors.index.json references escaping ../../outside.safetensors");
+        fs::remove_all(r16c, ec);
+      }
+
+      // 19d. R16 P0-4: Config-less dir with DS41 `manifest.json` + valid SafeTensors index/shard + unrelated
+      //      `legacy.vxds` & `legacy.vxengram`:
+      //      (a) With explicit `core: "model.safetensors.index.json"` -> deletes ONLY SafeTensors + manifest,
+      //          NEVER deleting `legacy.vxds` or `legacy.vxengram`!
+      //      (b) Without manifest SafeTensors ownership ref -> REFUSES deletion (NEVER falls through to VXDS)!
+      {
+        const fs::path r16d = fs::temp_directory_path() / "vx_codex_r16_p04_st_vs_vxds_nocfg";
+        fs::remove_all(r16d, ec);
+        // Case (a): manifest explicitly declares `core: "model.safetensors.index.json"`
+        const fs::path d_exp = r16d / "ds_explicit";
+        fs::create_directories(d_exp, ec);
+        std::ofstream(d_exp / "manifest.json", std::ios::binary)
+            << R"({"model_type":"deepseek_v41","core":"model.safetensors.index.json"})";
+        std::ofstream(d_exp / "model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"w":"model-00001-of-00001.safetensors"}})";
+        write_min_safetensors(d_exp / "model-00001-of-00001.safetensors",
+                              R"({"w":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})", 4);
+        std::ofstream(d_exp / "legacy.vxds", std::ios::binary) << "KEEP_LEGACY_VXDS_19D";
+        std::ofstream(d_exp / "legacy.vxengram", std::ios::binary) << "KEEP_LEGACY_ENGRAM_19D";
+        check(vx::serve::remove_cached_serve_model("ds_explicit", rid, rerr, r16d) &&
+                  !fs::exists(d_exp / "manifest.json", ec) &&
+                  !fs::exists(d_exp / "model.safetensors.index.json", ec) &&
+                  !fs::exists(d_exp / "model-00001-of-00001.safetensors", ec) &&
+                  fs::exists(d_exp / "legacy.vxds", ec) &&
+                  fs::exists(d_exp / "legacy.vxengram", ec),
+              "r16-p0-4a: config-less manifest core=model.safetensors.index.json deletes ONLY SafeTensors+manifest and preserves legacy.vxds/vxengram");
+
+        // Case (b): manifest does NOT reference SafeTensors, NO config.json -> loader still picks RawSafetensors
+        //           over VXDS, ownership is unproven -> REFUSES deletion preserving ALL files!
+        const fs::path d_unp = r16d / "ds_unproven";
+        fs::create_directories(d_unp, ec);
+        std::ofstream(d_unp / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
+        std::ofstream(d_unp / "model.safetensors.index.json", std::ios::binary)
+            << R"({"weight_map":{"w":"model-00001-of-00001.safetensors"}})";
+        write_min_safetensors(d_unp / "model-00001-of-00001.safetensors",
+                              R"({"w":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})", 4);
+        std::ofstream(d_unp / "legacy.vxds", std::ios::binary) << "KEEP_LEGACY_VXDS_UNP";
+        std::ofstream(d_unp / "legacy.vxengram", std::ios::binary) << "KEEP_LEGACY_ENGRAM_UNP";
+        check(!vx::serve::remove_cached_serve_model("ds_unproven", rid, rerr, r16d) &&
+                  fs::exists(d_unp / "manifest.json", ec) &&
+                  fs::exists(d_unp / "model.safetensors.index.json", ec) &&
+                  fs::exists(d_unp / "model-00001-of-00001.safetensors", ec) &&
+                  fs::exists(d_unp / "legacy.vxds", ec) &&
+                  fs::exists(d_unp / "legacy.vxengram", ec),
+              "r16-p0-4b: config-less unproven RawSafetensors + legacy.vxds refuses deletion rather than deleting VXDS");
+        fs::remove_all(r16d, ec);
+      }
+
+      // 19e. R16 P1-1: Cache root `m.fitq` + DIFFERENT subdir `org/M-00001-of-00002.gguf` & `org/M-00002-of-00002.gguf`
+      //      -> `vx list` shows `m` AND `vx rm m` SUCCEEDS deleting ONLY root `m.fitq` (leaving `org/M-*` intact)!
+      {
+        const fs::path r16e = fs::temp_directory_path() / "vx_codex_r16_p11_cross_dir_split_id";
+        fs::remove_all(r16e, ec);
+        fs::create_directories(r16e / "org", ec);
+        std::ofstream(r16e / "m.fitq", std::ios::binary) << "VALID_ROOT_FITQ_19E";
+        write_synth_gguf6(r16e / "org" / "M-00001-of-00002.gguf", {{"general.architecture", "qwen35moe"}});
+        write_synth_gguf6(r16e / "org" / "M-00002-of-00002.gguf", {});
+        const auto l16e = vx::serve::list_cached_serve_models({}, r16e);
+        const bool has_m = std::any_of(l16e.begin(), l16e.end(), [](const auto& m) { return m.id == "m"; });
+        const bool has_org_m = std::any_of(l16e.begin(), l16e.end(),
+                                           [](const auto& m) { return m.id == "org/M-00001-of-00002"; });
+        check(has_m && has_org_m,
+              "r16-p1-1: root m.fitq + subdir org/M-00001-of-00002.gguf lists root as exact ID `m`");
+        check(vx::serve::remove_cached_serve_model("m", rid, rerr, r16e) &&
+                  rid == "m" && !fs::exists(r16e / "m.fitq", ec) &&
+                  fs::exists(r16e / "org" / "M-00001-of-00002.gguf", ec) &&
+                  fs::exists(r16e / "org" / "M-00002-of-00002.gguf", ec),
+              "r16-p1-1: `vx rm m` succeeds on exact root ID `m` despite org/M-00001-of-00002.gguf in another subdir");
+        fs::remove_all(r16e, ec);
       }
     }
   }

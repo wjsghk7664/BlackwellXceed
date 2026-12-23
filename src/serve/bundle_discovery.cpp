@@ -11,6 +11,7 @@
 #include <set>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -1127,138 +1128,165 @@ bool dir_has_explicit_non_ds41_config_json(const fs::path& dir) {
 // `*.safetensors.index.json` files in `dir` (including `model.safetensors.index.json`) regardless of whether
 // `dir` has DS41 `config.json`, `manifest.json`, or `.vxds`, returning all verified canonical referenced shard
 // paths (including in-root symlinks/junctions resolved to their canonical regular file!). Keeps collecting all
-// verifiable refs even if one entry is broken/escaping, while returning `false` (fail-closed) whenever ANY
-// index cannot be safely parsed or references an unsafe/dangling/escaping path!
-bool collect_safetensors_index_referenced_files(const fs::path& dir,
-                                                std::vector<fs::path>& out_files,
-                                                bool* has_index_out = nullptr,
-                                                const fs::path* allowed_root = nullptr,
-                                                const fs::path* extra_ref_root = nullptr) {
-  if (has_index_out) *has_index_out = false;
+// P0-3 (R15) + P0-1/P0-2/P0-3 (R16): Inspect ONE `*.safetensors.index.json` file (`idx_p`) inside `dir`.
+// Resolves every `weight_map` relative reference (`dir / fn`, matching `vxds_format.cpp:1795`) canonically:
+//   - Regular files whose canonical path stays inside `bound_root` (or `extra_ref_root`) — INCLUDING in-cache
+//     relative paths like `../B/shared.safetensors` or internal symlinks/junctions — are appended to `out_files`.
+//   - Returns `false` (fail-closed) whenever the index cannot be parsed, has a malformed/empty `weight_map`,
+//     or references any absolute, escaping, dangling `..`, or unverifiable path!
+bool collect_single_safetensors_index_refs(const fs::path& idx_p,
+                                           const fs::path& dir,
+                                           std::vector<fs::path>& out_files,
+                                           const fs::path* allowed_root = nullptr,
+                                           const fs::path* extra_ref_root = nullptr) {
   std::error_code ec;
-  if (!fs::is_directory(dir, ec) || ec) return true;
+  if (!fs::is_regular_file(idx_p, ec) || ec) return true;
+  out_files.push_back(idx_p);
+  const fs::path canon_dir = resolve_existing_dir_canonical(dir);
+  if (canon_dir.empty()) return false;
+  const fs::path& bound_root = (allowed_root && !allowed_root->empty()) ? *allowed_root : canon_dir;
+  const std::string raw = read_small_text_prefix(idx_p, 16 * 1024 * 1024);
+  if (raw.empty()) return false;
+  bool all_ok = true;
+  try {
+    const auto j = nlohmann::json::parse(raw);
+    if (!j.is_object() || !j.contains("weight_map") || !j["weight_map"].is_object()) {
+      return false;
+    }
+    std::set<std::string> uniq_refs;
+    for (const auto& [k, v] : j["weight_map"].items()) {
+      (void)k;
+      if (!v.is_string() || v.get<std::string>().empty()) {
+        all_ok = false;
+        continue;
+      }
+      uniq_refs.insert(v.get<std::string>());
+    }
+    for (const auto& sh_ref : uniq_refs) {
+      std::string rel = trim_ws(sh_ref);
+      while (rel.starts_with("./") || rel.starts_with(".\\")) rel.erase(0, 2);
+      const fs::path rel_p = vx::platform::utf8_path(rel);
+      const bool is_abs = rel.empty() || rel_p.is_absolute() || (rel.size() >= 2 && rel[1] == ':');
+      if (is_abs) {
+        all_ok = false;  // Fail-closed: absolute reference cannot be trusted without verification!
+        continue;
+      }
+      bool has_dotdot = false;
+      for (const auto& comp : rel_p) {
+        if (comp == "..") { has_dotdot = true; break; }
+      }
+
+      const fs::path sp = dir / rel_p;
+      if (has_dotdot) {
+        // P0-3 (R16): `vxds_format.cpp:1795` opens `base_dir / fn`, which legitimately loads in-cache
+        // cross-sibling paths like `../B/shared.safetensors`. Canonicalize and protect any regular file
+        // strictly inside `bound_root` or `extra_ref_root`; fail-closed on dangling or escaping paths!
+        std::error_code cec;
+        const fs::path canon_sp = fs::canonical(sp, cec);
+        std::error_code fec;
+        if (cec || canon_sp.empty() || !fs::is_regular_file(canon_sp, fec) || fec) {
+          all_ok = false;
+          continue;
+        }
+        const bool within_allowed =
+            is_canonical_within_root(canon_sp, bound_root, /*allow_equal=*/false) ||
+            (extra_ref_root && !extra_ref_root->empty() &&
+             is_canonical_within_root(canon_sp, *extra_ref_root, /*allow_equal=*/false));
+        if (!within_allowed) {
+          all_ok = false;
+          continue;
+        }
+        out_files.push_back(canon_sp);
+        continue;
+      }
+
+      fs::path cur_walk = dir;
+      bool any_reparse = false;
+      bool missing_non_reparse = false;
+      bool walk_io_err = false;
+      for (const auto& comp : rel_p) {
+        cur_walk /= comp;
+        std::error_code stec;
+        const fs::file_status st = fs::symlink_status(cur_walk, stec);
+        if (stec) {
+          if (st.type() == fs::file_type::not_found || stec == std::errc::no_such_file_or_directory) {
+            missing_non_reparse = true;
+            break;
+          }
+          walk_io_err = true;
+          break;
+        }
+        if (st.type() == fs::file_type::not_found) {
+          missing_non_reparse = true;
+          break;
+        }
+        if (fs::is_symlink(st) || is_symlink_or_reparse_point(cur_walk)) {
+          any_reparse = true;
+          break;
+        }
+      }
+      if (walk_io_err) {
+        all_ok = false;
+        continue;
+      }
+      if (any_reparse) {
+        std::error_code cec;
+        const fs::path canon_sp = fs::canonical(sp, cec);
+        if (cec || canon_sp.empty()) {
+          all_ok = false;  // Dangling or unreadable symlink/junction -> fail-closed!
+          continue;
+        }
+        std::error_code fec;
+        if (!fs::is_regular_file(canon_sp, fec) || fec) {
+          all_ok = false;
+          continue;
+        }
+        const bool within_allowed =
+            is_canonical_within_root(canon_sp, bound_root, /*allow_equal=*/false) ||
+            (extra_ref_root && !extra_ref_root->empty() &&
+             is_canonical_within_root(canon_sp, *extra_ref_root, /*allow_equal=*/false));
+        if (!within_allowed) {
+          all_ok = false;
+          continue;
+        }
+        out_files.push_back(canon_sp);
+      } else if (missing_non_reparse) {
+        continue;
+      } else {
+        std::error_code sec;
+        if (fs::is_regular_file(sp, sec) && !sec && is_strictly_inside_canonical_root(sp, canon_dir)) {
+          out_files.push_back(sp);
+        } else {
+          all_ok = false;  // Existing non-regular or unverifiable target -> fail-closed!
+        }
+      }
+    }
+  } catch (const std::exception&) {
+    all_ok = false;
+  }
+  return all_ok;
+}
+
+// Enumerate all `*.safetensors.index.json` files in `dir` (sorted deterministically) and separately report
+// whether the default `model.safetensors.index.json` exists (P0-2 R16).
+std::vector<fs::path> list_safetensors_index_files(const fs::path& dir, bool* has_default_idx_out = nullptr) {
+  if (has_default_idx_out) *has_default_idx_out = false;
   std::vector<fs::path> idx_paths;
+  std::error_code ec;
+  if (!fs::is_directory(dir, ec) || ec) return idx_paths;
   for (const auto& ent : fs::directory_iterator(dir, ec)) {
     if (ec) break;
     if (!ent.is_regular_file(ec) || ec) continue;
     const std::string fn = vx::platform::path_to_utf8(ent.path().filename());
     if (ends_with_ci(fn, ".safetensors.index.json")) {
       idx_paths.push_back(ent.path());
+      if (has_default_idx_out && to_lower_ascii(fn) == "model.safetensors.index.json") {
+        *has_default_idx_out = true;
+      }
     }
   }
-  if (idx_paths.empty()) return true;
   std::sort(idx_paths.begin(), idx_paths.end());
-  if (has_index_out) *has_index_out = true;
-  const fs::path canon_dir = resolve_existing_dir_canonical(dir);
-  if (canon_dir.empty()) return false;
-  const fs::path& bound_root = (allowed_root && !allowed_root->empty()) ? *allowed_root : canon_dir;
-  bool all_ok = true;
-  for (const auto& idx_p : idx_paths) {
-    out_files.push_back(idx_p);
-    const std::string raw = read_small_text_prefix(idx_p, 16 * 1024 * 1024);
-    if (raw.empty()) {
-      all_ok = false;
-      continue;
-    }
-    try {
-      const auto j = nlohmann::json::parse(raw);
-      if (!j.is_object() || !j.contains("weight_map") || !j["weight_map"].is_object()) {
-        all_ok = false;
-        continue;
-      }
-      std::set<std::string> uniq_refs;
-      bool map_ok = true;
-      for (const auto& [k, v] : j["weight_map"].items()) {
-        (void)k;
-        if (!v.is_string() || v.get<std::string>().empty()) {
-          map_ok = false;
-          continue;
-        }
-        uniq_refs.insert(v.get<std::string>());
-      }
-      if (!map_ok) all_ok = false;
-      for (const auto& sh_ref : uniq_refs) {
-        std::string rel = trim_ws(sh_ref);
-        while (rel.starts_with("./") || rel.starts_with(".\\")) rel.erase(0, 2);
-        const fs::path rel_p = vx::platform::utf8_path(rel);
-        bool unsafe = rel.empty() || rel_p.is_absolute() || (rel.size() >= 2 && rel[1] == ':');
-        if (!unsafe) {
-          for (const auto& comp : rel_p) {
-            if (comp == "..") { unsafe = true; break; }
-          }
-        }
-        if (unsafe) {
-          all_ok = false;  // Fail-closed: cannot safely verify ownership of escaping/absolute reference!
-          continue;
-        }
-
-        const fs::path sp = dir / rel_p;
-        fs::path cur_walk = dir;
-        bool any_reparse = false;
-        bool missing_non_reparse = false;
-        bool walk_io_err = false;
-        for (const auto& comp : rel_p) {
-          cur_walk /= comp;
-          std::error_code stec;
-          const fs::file_status st = fs::symlink_status(cur_walk, stec);
-          if (stec) {
-            if (st.type() == fs::file_type::not_found || stec == std::errc::no_such_file_or_directory) {
-              missing_non_reparse = true;
-              break;
-            }
-            walk_io_err = true;
-            break;
-          }
-          if (st.type() == fs::file_type::not_found) {
-            missing_non_reparse = true;
-            break;
-          }
-          if (fs::is_symlink(st) || is_symlink_or_reparse_point(cur_walk)) {
-            any_reparse = true;
-            break;
-          }
-        }
-        if (walk_io_err) {
-          all_ok = false;
-          continue;
-        }
-        if (any_reparse) {
-          std::error_code cec;
-          const fs::path canon_sp = fs::canonical(sp, cec);
-          if (cec || canon_sp.empty()) {
-            all_ok = false;  // Dangling or unreadable symlink/junction -> fail-closed!
-            continue;
-          }
-          std::error_code fec;
-          if (!fs::is_regular_file(canon_sp, fec) || fec) {
-            all_ok = false;
-            continue;
-          }
-          const bool within_allowed =
-              is_canonical_within_root(canon_sp, bound_root, /*allow_equal=*/false) ||
-              (extra_ref_root && !extra_ref_root->empty() &&
-               is_canonical_within_root(canon_sp, *extra_ref_root, /*allow_equal=*/false));
-          if (!within_allowed) {
-            all_ok = false;
-            continue;
-          }
-          out_files.push_back(canon_sp);
-        } else if (missing_non_reparse) {
-          continue;
-        } else {
-          std::error_code sec;
-          if (fs::is_regular_file(sp, sec) && !sec && is_strictly_inside_canonical_root(sp, canon_dir)) {
-            out_files.push_back(sp);
-          } else {
-            all_ok = false;  // Existing non-regular or unverifiable target -> fail-closed!
-          }
-        }
-      }
-    } catch (const std::exception&) {
-      all_ok = false;
-    }
-  }
-  return all_ok;
+  return idx_paths;
 }
 
 // P0-1: Per-file structural JSON validation for a `manifest.json` candidate — NEVER conflated with
@@ -1373,6 +1401,7 @@ struct Ds41DirEval {
   std::vector<BlockedSplitMeta> corrupted_splits;
   std::vector<BlockedSingleMeta> corrupted_singles;
   bool security_violation = false;
+  std::string delete_refused_reason;  // Non-empty when loader selects a valid checkpoint whose deletion ownership is unproven (R16 P0-4)
   std::string error;
 };
 
@@ -1496,11 +1525,11 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir,
   const bool has_ds_cfg = dir_has_verified_ds41_config_json(dir);
   const bool has_foreign_cfg = dir_has_explicit_non_ds41_config_json(dir);
   const bool has_any_cfg = fs::is_regular_file(dir / "config.json", ec);
-  const bool has_raw_st = fs::is_regular_file(dir / "model.safetensors.index.json", ec) ||
-                          fs::is_regular_file(dir / "model.safetensors", ec);
+  const bool has_default_st_idx = fs::is_regular_file(dir / "model.safetensors.index.json", ec);
+  const bool has_default_st_single = fs::is_regular_file(dir / "model.safetensors", ec);
+  const bool has_raw_st = has_default_st_idx || has_default_st_single;
   const bool has_any_manifest = fs::is_regular_file(dir / "manifest.json", ec);
   const bool has_verified_manifest = is_verified_ds41_manifest_file(dir / "manifest.json");
-  const bool ds41_owns_safetensors = has_ds_cfg;
   if (fs::is_regular_file(dir / "ds41_manifest.json", ec)) {
     owned.insert("ds41_manifest.json");
     extract_ds41_manifest_file_refs(dir / "ds41_manifest.json");
@@ -1509,16 +1538,31 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir,
     owned.insert("manifest.json");
     extract_ds41_manifest_file_refs(dir / "manifest.json");
   }
+  std::set<std::pair<std::string, int>> manifest_split_keys;
+  std::set<std::string> manifest_direct_refs_lower;
+  for (const auto& mref : manifest_direct_refs) {
+    manifest_direct_refs_lower.insert(to_lower_ascii(mref));
+    const SplitShardInfo msi = parse_split_gguf_name(mref);
+    if (msi.is_split) manifest_split_keys.insert({msi.base_stem, msi.shard_total});
+  }
+  // P0-4 (R16): Separate loader core-format priority (`!has_foreign_cfg && has_raw_st`, matching
+  // `vxds_format.cpp:982-996` 1:1!) from SafeTensors deletion ownership proof (`has_ds_cfg` OR verified
+  // DS41 manifest explicitly naming the selected SafeTensors entrypoint)!
+  const bool manifest_refs_selected_st =
+      has_default_st_idx
+          ? (manifest_direct_refs_lower.count("model.safetensors.index.json") > 0)
+          : (has_default_st_single && manifest_direct_refs_lower.count("model.safetensors") > 0);
+  const bool ds41_owns_safetensors = has_ds_cfg || manifest_refs_selected_st;
 
-  // P1-1 + P1-2 + P1-3 (R10 + R11 + R12) + P0-4 (R15): Separate SafeTensors candidate ownership (`st_owned_top`,
-  // `st_owned_subpaths`) from final `owned` until the winning core format (`VtqGguf` > `RawSafetensors` > `Vxds`)
-  // is determined!
+  // P1-1 + P1-2 + P1-3 (R10 + R11 + R12) + P0-4 (R15 + R16): Separate SafeTensors candidate ownership
+  // (`st_owned_top`, `owned_subpaths`) from final `owned` AND track `has_valid_raw_st_core` independently
+  // of `ds41_owns_safetensors` so `SelectedCoreFmt` NEVER falls through to `Vxds` when loader picks RawSafetensors!
   std::set<std::string> st_owned_top;
   std::set<fs::path> owned_subpaths;
   std::set<fs::path> st_referenced_files;
-  bool has_ds41_st_core = false;
+  bool has_valid_raw_st_core = false;
   std::string st_invalid_reason;
-  if (!has_foreign_cfg && fs::is_regular_file(dir / "model.safetensors.index.json", ec)) {
+  if (!has_foreign_cfg && has_default_st_idx) {
     const fs::path idx_p = dir / "model.safetensors.index.json";
     st_referenced_files.insert(idx_p);
     if (ds41_owns_safetensors) st_owned_top.insert("model.safetensors.index.json");
@@ -1606,17 +1650,17 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir,
           }
         }
       }
-      if (all_shards_ok && ds41_owns_safetensors) {
-        has_ds41_st_core = true;
+      if (all_shards_ok) {
+        has_valid_raw_st_core = true;
       }
     }
-  } else if (!has_foreign_cfg && fs::is_regular_file(dir / "model.safetensors", ec)) {
+  } else if (!has_foreign_cfg && has_default_st_single) {
     const fs::path st_p = dir / "model.safetensors";
     st_referenced_files.insert(st_p);
     std::string hdr_err;
     if (!is_symlink_or_reparse_point(st_p) && is_valid_safetensors_header(st_p, &hdr_err)) {
+      has_valid_raw_st_core = true;
       if (ds41_owns_safetensors) {
-        has_ds41_st_core = true;
         st_owned_top.insert("model.safetensors");
       }
     } else {
@@ -1640,13 +1684,6 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir,
     bool manifest_referenced = false;
   };
   std::map<std::pair<std::string, int>, SplitAuditGroup> split_audit;
-  std::set<std::pair<std::string, int>> manifest_split_keys;
-  std::set<std::string> manifest_direct_refs_lower;
-  for (const auto& mref : manifest_direct_refs) {
-    manifest_direct_refs_lower.insert(to_lower_ascii(mref));
-    const SplitShardInfo msi = parse_split_gguf_name(mref);
-    if (msi.is_split) manifest_split_keys.insert({msi.base_stem, msi.shard_total});
-  }
 
   bool has_vxds_core = false;
   bool has_any_ds41_gguf = false;
@@ -1728,7 +1765,7 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir,
   distinct_gguf_model_stems = static_cast<int>(distinct_gguf_keys.size());
 
   // P0-1 + P1-1 + P1-2: Validate every DS41 split group independently of `CX_ENABLE_DS41`!
-  const bool has_non_gguf_ds41_core = has_vxds_core || has_ds41_st_core;
+  const bool has_non_gguf_ds41_core = has_vxds_core || has_valid_raw_st_core;
   for (const auto& [key, g] : split_audit) {
     (void)key;
     const bool all_arch_empty = (!g.has_ds41_arch && !g.has_non_ds41_arch);
@@ -1900,7 +1937,7 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir,
   // P1-5: Require at least one actual runnable DS41 core (`.vxds`, verified DS41 `.safetensors`, or
   // healthy DS41 `.gguf`) before returning `Valid` — a leftover `manifest.json` + `qwen.gguf` dir after
   // deleting `ds/core` must NEVER re-register an unrunnable `ds` while keeping `ds/qwen` discoverable!
-  const bool has_runnable_ds41_core = has_vxds_core || has_ds41_st_core || !healthy_ds41_gguf_files.empty();
+  const bool has_runnable_ds41_core = has_vxds_core || has_valid_raw_st_core || !healthy_ds41_gguf_files.empty();
   if (!has_runnable_ds41_core) {
     ev.status = Ds41CheckStatus::Invalid;
     ev.error = "DS41 directory '" + vx::platform::path_to_utf8(dir) +
@@ -1934,7 +1971,7 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir,
       }
       return ev;
     } else if (rp_core.format == vx::ds41::SourceFormat::RawSafetensors &&
-               (!st_invalid_reason.empty() || (ds41_owns_safetensors && !has_ds41_st_core))) {
+               (!st_invalid_reason.empty() || !has_valid_raw_st_core)) {
       ev.status = Ds41CheckStatus::Invalid;
       ev.error = st_invalid_reason.empty() ? "incomplete or invalid DS41 safetensors checkpoint" : st_invalid_reason;
       return ev;
@@ -2020,9 +2057,20 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir,
         std::sort(paths.begin(), paths.end());
         run_aux_for_core(paths, vx::ds41::sidecar::CoreFormatKind::VtqGguf, /*allow_claim_owned_for_core=*/true);
       }
-    } else if (has_ds41_st_core) {
+    } else if (has_valid_raw_st_core) {
       selected_fmt = SelectedCoreFmt::RawSafetensors;
-      for (const auto& stf : st_owned_top) owned.insert(stf);
+      if (ds41_owns_safetensors) {
+        for (const auto& stf : st_owned_top) owned.insert(stf);
+      } else {
+        // P0-4 (R16): Loader (`vxds_format.cpp:982-996`) selects RawSafetensors before VXDS whenever no
+        // foreign-arch `config.json` exists, yet neither DS41 `config.json` nor verified manifest proves
+        // deletion ownership of these SafeTensors weights! NEVER switch deletion target to co-located VXDS —
+        // refuse deletion cleanly while keeping referenced weights protected!
+        owned.clear();
+        owned_subpaths.clear();
+        ev.delete_refused_reason =
+            "selected SafeTensors checkpoint lacks DS41 config.json or explicit manifest ownership proof";
+      }
     } else if (has_vxds_core) {
       selected_fmt = SelectedCoreFmt::Vxds;
       owned_subpaths.clear();
@@ -2034,6 +2082,11 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir,
       std::sort(vxds_core_paths.begin(), vxds_core_paths.end());
       run_aux_for_core(vxds_core_paths, vx::ds41::sidecar::CoreFormatKind::Vxds, /*allow_claim_owned_for_core=*/true);
     }
+  }
+
+  if (!ev.delete_refused_reason.empty()) {
+    ev.status = Ds41CheckStatus::Valid;
+    return ev;
   }
 
   bool has_unowned_vxds = false;
@@ -2215,7 +2268,8 @@ std::vector<ScannedServeEntry> scan_runnable_entries_in_dir(const fs::path& dir,
   if (ds_eval.status == Ds41CheckStatus::Valid) {
     ds41_skip_files = ds_eval.claimed_filenames;
     uint64_t sum = 0;
-    for (const auto& fp : ds_eval.owned_files) {
+    const auto& size_files = !ds_eval.owned_files.empty() ? ds_eval.owned_files : ds_eval.referenced_files;
+    for (const auto& fp : size_files) {
       const auto sz = fs::file_size(fp, ec);
       if (!ec) sum += sz;
     }
@@ -2393,20 +2447,42 @@ std::vector<ScannedServeEntry> scan_runnable_entries_in_dir(const fs::path& dir,
   return out;
 }
 
+// Per-index-file SafeTensors tracking (P0-1 + P0-3 R16): tracks EVERY individual `*.safetensors.index.json`
+// file so unowned sibling/same-dir indexes (e.g. `B/model.alt.safetensors.index.json`) are NEVER skipped!
 struct StandaloneStIndexInfo {
+  fs::path index_path{};
   fs::path dir_path{};
   fs::path root_dir{};
   std::string label{};
 };
 
-// Single-pass directory walker collecting runnable bundles, rejected/blocked entries, AND SafeTensors index
-// directories (independent of DS41 `config.json` classification!) in ONE traversal (R10 P0-2 + R15 P0-3)!
+// Canonical per-directory normalized key (case-insensitive on `_WIN32`).
+std::string normalized_dir_key(const fs::path& p) {
+  std::error_code cec;
+  fs::path cp = fs::canonical(p, cec);
+  if (cec) cp = fs::weakly_canonical(p, cec);
+  const std::string s = vx::platform::path_to_utf8(strip_trailing_separators(cec ? p : cp));
+  return stem_collision_key(s);
+}
+
+// Unified Per-Directory Normalized Stem Reservation Table (R16 P1-1):
+// Keyed by `(normalized_dir_key(dir), stem_collision_key(stem))` -> reservation count across ALL 4 sources:
+//   1) Valid single-file models (`m.fitq`, `M.gguf`)
+//   2) Valid split GGUF groups (base split stem, e.g. `M` for `M-00001-of-00002.gguf`)
+//   3) Blocked single entries (in BOTH `dir_path` AND `manifest_dir_path`)
+//   4) Blocked split entries' base stems (in BOTH `dir_path` AND `manifest_dir_path`)
+// Computed ONCE in `scan_serve_models_dir_impl` and shared by BOTH `vx list` ID assignment AND `vx rm`!
+using DirStemReservationMap = std::map<std::pair<std::string, std::string>, int>;
+
+// Single-pass directory walker collecting runnable bundles, rejected/blocked entries, per-file SafeTensors
+// indexes, AND the shared per-directory stem reservation table in ONE traversal!
 std::vector<DiscoveredServeBundle> scan_serve_models_dir_impl(
     const std::filesystem::path& dir,
     bool no_drafter,
     bool no_vision,
     std::vector<BlockedServeEntry>* blocked_out,
-    std::vector<StandaloneStIndexInfo>* st_indexes_out = nullptr) {
+    std::vector<StandaloneStIndexInfo>* st_indexes_out = nullptr,
+    DirStemReservationMap* reservations_out = nullptr) {
   std::vector<DiscoveredServeBundle> out;
   std::error_code ec;
   const fs::path root = resolve_existing_dir_canonical(dir);
@@ -2414,56 +2490,40 @@ std::vector<DiscoveredServeBundle> scan_serve_models_dir_impl(
 
   std::set<std::string> seen_paths;
   std::set<std::string> used_ids;
-  // P0-2 (R13/R15) + P1-1 (R15): Deferred subpath blocked entries emitted by a parent manifest (e.g.
+  // P0-2 (R13/R15) + P1-1 (R15/R16): Deferred subpath blocked entries emitted by a parent manifest (e.g.
   // `ds/manifest.json` referencing missing OR corrupt `weights/core.gguf` or `weights/core-00001-of-00002.gguf`)
   // so BOTH `collect_dir(ds)` AND `collect_dir(ds/weights)` share the EXACT same stem reservation table!
-  auto dir_norm_key = [](const fs::path& p) -> std::string {
-    std::error_code cec;
-    fs::path cp = fs::canonical(p, cec);
-    if (cec) cp = fs::weakly_canonical(p, cec);
-    const std::string s = vx::platform::path_to_utf8(strip_trailing_separators(cec ? p : cp));
-    return stem_collision_key(s);
-  };
   std::unordered_map<std::string, std::vector<BlockedServeEntry>> deferred_dir_blocked;
 
   auto collect_dir = [&](const fs::path& raw_d, bool is_root_dir) {
     const fs::path d = strip_trailing_separators(raw_d);
     if (!is_root_dir && !is_strictly_inside_canonical_root(d, root)) return;
-    // P0-3 (R15): Record EVERY scanned directory containing any `*.safetensors.index.json` independent of
-    // whether `config.json` exists or whether the directory is classified as a DS41 bundle!
+    // P0-1 + P0-3 (R16): Record EVERY individual `*.safetensors.index.json` file in `d` (NEVER stopping
+    // after the first file!) independent of whether `config.json` exists or DS41 classification succeeded!
     if (st_indexes_out != nullptr) {
-      std::error_code iec;
-      for (const auto& ent : fs::directory_iterator(d, iec)) {
-        if (iec) break;
-        if (!ent.is_regular_file(iec) || iec) continue;
-        if (ends_with_ci(vx::platform::path_to_utf8(ent.path().filename()), ".safetensors.index.json")) {
-          const std::string lbl = is_root_dir ? dir_label_for_model_id(root) : relative_dir_label(d, root);
-          st_indexes_out->push_back(StandaloneStIndexInfo{d, root, lbl});
-          break;
-        }
+      const auto idx_files = list_safetensors_index_files(d);
+      const std::string dir_lbl = is_root_dir ? dir_label_for_model_id(root) : relative_dir_label(d, root);
+      for (const auto& idx_p : idx_files) {
+        const std::string fn = vx::platform::path_to_utf8(idx_p.filename());
+        const std::string lbl = dir_lbl.empty() ? fn : (dir_lbl + "/" + fn);
+        st_indexes_out->push_back(StandaloneStIndexInfo{idx_p, d, root, lbl});
       }
     }
     std::vector<BlockedServeEntry> dir_blocked;
     const auto entries = scan_runnable_entries_in_dir(d, &root, &dir_blocked);
-    const std::string dkey = dir_norm_key(d);
+    const std::string dkey = normalized_dir_key(d);
     for (const auto& be : dir_blocked) {
-      if (!be.dir_path.empty() && dir_norm_key(be.dir_path) != dkey) {
-        deferred_dir_blocked[dir_norm_key(be.dir_path)].push_back(be);
+      if (!be.dir_path.empty() && normalized_dir_key(be.dir_path) != dkey) {
+        deferred_dir_blocked[normalized_dir_key(be.dir_path)].push_back(be);
       }
     }
     if (blocked_out && !dir_blocked.empty()) {
       blocked_out->insert(blocked_out->end(), dir_blocked.begin(), dir_blocked.end());
     }
-    if (entries.empty()) return;
 
-    // Unified Per-Directory Normalized Stem Reservation Table (R15 P0-1 + P0-2 + P1-1):
-    // Populated uniformly from ALL four sources in `d`:
-    //   1) Valid single-file models (`m.fitq`, `M.gguf`)
-    //   2) Valid split GGUF groups (base split stem, e.g. `M` for `M-00001-of-00002.gguf`)
-    //   3) Blocked single & split entries targeting `d` (via `dir_path` OR `manifest_dir_path`)
-    //   4) Deferred parent-manifest blocked single & split entries targeting `d`
-    // Using platform-consistent `stem_collision_key()` guarantees `vx list` IDs and `vx rm` collision checks
-    // NEVER disagree (e.g. `m.fitq` + `M-00001-of-00002.gguf`, missing/corrupt subpath GGUFs & split GGUFs)!
+    // Unified Per-Directory Normalized Stem Reservation Table (R15 P0-1/P0-2/P1-1 + R16 P1-1):
+    // Populated uniformly from ALL four sources in `d` AND exported via `reservations_out` so `vx list` ID
+    // assignment AND `vx rm` collision resolution query the EXACT SAME per-directory reservation counts!
     std::unordered_map<std::string, int> reserved_stem_counts;
     for (const auto& e : entries) {
       if (!e.is_split && !e.is_ds41_dir) {
@@ -2474,8 +2534,8 @@ std::vector<DiscoveredServeBundle> scan_serve_models_dir_impl(
     }
     for (const auto& be : dir_blocked) {
       if ((be.is_single || be.is_split) && !be.display_name.empty() &&
-          (dir_norm_key(be.dir_path) == dkey ||
-           (!be.manifest_dir_path.empty() && dir_norm_key(be.manifest_dir_path) == dkey))) {
+          (normalized_dir_key(be.dir_path) == dkey ||
+           (!be.manifest_dir_path.empty() && normalized_dir_key(be.manifest_dir_path) == dkey))) {
         reserved_stem_counts[stem_collision_key(be.display_name)]++;
       }
     }
@@ -2486,6 +2546,12 @@ std::vector<DiscoveredServeBundle> scan_serve_models_dir_impl(
         }
       }
     }
+    if (reservations_out != nullptr) {
+      for (const auto& [skey, cnt] : reserved_stem_counts) {
+        (*reservations_out)[{dkey, skey}] = cnt;
+      }
+    }
+    if (entries.empty()) return;
     const std::string rel_dir = is_root_dir ? std::string() : relative_dir_label(d, root);
     for (const auto& e : entries) {
       const fs::path canon = fs::weakly_canonical(e.path, ec);
@@ -2716,6 +2782,7 @@ struct UnifiedModelIndex {
   std::vector<UnifiedModelEntry> runnable;
   std::vector<UnifiedBlockedEntry> blocked;
   std::vector<StandaloneStIndexInfo> st_indexes;
+  DirStemReservationMap dir_stem_reservations;
 };
 
 // Shared single source of truth used by `scan_serve_models_dirs`, `list_cached_serve_models`,
@@ -2750,7 +2817,8 @@ UnifiedModelIndex build_unified_model_index(const std::vector<fs::path>& dirs,
     std::vector<BlockedServeEntry> root_blocked;
     auto found = scan_serve_models_dir_impl(root, no_drafter, no_vision,
                                             collect_blocked ? &root_blocked : nullptr,
-                                            collect_blocked ? &idx.st_indexes : nullptr);
+                                            collect_blocked ? &idx.st_indexes : nullptr,
+                                            &idx.dir_stem_reservations);
     for (auto& b : found) {
       std::error_code cec;
       const fs::path canon = fs::weakly_canonical(b.model_path, cec);
@@ -3107,10 +3175,11 @@ bool remove_cached_serve_model(std::string_view query,
   const auto index = build_unified_model_index(all_roots, /*first_is_cache=*/true, false, false, /*collect_blocked=*/true);
   const auto& unified = index.runnable;
 
-  std::map<std::pair<std::string, std::string>, int> dir_stem_counts;
-  for (const auto& ue : unified) {
-    dir_stem_counts[{ue.bundle.source_dir, stem_collision_key(ue.bundle.display_name)}]++;
-  }
+  // P1-1 (R16): Query the EXACT SAME `index.dir_stem_reservations` map populated by `vx list` ID assignment!
+  auto stem_reservation_count = [&](const fs::path& dir_p, std::string_view stem) -> int {
+    const auto it = index.dir_stem_reservations.find({normalized_dir_key(dir_p), stem_collision_key(stem)});
+    return (it != index.dir_stem_reservations.end()) ? it->second : 0;
+  };
 
   auto build_aliases = [&](const UnifiedModelEntry& ue,
                            std::set<std::string>& exact_aliases,
@@ -3121,7 +3190,7 @@ bool remove_cached_serve_model(std::string_view query,
     const bool in_subdir = !rel_dir.empty();
     const std::string shard1_stem = b.is_ds41_dir ? b.display_name : vx::platform::path_to_utf8(b.model_path.stem());
     const std::string raw_filename = b.is_ds41_dir ? b.display_name : vx::platform::path_to_utf8(b.model_path.filename());
-    const bool stem_unique_in_dir = (dir_stem_counts[{b.source_dir, stem_collision_key(b.display_name)}] == 1);
+    const bool stem_unique_in_dir = b.is_ds41_dir ? true : (stem_reservation_count(sd, b.display_name) <= 1);
 
     auto add = [&](const std::string& a, bool allow_ci) {
       if (a.empty() || a == ue.final_id) return;
@@ -3313,29 +3382,24 @@ bool remove_cached_serve_model(std::string_view query,
                 "' is in an external directory (not cache); vx rm only removes cached models";
       return false;
     }
-    // P0-1 (R15): Check split short-stem collisions UNCONDITIONALLY (NOT gated inside `if (!alias_exact.empty())`!)
-    // so Windows case-different split collisions (`m.fitq` vs `M-00001-of-00002.gguf`) are ALWAYS refused!
-    {
-      std::vector<const UnifiedModelEntry*> all_m = final_exact;
-      for (const auto* ae : alias_exact) {
-        if (ae != final_exact[0]) all_m.push_back(ae);
-      }
-      bool split_short_stem_collision = false;
-#if defined(_WIN32)
-      const auto& split_check_pool = combined_ci;
-#else
-      const auto& split_check_pool = alias_exact;
-#endif
-      for (const auto* ae : split_check_pool) {
-        if (ae != final_exact[0] && ae->bundle.shard_count > 1 &&
-            stem_collision_key(ae->bundle.display_name) == stem_collision_key(q)) {
-          split_short_stem_collision = true;
-          if (std::find(all_m.begin(), all_m.end(), ae) == all_m.end()) all_m.push_back(ae);
-          break;
+    // P1-1 (R16): Query the unified per-directory `index.dir_stem_reservations` table strictly within
+    // `final_exact[0]`'s OWN physical directory (NEVER letting a split model in a DIFFERENT subdir like
+    // `org/M-00001-of-00002.gguf` falsely block deletion of exact root ID `m` for `m.fitq`!).
+    if (!final_exact[0]->bundle.is_ds41_dir && final_exact[0]->bundle.shard_count == 1) {
+      const fs::path exact_sd = strip_trailing_separators(vx::platform::utf8_path(final_exact[0]->bundle.source_dir));
+      const std::string exact_stem = vx::platform::path_to_utf8(final_exact[0]->bundle.model_path.stem());
+      const std::string q_leaf = (q.find('/') != std::string::npos) ? q.substr(q.rfind('/') + 1) : q;
+      const bool exact_is_bare_stem_id = (stem_collision_key(q_leaf) == stem_collision_key(exact_stem));
+      if (exact_is_bare_stem_id && stem_reservation_count(exact_sd, exact_stem) > 1) {
+        std::vector<const UnifiedModelEntry*> same_dir_colliders = final_exact;
+        for (const auto* ce : combined_ci) {
+          if (ce == final_exact[0]) continue;
+          const fs::path ce_sd = strip_trailing_separators(vx::platform::utf8_path(ce->bundle.source_dir));
+          if (normalized_dir_key(ce_sd) == normalized_dir_key(exact_sd)) {
+            same_dir_colliders.push_back(ce);
+          }
         }
-      }
-      if (split_short_stem_collision) {
-        err_out = "ambiguous model ID '" + std::string(query) + "' matches " + format_candidates(all_m) +
+        err_out = "ambiguous model ID '" + std::string(query) + "' matches " + format_candidates(same_dir_colliders) +
                   "; use the exact listed ID or 'hf:org/repo'";
         return false;
       }
@@ -3480,28 +3544,29 @@ bool remove_cached_serve_model(std::string_view query,
         for (const auto& rfp : bev.referenced_files) record_owner(rfp, lbl);
       }
 
-      // P0-3 (R15): Collect SafeTensors index references across EVERY scanned directory containing any
-      // `*.safetensors.index.json` — completely independent of DS41 `config.json` classification!
+      // P0-1 + P0-3 (R16): Inspect EVERY individual `*.safetensors.index.json` file collected across ALL scanned
+      // directories, skipping ONLY indexes that are themselves in `target_files` (NEVER skipping sibling indexes
+      // like `B/model.alt.safetensors.index.json` in the same directory!), AND fail closed whenever any non-owned
+      // index fails parsing or references an unverified/escaping/dangling path!
+      std::unordered_set<std::string> target_file_keys;
+      target_file_keys.reserve(target_files.size());
+      for (const auto& tfp : target_files) target_file_keys.insert(canon_file_key(tfp));
+      std::vector<std::string> unparseable_other_indexes;
+
       for (const auto& si : index.st_indexes) {
-        if (ds41_bundle_dir) {
-          std::error_code eqec;
-          if (si.dir_path == *ds41_bundle_dir ||
-              (fs::equivalent(si.dir_path, *ds41_bundle_dir, eqec) && !eqec)) {
-            continue;
-          }
-        }
+        if (target_file_keys.count(canon_file_key(si.index_path)) > 0) continue;
         std::vector<fs::path> si_refs;
-        bool si_has_idx = false;
-        (void)collect_safetensors_index_referenced_files(si.dir_path, si_refs, &si_has_idx, &si.root_dir, &root);
-        if (si_has_idx) {
-          const std::string lbl = si.label.empty() ? dir_label_for_model_id(si.dir_path) : si.label;
-          for (const auto& rf : si_refs) record_owner(rf, lbl + " (safetensors index)");
+        const bool si_ok =
+            collect_single_safetensors_index_refs(si.index_path, si.dir_path, si_refs, &si.root_dir, &root);
+        const std::string lbl = si.label.empty() ? vx::platform::path_to_utf8(si.index_path.filename()) : si.label;
+        for (const auto& rf : si_refs) record_owner(rf, lbl + " (safetensors index)");
+        if (!si_ok) {
+          unparseable_other_indexes.push_back(lbl);
         }
       }
 
-      // P0-2 (R12): Independently scan ancestor directories (from target's parent up to `root`) for ANY valid
-      // `model.safetensors.index.json` `weight_map` references — even when an ancestor directory is missing
-      // DS41 `config.json` / `manifest.json` / `.vxds`!
+      // P0-2 (R12) + P0-1/P0-3 (R16): Independently scan ancestor directories (from target's parent up to `root`)
+      // per individual `*.safetensors.index.json` file (even without DS41 `config.json`/`manifest.json`/`.vxds`!).
       const fs::path target_base_dir = ds41_bundle_dir
           ? resolve_existing_dir_canonical(*ds41_bundle_dir)
           : resolve_existing_dir_canonical(vx::platform::utf8_path(target->source_dir));
@@ -3514,15 +3579,20 @@ bool remove_cached_serve_model(std::string_view query,
               (anc == root) || (fs::equivalent(anc, root, eqec) && !eqec) ||
               is_strictly_inside_canonical_root(anc, root);
           if (!at_or_inside_root) break;
-          std::vector<fs::path> anc_refs;
-          bool anc_has_idx = false;
-          const bool anc_ok = collect_safetensors_index_referenced_files(anc, anc_refs, &anc_has_idx, &root);
-          if (anc_has_idx) {
+          const auto anc_idx_files = list_safetensors_index_files(anc);
+          if (!anc_idx_files.empty()) {
             const std::string anc_lbl = (anc == root) ? dir_label_for_model_id(root) : relative_dir_label(anc, root);
-            if (!anc_ok) {
+            bool anc_all_ok = true;
+            for (const auto& aidx : anc_idx_files) {
+              if (target_file_keys.count(canon_file_key(aidx)) > 0) continue;
+              std::vector<fs::path> anc_refs;
+              const bool aok = collect_single_safetensors_index_refs(aidx, anc, anc_refs, &root);
+              const std::string fn = vx::platform::path_to_utf8(aidx.filename());
+              for (const auto& rf : anc_refs) record_owner(rf, anc_lbl + " (" + fn + ")");
+              if (!aok) anc_all_ok = false;
+            }
+            if (!anc_all_ok) {
               unparseable_ancestor_idx_dirs.push_back(anc);
-            } else {
-              for (const auto& rf : anc_refs) record_owner(rf, anc_lbl + " (model.safetensors.index.json)");
             }
           }
           if (anc == root || (fs::equivalent(anc, root, eqec) && !eqec)) break;
@@ -3532,9 +3602,10 @@ bool remove_cached_serve_model(std::string_view query,
         }
       }
 
-      // P1-1 (R12): For nested subdirectories strictly below `canon_bundle_dir` containing any target file,
-      // compute the TRUE canonical-file intersection against the nested checkpoint's actual owned & referenced
-      // files (instead of a blanket refusal!), refusing ONLY on an actual shared file or unparseable index!
+      // P1-1 (R12) + P0-2 (R16): For nested subdirectories strictly below `canon_bundle_dir` containing any target
+      // file, audit each non-owned `*.safetensors.index.json` file AND separately track whether the default
+      // `model.safetensors.index.json` exists (`sub_has_default_idx`), guarding `cur/model.safetensors` strictly
+      // with `!sub_has_default_idx` (matching `vxds_format.cpp:1734-1739` 1:1)!
       const fs::path canon_bundle_dir = ds41_bundle_dir ? resolve_existing_dir_canonical(*ds41_bundle_dir) : fs::path();
       std::set<fs::path> audited_nested_dirs;
       std::vector<fs::path> unparseable_nested_dirs;
@@ -3546,17 +3617,23 @@ bool remove_cached_serve_model(std::string_view query,
             if (audited_nested_dirs.insert(cur).second) {
               std::error_code cec;
               const std::string sub_lbl = relative_dir_label(cur, canon_bundle_dir);
-              std::vector<fs::path> nested_idx_refs;
-              bool sub_has_idx = false;
-              const bool sub_idx_ok = collect_safetensors_index_referenced_files(cur, nested_idx_refs, &sub_has_idx, &root);
-              if (sub_has_idx && !sub_idx_ok) {
-                unparseable_nested_dirs.push_back(cur);
-              } else {
+              bool sub_has_default_idx = false;
+              const auto sub_idx_files = list_safetensors_index_files(cur, &sub_has_default_idx);
+              bool sub_all_ok = true;
+              for (const auto& sidx : sub_idx_files) {
+                if (target_file_keys.count(canon_file_key(sidx)) > 0) continue;
+                std::vector<fs::path> nested_idx_refs;
+                const bool sok = collect_single_safetensors_index_refs(sidx, cur, nested_idx_refs, &root);
                 for (const auto& rf : nested_idx_refs) record_owner(rf, sub_lbl);
+                if (!sok) sub_all_ok = false;
               }
-              // P1-1 (R13): Only treat `cur/model.safetensors` as child-owned when NO `model.safetensors.index.json`
-              // is selected in `cur`! Otherwise the index's `weight_map` is the sole source of child shard ownership.
-              if (!sub_has_idx && fs::is_regular_file(cur / "model.safetensors", cec) && !cec) {
+              if (!sub_all_ok) {
+                unparseable_nested_dirs.push_back(cur);
+              }
+              // P0-2 (R16): Only suppress default `cur/model.safetensors` protection when the DEFAULT
+              // `model.safetensors.index.json` exists in `cur` — auxiliary indexes like
+              // `adapter_model.safetensors.index.json` MUST NEVER disable default `model.safetensors` protection!
+              if (!sub_has_default_idx && fs::is_regular_file(cur / "model.safetensors", cec) && !cec) {
                 record_owner(cur / "model.safetensors", sub_lbl);
               }
               if (has_ds41_dir_checkpoint(cur)) {
@@ -3580,6 +3657,12 @@ bool remove_cached_serve_model(std::string_view query,
           return false;
         }
         if (ends_with_ci(vx::platform::path_to_utf8(fp.filename()), ".safetensors")) {
+          if (!unparseable_other_indexes.empty()) {
+            err_out = "refusing to delete '" + target_entry->final_id +
+                      "': cannot verify unparseable or unsafe safetensors index '" +
+                      unparseable_other_indexes.front() + "'";
+            return false;
+          }
           for (const auto& bad_anc : unparseable_ancestor_idx_dirs) {
             if (is_strictly_inside_canonical_root(fp, bad_anc)) {
               err_out = "refusing to delete '" + target_entry->final_id + "': cannot verify unparseable parent index in '" +
@@ -3599,7 +3682,7 @@ bool remove_cached_serve_model(std::string_view query,
       return true;
     };
     if (target->is_ds41_dir) {
-      // P0-1..P0-3 + P1-1 + P1-2: Unified tri-state DS41 evaluation — refuse BEFORE deleting if invalid/incomplete!
+      // P0-1..P0-4 + P1-1 + P1-2: Unified tri-state DS41 evaluation — refuse BEFORE deleting if invalid/incomplete/unproven!
       const Ds41DirEval ds_eval = evaluate_ds41_dir(target->model_path, &root);
       if (ds_eval.security_violation) {
         err_out = "refusing to delete symlink/junction or path outside cache directory";
@@ -3607,6 +3690,10 @@ bool remove_cached_serve_model(std::string_view query,
       }
       if (ds_eval.status == Ds41CheckStatus::Invalid || ds_eval.status == Ds41CheckStatus::DirAmbiguous) {
         err_out = "refusing to delete incomplete or ambiguous DS41 bundle '" + target_entry->final_id + "': " + ds_eval.error;
+        return false;
+      }
+      if (!ds_eval.delete_refused_reason.empty()) {
+        err_out = "refusing to delete DS41 bundle '" + target_entry->final_id + "': " + ds_eval.delete_refused_reason;
         return false;
       }
       if (ds_eval.owned_files.empty()) {
