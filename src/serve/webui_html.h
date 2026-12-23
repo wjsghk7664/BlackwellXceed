@@ -415,6 +415,7 @@ const activeReads = [];  // { seq, draftId, ownerKind: "plain"|"edit"|"orphan"|"
 const failedReadsByDraft = new Map();  // P1-2 (R16): draftId -> [{ seq, name }] preserving pre-submit FileReader failures!
 let readSeq = 0;
 let draftSeq = 0;
+let failSeq = 0;
 let savedPlainBeforeEdit = null;  // { chatId, draftId, text, images } — ONLY non-null while editingState != null
 let draftChatId = "";
 let orphanedDraft = null;  // { id, fromChatId, kind, text, images }
@@ -657,7 +658,7 @@ function recordFailedRead(did, seq, name){
   if (!did) return;
   let arr = failedReadsByDraft.get(did);
   if (!arr){ arr = []; failedReadsByDraft.set(did, arr); }
-  arr.push({ seq, name: name || "image" });
+  arr.push({ failId: ++failSeq, seq, name: name || "image" });
 }
 function hasFailedReadForDraft(did, maxSeq = Infinity){
   const arr = did ? failedReadsByDraft.get(did) : null;
@@ -666,13 +667,28 @@ function hasFailedReadForDraft(did, maxSeq = Infinity){
 function clearFailedReadsForDraft(did){
   if (did) failedReadsByDraft.delete(did);
 }
-// P2 (R17): When a user explicitly re-attaches a previously failed filename and it reads cleanly,
-// clear only earlier failures of that same filename so valid re-attach doesn't trigger a spurious block!
-function clearFailedReadByName(did, name, okSeq){
-  if (!did || !name) return false;
+// P0-1 (R18): Claim at most ONE ALREADY-existing failed read of the same filename at the moment a NEW
+// FileReader starts (excluding any failure already claimed by another in-flight read). Concurrent reads
+// started in the same batch (`[image.png, image.png]`) have `replacesFailId = 0` and can NEVER clear a
+// sibling read that fails after they started!
+function claimFailedReadForRetry(did, name){
+  if (!did || !name) return 0;
+  const arr = failedReadsByDraft.get(did);
+  if (!arr || !arr.length) return 0;
+  const claimed = new Set();
+  for (const r of activeReads){
+    if (!r.cancelled && r.draftId === did && r.replacesFailId) claimed.add(r.replacesFailId);
+  }
+  for (const item of arr){
+    if (item.name === name && !claimed.has(item.failId)) return item.failId;
+  }
+  return 0;
+}
+function clearFailedReadById(did, failId){
+  if (!did || !failId) return false;
   const arr = failedReadsByDraft.get(did);
   if (!arr || !arr.length) return false;
-  const rest = arr.filter(x => !(x.name === name && x.seq < okSeq));
+  const rest = arr.filter(x => x.failId !== failId);
   if (rest.length === arr.length) return false;
   if (rest.length) failedReadsByDraft.set(did, rest);
   else failedReadsByDraft.delete(did);
@@ -1562,13 +1578,16 @@ function addImageFiles(files){
     if (!f || !f.type.startsWith("image/")) continue;
     let resolveDone;
     const donePromise = new Promise(res => { resolveDone = res; });
+    const fileName = f.name || "image";
+    const replacesFailId = claimFailedReadForRetry(ownerDraftId, fileName);
     const rec = {
       seq: ++readSeq,
       draftId: ownerDraftId,
       ownerKind,
       chatId: ownerChatId,
       editMsgId: ownerEditMsgId,
-      fileName: f.name || "image",
+      fileName,
+      replacesFailId,
       cancelled: false,
       failed: false,
       _settled: false,
@@ -1621,7 +1640,7 @@ function addImageFiles(files){
         rec.finish(false);
         return;
       }
-      if (clearFailedReadByName(rec.draftId, rec.fileName, rec.seq) &&
+      if (rec.replacesFailId && clearFailedReadById(rec.draftId, rec.replacesFailId) &&
           !hasFailedReadForDraft(rec.draftId) && !orphanedDraft){
         const curDid = editingState ? editingState.draftId : getPlainDraftId(activeChatId);
         if (rec.draftId === curDid){
@@ -2114,7 +2133,6 @@ async function ensureModelLoaded(modelId){
   const submittedPlainDraftId = edSnap ? "" : getPlainDraftId(cId);
   const submittedDraftId = edSnap ? (edSnap.draftId || nextDraftId()) : (submittedPlainDraftId || nextDraftId());
   const submitReadSeq = readSeq;
-  const hadPreSubmitReadFailure = hasFailedReadForDraft(submittedDraftId, submitReadSeq);
 
   // P0-5 + P1-6 (R12) + P1-4 + P1-5 (R13) + P1-2 + P1-3 (R15): Atomically detach the submitted payload AND
   // pre-edit plain draft from the live composer BEFORE awaiting reads or Web Lock, parking both snapshots in
@@ -2173,14 +2191,14 @@ async function ensureModelLoaded(modelId){
     if (edSnap && edSnap.chatId !== cId){
       abortReason = "edit_conflict";
     } else {
-      // P1-2 (R15 + R16): Wait for all in-flight reads of THIS submitted draft before acquiring the store lock
-      // AND honor ANY pre-submit read failure (`failedReadsByDraft`) recorded BEFORE Enter (unless target chat
-      // is already remotely deleted, in which case abort via `chat_deleted` and re-home valid reads/draft)!
+      // P1-2 (R15 + R16) + P0-1/P2 (R18): Wait for all in-flight reads of THIS submitted draft BEFORE checking
+      // `hasFailedReadForDraft(submittedDraftId, submitReadSeq)`, so an in-flight replacement read that finishes
+      // cleanly clears its claimed `replacesFailId` first while any unresolved or newly failed read blocks send!
       if (pendingSubmitReads.length && !isChatDeleted(cId)){
         await Promise.all(pendingSubmitReads.map(r => r.done));
       }
       if (!isChatDeleted(cId) &&
-          (hadPreSubmitReadFailure || hasFailedReadForDraft(submittedDraftId, submitReadSeq) ||
+          (hasFailedReadForDraft(submittedDraftId, submitReadSeq) ||
            pendingSubmitReads.some(r => r.failed) || (!text && !parkedSubmit.images.length))){
         abortReason = "image_read_failed";
       }

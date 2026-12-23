@@ -475,10 +475,7 @@ struct JsonCur {
 };
 
 bool is_ds41_model_type_str(const std::string& raw) {
-  const std::string lo = to_lower_ascii(raw);
-  return lo == "deepseek_v4" || lo == "deepseek_v41" || lo == "deepseek_v4_1" ||
-         lo == "deepseek-v4" || lo == "deepseek-v4.1" || lo == "deepseek_v4.1" ||
-         lo == "deepseek_v41_flash" || lo == "ds41";
+  return sidecar::is_verified_ds41_model_type(raw, /*allow_vxds_format=*/false);
 }
 
 // P1-3 (R12): Returns true ONLY when `dir/config.json` exists, parses as a JSON object, has NO DS41 markers,

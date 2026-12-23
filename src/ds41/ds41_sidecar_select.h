@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace vx::ds41::sidecar {
@@ -397,25 +398,44 @@ inline IndependentAuxResolution resolve_aux_roles_independent(
   return res;
 }
 
-// P1-1 (R17): Shared structural DS41 manifest/model_type recognition used identically by BOTH
-// `src/serve/bundle_discovery.cpp` (discovery & safe deletion) AND `src/ds41/vxds_format.cpp`
-// (`is_deepseek_v41_model_path()` / serving `load_model()`), active in BOTH `CX_ENABLE_DS41=ON` and `OFF`!
-inline bool is_verified_ds41_model_type(const std::string& lower_val) {
-  return lower_val == "deepseek_v4" || lower_val == "deepseek_v41" ||
-         lower_val == "deepseek_v4_1" || starts_with(lower_val, "deepseek_v4") ||
-         lower_val == "vxds";
+// P1-1 (R17) + P0-3/P0-4 (R18): Single canonical DS41 model_type & complete-JSON manifest validator shared
+// identically by `bundle_discovery.cpp` (manifest + config + discovery + deletion) AND `vxds_format.cpp`
+// (`is_deepseek_v41_model_path()` + `dir_has_explicit_non_ds41_config_json()`), active in BOTH ON & OFF builds!
+inline bool is_verified_ds41_model_type(std::string_view raw, bool allow_vxds_format = false) {
+  const std::string lo = to_lower_ascii(std::string(raw));
+  if (lo == "deepseek_v4" || lo == "deepseek_v41" || lo == "deepseek_v4_1" ||
+      lo == "deepseek-v4" || lo == "deepseek-v4.1" || lo == "deepseek_v4.1" ||
+      lo == "deepseek-v41" || lo == "deepseek-v4_1" ||
+      lo == "deepseekv4" || lo == "deepseekv41" ||
+      lo == "deepseek_v41_flash" || lo == "ds41" ||
+      starts_with(lo, "deepseek_v4") || starts_with(lo, "deepseek-v4")) {
+    return true;
+  }
+  return allow_vxds_format && lo == "vxds";
 }
 
-inline bool is_verified_ds41_manifest_file(const std::filesystem::path& jp) {
+enum class ManifestCheckStatus {
+  NotDs41,
+  ValidDs41,
+  CorruptDs41,
+};
+
+// Validates the ENTIRE JSON document cleanly to closing `}` and trailing whitespace-only EOF (NEVER returning
+// ValidDs41 early on a truncated manifest like `{"model_type":"deepseek_v41","core":"missing.gguf",`!).
+inline ManifestCheckStatus inspect_ds41_manifest_file(const std::filesystem::path& jp) {
   std::error_code ec;
-  if (!std::filesystem::is_regular_file(jp, ec) || ec) return false;
+  if (!std::filesystem::is_regular_file(jp, ec) || ec) return ManifestCheckStatus::NotDs41;
+  const bool is_explicit_ds41_fname = (to_lower_ascii(jp.filename().string()) == "ds41_manifest.json");
   std::ifstream in(jp, std::ios::binary);
-  if (!in) return false;
+  if (!in) return is_explicit_ds41_fname ? ManifestCheckStatus::CorruptDs41 : ManifestCheckStatus::NotDs41;
   constexpr size_t kMaxBytes = 256 * 1024;
-  std::string raw(kMaxBytes, '\0');
-  in.read(raw.data(), static_cast<std::streamsize>(kMaxBytes));
-  raw.resize(static_cast<size_t>(in.gcount()));
-  if (raw.empty()) return false;
+  std::string raw(kMaxBytes + 1, '\0');
+  in.read(raw.data(), static_cast<std::streamsize>(kMaxBytes + 1));
+  const size_t n_read = static_cast<size_t>(in.gcount());
+  if (n_read == 0 || n_read > kMaxBytes) {
+    return is_explicit_ds41_fname ? ManifestCheckStatus::CorruptDs41 : ManifestCheckStatus::NotDs41;
+  }
+  raw.resize(n_read);
   size_t pos = 0;
   if (raw.size() >= 3 &&
       static_cast<unsigned char>(raw[0]) == 0xEF &&
@@ -427,14 +447,19 @@ inline bool is_verified_ds41_manifest_file(const std::filesystem::path& jp) {
   auto skip_ws = [&]() {
     while (pos < n && (raw[pos] == ' ' || raw[pos] == '\t' || raw[pos] == '\r' || raw[pos] == '\n')) ++pos;
   };
+  auto is_hex = [](char ch) {
+    return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+  };
   auto parse_str = [&](std::string& out) -> bool {
     skip_ws();
     if (pos >= n || raw[pos] != '"') return false;
     ++pos;
     out.clear();
     while (pos < n) {
+      const unsigned char uc = static_cast<unsigned char>(raw[pos]);
       const char c = raw[pos++];
       if (c == '"') return true;
+      if (uc < 0x20) return false;
       if (c == '\\') {
         if (pos >= n) return false;
         const char e = raw[pos++];
@@ -447,6 +472,9 @@ inline bool is_verified_ds41_manifest_file(const std::filesystem::path& jp) {
           case 't': out.push_back('\t'); break;
           case 'u':
             if (pos + 4 > n) return false;
+            for (size_t k = 0; k < 4; ++k) {
+              if (!is_hex(raw[pos + k])) return false;
+            }
             pos += 4;
             out.push_back('?');
             break;
@@ -457,6 +485,29 @@ inline bool is_verified_ds41_manifest_file(const std::filesystem::path& jp) {
       }
     }
     return false;
+  };
+  auto skip_number = [&]() -> bool {
+    if (pos < n && raw[pos] == '-') ++pos;
+    if (pos >= n) return false;
+    if (raw[pos] == '0') {
+      ++pos;
+    } else if (raw[pos] >= '1' && raw[pos] <= '9') {
+      while (pos < n && raw[pos] >= '0' && raw[pos] <= '9') ++pos;
+    } else {
+      return false;
+    }
+    if (pos < n && raw[pos] == '.') {
+      ++pos;
+      if (pos >= n || raw[pos] < '0' || raw[pos] > '9') return false;
+      while (pos < n && raw[pos] >= '0' && raw[pos] <= '9') ++pos;
+    }
+    if (pos < n && (raw[pos] == 'e' || raw[pos] == 'E')) {
+      ++pos;
+      if (pos < n && (raw[pos] == '+' || raw[pos] == '-')) ++pos;
+      if (pos >= n || raw[pos] < '0' || raw[pos] > '9') return false;
+      while (pos < n && raw[pos] >= '0' && raw[pos] <= '9') ++pos;
+    }
+    return true;
   };
   auto skip_val = [&](auto&& self, int depth) -> bool {
     if (depth > 32) return false;
@@ -498,44 +549,66 @@ inline bool is_verified_ds41_manifest_file(const std::filesystem::path& jp) {
       }
       return false;
     }
-    while (pos < n && raw[pos] != ',' && raw[pos] != '}' && raw[pos] != ']' &&
-           raw[pos] != ' ' && raw[pos] != '\t' && raw[pos] != '\r' && raw[pos] != '\n') {
-      ++pos;
-    }
-    return true;
+    if (c == 't' && pos + 4 <= n && raw.compare(pos, 4, "true") == 0) { pos += 4; return true; }
+    if (c == 'f' && pos + 5 <= n && raw.compare(pos, 5, "false") == 0) { pos += 5; return true; }
+    if (c == 'n' && pos + 4 <= n && raw.compare(pos, 4, "null") == 0) { pos += 4; return true; }
+    return skip_number();
+  };
+
+  bool saw_ds41_type = false;
+  auto fail_status = [&]() {
+    return (saw_ds41_type || is_explicit_ds41_fname) ? ManifestCheckStatus::CorruptDs41 : ManifestCheckStatus::NotDs41;
   };
 
   skip_ws();
-  if (pos >= n || raw[pos] != '{') return false;
+  if (pos >= n || raw[pos] != '{') return fail_status();
   ++pos;
   skip_ws();
-  if (pos < n && raw[pos] == '}') return false;
+  if (pos < n && raw[pos] == '}') {
+    ++pos;
+    skip_ws();
+    return (pos == n) ? ManifestCheckStatus::NotDs41 : fail_status();
+  }
   while (pos < n) {
     std::string key;
-    if (!parse_str(key)) return false;
+    if (!parse_str(key)) return fail_status();
     skip_ws();
-    if (pos >= n || raw[pos] != ':') return false;
+    if (pos >= n || raw[pos] != ':') return fail_status();
     ++pos;
     skip_ws();
     const bool is_type_key = (key == "model_type" || key == "architecture" || key == "arch" || key == "format");
     if (is_type_key && pos < n && raw[pos] == '"') {
       std::string val;
-      if (!parse_str(val)) return false;
-      if (is_verified_ds41_model_type(to_lower_ascii(val))) return true;
+      if (!parse_str(val)) return fail_status();
+      if (is_verified_ds41_model_type(val, /*allow_vxds_format=*/true)) saw_ds41_type = true;
     } else {
-      if (!skip_val(skip_val, 0)) return false;
+      if (!skip_val(skip_val, 0)) return fail_status();
     }
     skip_ws();
     if (pos < n && raw[pos] == ',') { ++pos; continue; }
-    if (pos < n && raw[pos] == '}') return false;
-    return false;
+    if (pos < n && raw[pos] == '}') {
+      ++pos;
+      skip_ws();
+      if (pos != n) return fail_status();
+      return saw_ds41_type ? ManifestCheckStatus::ValidDs41 : ManifestCheckStatus::NotDs41;
+    }
+    return fail_status();
   }
-  return false;
+  return fail_status();
+}
+
+inline bool is_verified_ds41_manifest_file(const std::filesystem::path& jp) {
+  return inspect_ds41_manifest_file(jp) == ManifestCheckStatus::ValidDs41;
 }
 
 inline bool dir_has_verified_ds41_manifest(const std::filesystem::path& dir) {
   return is_verified_ds41_manifest_file(dir / "ds41_manifest.json") ||
          is_verified_ds41_manifest_file(dir / "manifest.json");
+}
+
+inline bool dir_has_corrupt_ds41_manifest(const std::filesystem::path& dir) {
+  return inspect_ds41_manifest_file(dir / "ds41_manifest.json") == ManifestCheckStatus::CorruptDs41 ||
+         inspect_ds41_manifest_file(dir / "manifest.json") == ManifestCheckStatus::CorruptDs41;
 }
 
 }  // namespace vx::ds41::sidecar

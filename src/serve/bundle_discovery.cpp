@@ -1058,13 +1058,10 @@ bool is_hf_dflash_dir(const fs::path& dir) {
   return false;
 }
 
-// P0-1: Structural JSON verification for DS41 `config.json` ownership — NEVER uses raw substring matching
-// (protects DeepSeek-V3 `config.json` and Qwen `config.json` with `_name_or_path` containing "ds41").
+// P0-1 + P0-3 (R18): Delegate DS41 model_type verification to the single canonical predicate shared with
+// `ds41_sidecar_select.h` & `vxds_format.cpp` (preserving ALL legacy aliases: `ds41`, `deepseek-v4`, `deepseek-v4.1`!).
 bool is_verified_ds41_model_type(std::string_view raw) {
-  const std::string lo = to_lower_ascii(raw);
-  return lo == "deepseek_v4" || lo == "deepseek_v41" || lo == "deepseek_v4_1" ||
-         lo == "deepseek-v4" || lo == "deepseek-v4.1" || lo == "deepseek_v4.1" ||
-         lo == "deepseek_v41_flash" || lo == "ds41";
+  return vx::ds41::sidecar::is_verified_ds41_model_type(raw, /*allow_vxds_format=*/false);
 }
 
 bool dir_has_verified_ds41_config_json(const fs::path& dir) {
@@ -1291,10 +1288,6 @@ std::vector<fs::path> list_safetensors_index_files(const fs::path& dir, bool* ha
 
 // P0-1 (R6) + P1-1 (R17): Delegate structural manifest validation to the single shared helper in
 // `src/ds41/ds41_sidecar_select.h` used identically by `vxds_format.cpp::is_deepseek_v41_model_path()`!
-bool is_verified_ds41_manifest_file(const fs::path& jp) {
-  return vx::ds41::sidecar::is_verified_ds41_manifest_file(jp);
-}
-
 bool dir_has_ds41_manifest_json(const fs::path& dir) {
   return vx::ds41::sidecar::dir_has_verified_ds41_manifest(dir);
 }
@@ -1313,7 +1306,7 @@ bool is_ds41_core_gguf_file(const fs::path& p) {
 bool has_ds41_dir_checkpoint(const fs::path& dir) {
   std::error_code ec;
   if (!fs::is_directory(dir, ec)) return false;
-  if (dir_has_ds41_manifest_json(dir)) return true;
+  if (dir_has_ds41_manifest_json(dir) || vx::ds41::sidecar::dir_has_corrupt_ds41_manifest(dir)) return true;
   const bool ds_cfg = dir_has_verified_ds41_config_json(dir);
   if (ds_cfg && (fs::is_regular_file(dir / "model.safetensors.index.json", ec) ||
                  fs::is_regular_file(dir / "model.safetensors", ec))) {
@@ -1462,11 +1455,11 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir,
     }
   };
 
-  // P0-2: Only extract filenames from explicit DS41 manifest file-reference fields (NEVER arbitrary strings
-  // like `notes`, `description`, `comment`, or `model_type`!).
-  auto extract_ds41_manifest_file_refs = [&](const fs::path& jp) {
+  // P0-2 + P0-4 (R18): Only extract filenames from explicit DS41 manifest file-reference fields AND return
+  // `false` if JSON parsing fails (NEVER silently ignoring truncated/corrupt DS41 manifests!).
+  auto extract_ds41_manifest_file_refs = [&](const fs::path& jp) -> bool {
     const std::string raw = read_small_text_prefix(jp, 4 * 1024 * 1024);
-    if (raw.empty()) return;
+    if (raw.empty()) return false;
     static const std::set<std::string> kFileRefKeys = {
         "file", "files", "filename", "filenames", "path", "paths",
         "shard", "shards", "core", "core_path", "core_paths", "core_shards",
@@ -1477,6 +1470,7 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir,
         "tokenizer", "tokenizer_path", "tokenizer_file"};
     try {
       const auto j = nlohmann::json::parse(raw);
+      if (!j.is_object()) return false;
       auto walk = [&](const nlohmann::json& node, bool in_file_ref, auto&& self) -> void {
         if (node.is_string()) {
           if (in_file_ref) mark_if_present(node.get<std::string>(), /*track_manifest_ref=*/true);
@@ -1500,9 +1494,22 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir,
         }
       };
       walk(j, false, walk);
+      return true;
     } catch (const std::exception&) {
+      return false;
     }
   };
+
+  // P0-4 (R18): Truncated or malformed DS41 manifest JSON MUST immediately mark the directory `Invalid`
+  // (blocking deletion of any co-located files and reserving the directory stem!).
+  const auto st_ds41_man = vx::ds41::sidecar::inspect_ds41_manifest_file(dir / "ds41_manifest.json");
+  const auto st_man = vx::ds41::sidecar::inspect_ds41_manifest_file(dir / "manifest.json");
+  if (st_ds41_man == vx::ds41::sidecar::ManifestCheckStatus::CorruptDs41 ||
+      st_man == vx::ds41::sidecar::ManifestCheckStatus::CorruptDs41) {
+    ev.status = Ds41CheckStatus::Invalid;
+    ev.error = "DS41 manifest JSON in '" + vx::platform::path_to_utf8(dir) + "' is truncated or malformed";
+    return ev;
+  }
 
   const bool has_ds_cfg = dir_has_verified_ds41_config_json(dir);
   const bool has_foreign_cfg = dir_has_explicit_non_ds41_config_json(dir);
@@ -1511,15 +1518,23 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir,
   const bool has_default_st_single = fs::is_regular_file(dir / "model.safetensors", ec);
   const bool has_raw_st = has_default_st_idx || has_default_st_single;
   const bool has_any_manifest = fs::is_regular_file(dir / "manifest.json", ec);
-  const bool has_verified_ds41_manifest = is_verified_ds41_manifest_file(dir / "ds41_manifest.json");
-  const bool has_verified_manifest = is_verified_ds41_manifest_file(dir / "manifest.json");
+  const bool has_verified_ds41_manifest = (st_ds41_man == vx::ds41::sidecar::ManifestCheckStatus::ValidDs41);
+  const bool has_verified_manifest = (st_man == vx::ds41::sidecar::ManifestCheckStatus::ValidDs41);
   if (has_verified_ds41_manifest) {
     owned.insert("ds41_manifest.json");
-    extract_ds41_manifest_file_refs(dir / "ds41_manifest.json");
+    if (!extract_ds41_manifest_file_refs(dir / "ds41_manifest.json")) {
+      ev.status = Ds41CheckStatus::Invalid;
+      ev.error = "failed to parse ds41_manifest.json in '" + vx::platform::path_to_utf8(dir) + "'";
+      return ev;
+    }
   }
   if (has_verified_manifest) {
     owned.insert("manifest.json");
-    extract_ds41_manifest_file_refs(dir / "manifest.json");
+    if (!extract_ds41_manifest_file_refs(dir / "manifest.json")) {
+      ev.status = Ds41CheckStatus::Invalid;
+      ev.error = "failed to parse manifest.json in '" + vx::platform::path_to_utf8(dir) + "'";
+      return ev;
+    }
   }
   std::set<std::pair<std::string, int>> manifest_split_keys;
   std::set<std::string> manifest_direct_refs_lower;
@@ -2462,17 +2477,23 @@ std::string normalized_dir_key(const fs::path& p) {
   return stem_collision_key(s);
 }
 
-// Unified Per-Directory Normalized Stem Reservation Table (R16 P1-1):
-// Keyed by `(normalized_dir_key(dir), stem_collision_key(stem))` -> reservation count across ALL 4 sources:
-//   1) Valid single-file models (`m.fitq`, `M.gguf`)
-//   2) Valid split GGUF groups (base split stem, e.g. `M` for `M-00001-of-00002.gguf`)
-//   3) Blocked single entries (in BOTH `dir_path` AND `manifest_dir_path`)
-//   4) Blocked split entries' base stems (in BOTH `dir_path` AND `manifest_dir_path`)
-// Computed ONCE in `scan_serve_models_dir_impl` and shared by BOTH `vx list` ID assignment AND `vx rm`!
-using DirStemReservationMap = std::map<std::pair<std::string, std::string>, int>;
+// Unified Deduplicated Per-Directory Normalized Stem Reservation Table (R16 P1-1 + R18 P1-1/P1-2):
+// Key: `(normalized_dir_key(parent_dir), stem_collision_key(stem))`
+// Value: set of unique canonical entity keys reserving that `(parent_dir, stem)` across ALL 6 sources:
+//   1) Valid single-file models (`file:<canon_path>`)
+//   2) Valid split GGUF groups (`split:<canon_shard1_path>`)
+//   3) Valid DS41 directories (`ds41:<norm_dir>` registered in `parent_dir`)
+//   4) Blocked single entries (`blocked_file:<norm_dir>/<filename>` in BOTH `dir_path` AND `manifest_dir_path`)
+//   5) Blocked split entries (`blocked_split:<norm_dir>/<primary_stem>` in BOTH `dir_path` AND `manifest_dir_path`)
+//   6) Blocked DS41 directories (`blocked_ds41:<norm_dir>` registered in `parent_dir`)
+// Deduplicating by canonical physical entity key prevents overlapping roots (`--cache-dir cache --models-dir cache/org`)
+// from double-counting the same model, AND running Phase 1 (collect ALL dirs + reservations) strictly BEFORE Phase 2
+// (assign listing IDs) ensures `vx list` IDs and `vx rm` collision resolution share the EXACT SAME reservation set!
+using DirStemReservationMap = std::map<std::pair<std::string, std::string>, std::unordered_set<std::string>>;
 
-// Single-pass directory walker collecting runnable bundles, rejected/blocked entries, per-file SafeTensors
-// indexes, AND the shared per-directory stem reservation table in ONE traversal!
+// Two-phase directory walker: Phase 1 collects runnable entries, blocked entries, per-file SafeTensors
+// indexes, AND complete deduplicated per-directory stem reservations (including child DS41 dirs!);
+// Phase 2 assigns deterministic listing IDs using the finalized reservation map!
 std::vector<DiscoveredServeBundle> scan_serve_models_dir_impl(
     const std::filesystem::path& dir,
     bool no_drafter,
@@ -2485,21 +2506,72 @@ std::vector<DiscoveredServeBundle> scan_serve_models_dir_impl(
   const fs::path root = resolve_existing_dir_canonical(dir);
   if (root.empty()) return out;
 
-  std::set<std::string> seen_paths;
-  std::set<std::string> used_ids;
-  // P0-2 (R13/R15) + P1-1 (R15/R16): Deferred subpath blocked entries emitted by a parent manifest (e.g.
-  // `ds/manifest.json` referencing missing OR corrupt `weights/core.gguf` or `weights/core-00001-of-00002.gguf`)
-  // so BOTH `collect_dir(ds)` AND `collect_dir(ds/weights)` share the EXACT same stem reservation table!
-  std::unordered_map<std::string, std::vector<BlockedServeEntry>> deferred_dir_blocked;
+  auto canon_entity_path = [](const fs::path& p) -> std::string {
+    std::error_code cec;
+    fs::path cp = fs::canonical(p, cec);
+    if (cec) cp = fs::weakly_canonical(p, cec);
+    return stem_collision_key(vx::platform::path_to_utf8(strip_trailing_separators(cec ? p : cp)));
+  };
 
-  auto collect_dir = [&](const fs::path& raw_d, bool is_root_dir) {
-    const fs::path d = strip_trailing_separators(raw_d);
-    if (!is_root_dir && !is_strictly_inside_canonical_root(d, root)) return;
-    // P0-1 + P0-3 (R16): Record EVERY individual `*.safetensors.index.json` file in `d` (NEVER stopping
-    // after the first file!) independent of whether `config.json` exists or DS41 classification succeeded!
+  // Build deterministic directory traversal list: Level 0 (`root`), Level 1, Level 2 (never traversing links/dot-dirs).
+  auto is_hidden_internal_dir = [](const fs::path& p) {
+    const std::string fn = vx::platform::path_to_utf8(p.filename());
+    return !fn.empty() && fn[0] == '.';
+  };
+  struct DirToScan {
+    fs::path path;
+    bool is_root = false;
+  };
+  std::vector<DirToScan> dirs_to_scan;
+  dirs_to_scan.push_back(DirToScan{strip_trailing_separators(root), true});
+  std::vector<fs::path> level1;
+  for (const auto& e : fs::directory_iterator(root, ec)) {
+    const fs::path ep = root / e.path().filename();
+    if (is_hidden_internal_dir(ep) || is_symlink_or_reparse_point(ep)) continue;
+    if (e.is_directory(ec)) level1.push_back(ep);
+  }
+  std::sort(level1.begin(), level1.end());
+  for (const auto& sub : level1) {
+    if (is_hf_dflash_dir(sub)) continue;
+    dirs_to_scan.push_back(DirToScan{strip_trailing_separators(sub), false});
+    std::vector<fs::path> level2;
+    for (const auto& e2 : fs::directory_iterator(sub, ec)) {
+      const fs::path ep2 = sub / e2.path().filename();
+      if (is_hidden_internal_dir(ep2) || is_symlink_or_reparse_point(ep2)) continue;
+      if (e2.is_directory(ec)) level2.push_back(ep2);
+    }
+    std::sort(level2.begin(), level2.end());
+    for (const auto& sub2 : level2) {
+      if (is_hf_dflash_dir(sub2)) continue;
+      dirs_to_scan.push_back(DirToScan{strip_trailing_separators(sub2), false});
+    }
+  }
+
+  // Phase 1: Scan all directories and populate the complete deduplicated reservation map BEFORE assigning IDs!
+  struct DirScanResult {
+    fs::path d;
+    bool is_root_dir = false;
+    std::string dkey;
+    std::vector<ScannedServeEntry> entries;
+  };
+  std::vector<DirScanResult> scan_results;
+  scan_results.reserve(dirs_to_scan.size());
+  DirStemReservationMap local_reservations;
+  auto add_reservation = [&](const std::string& target_dkey, std::string_view stem, const std::string& entity_key) {
+    if (target_dkey.empty() || stem.empty() || entity_key.empty()) return;
+    const std::string skey = stem_collision_key(stem);
+    local_reservations[{target_dkey, skey}].insert(entity_key);
+    if (reservations_out != nullptr) {
+      (*reservations_out)[{target_dkey, skey}].insert(entity_key);
+    }
+  };
+
+  for (const auto& item : dirs_to_scan) {
+    const fs::path& d = item.path;
+    if (!item.is_root && !is_strictly_inside_canonical_root(d, root)) continue;
     if (st_indexes_out != nullptr) {
       const auto idx_files = list_safetensors_index_files(d);
-      const std::string dir_lbl = is_root_dir ? dir_label_for_model_id(root) : relative_dir_label(d, root);
+      const std::string dir_lbl = item.is_root ? dir_label_for_model_id(root) : relative_dir_label(d, root);
       for (const auto& idx_p : idx_files) {
         const std::string fn = vx::platform::path_to_utf8(idx_p.filename());
         const std::string lbl = dir_lbl.empty() ? fn : (dir_lbl + "/" + fn);
@@ -2507,66 +2579,50 @@ std::vector<DiscoveredServeBundle> scan_serve_models_dir_impl(
       }
     }
     std::vector<BlockedServeEntry> dir_blocked;
-    const auto entries = scan_runnable_entries_in_dir(d, &root, &dir_blocked);
+    auto entries = scan_runnable_entries_in_dir(d, &root, &dir_blocked);
     const std::string dkey = normalized_dir_key(d);
-    for (const auto& be : dir_blocked) {
-      if (!be.dir_path.empty() && normalized_dir_key(be.dir_path) != dkey) {
-        deferred_dir_blocked[normalized_dir_key(be.dir_path)].push_back(be);
-      }
-    }
     if (blocked_out && !dir_blocked.empty()) {
       blocked_out->insert(blocked_out->end(), dir_blocked.begin(), dir_blocked.end());
     }
 
-    // Unified Per-Directory Normalized Stem Reservation Table (R15 P0-1/P0-2/P1-1 + R16 P1-1):
-    // Populated uniformly from ALL four sources in `d` AND exported via `reservations_out` so `vx list` ID
-    // assignment AND `vx rm` collision resolution query the EXACT SAME per-directory reservation counts!
-    std::unordered_map<std::string, int> reserved_stem_counts;
     for (const auto& e : entries) {
       if (!e.is_split && !e.is_ds41_dir) {
-        reserved_stem_counts[stem_collision_key(vx::platform::path_to_utf8(e.path.stem()))]++;
+        add_reservation(dkey, vx::platform::path_to_utf8(e.path.stem()), "file:" + canon_entity_path(e.path));
       } else if (e.is_split && !e.base_name.empty()) {
-        reserved_stem_counts[stem_collision_key(e.base_name)]++;
+        add_reservation(dkey, e.base_name, "split:" + canon_entity_path(e.path));
+      } else if (e.is_ds41_dir && !e.base_name.empty() && !item.is_root && d.has_parent_path()) {
+        add_reservation(normalized_dir_key(d.parent_path()), e.base_name, "ds41:" + dkey);
       }
     }
     for (const auto& be : dir_blocked) {
-      if ((be.is_single || be.is_split) && !be.display_name.empty() &&
-          (normalized_dir_key(be.dir_path) == dkey ||
-           (!be.manifest_dir_path.empty() && normalized_dir_key(be.manifest_dir_path) == dkey))) {
-        reserved_stem_counts[stem_collision_key(be.display_name)]++;
+      if ((be.is_single || be.is_split) && !be.display_name.empty()) {
+        const std::string be_dkey = normalized_dir_key(be.dir_path);
+        const std::string ek = be.is_split
+            ? ("blocked_split:" + be_dkey + "/" + stem_collision_key(be.primary_stem.empty() ? be.display_name : be.primary_stem))
+            : ("blocked_file:" + be_dkey + "/" + stem_collision_key(be.raw_filename.empty() ? be.display_name : be.raw_filename));
+        add_reservation(be_dkey, be.display_name, ek);
+        if (!be.manifest_dir_path.empty()) {
+          add_reservation(normalized_dir_key(be.manifest_dir_path), be.display_name, ek);
+        }
+      } else if (be.is_ds41_dir && !be.display_name.empty() && !item.is_root && be.dir_path.has_parent_path()) {
+        const std::string be_dkey = normalized_dir_key(be.dir_path);
+        add_reservation(normalized_dir_key(be.dir_path.parent_path()), be.display_name, "blocked_ds41:" + be_dkey);
       }
     }
-    if (auto it = deferred_dir_blocked.find(dkey); it != deferred_dir_blocked.end()) {
-      for (const auto& be : it->second) {
-        if ((be.is_single || be.is_split) && !be.display_name.empty()) {
-          reserved_stem_counts[stem_collision_key(be.display_name)]++;
-        }
-      }
+    if (!entries.empty()) {
+      scan_results.push_back(DirScanResult{d, item.is_root, dkey, std::move(entries)});
     }
-    if (reservations_out != nullptr) {
-      for (const auto& [skey, cnt] : reserved_stem_counts) {
-        (*reservations_out)[{dkey, skey}] += cnt;
-      }
-      // P0-2 (R17): Also register DS41 directory basenames (`is_ds41_dir`) inside their ACTUAL parent
-      // directory's stem reservation table so `cache/ds/core.vxds` + `cache/ds-00001-of-00002.gguf` collide
-      // cleanly on `vx rm ds` while cross-directory `19e` (`m.fitq` + `org/M-00001-of-00002.gguf`) stays disjoint!
-      if (!is_root_dir && d.has_parent_path()) {
-        const std::string parent_dkey = normalized_dir_key(d.parent_path());
-        for (const auto& e : entries) {
-          if (e.is_ds41_dir && !e.base_name.empty()) {
-            (*reservations_out)[{parent_dkey, stem_collision_key(e.base_name)}] += 1;
-          }
-        }
-        for (const auto& be : dir_blocked) {
-          if (be.is_ds41_dir && !be.display_name.empty() && normalized_dir_key(be.dir_path) == dkey) {
-            (*reservations_out)[{parent_dkey, stem_collision_key(be.display_name)}] += 1;
-          }
-        }
-      }
-    }
-    if (entries.empty()) return;
+  }
+
+  // Phase 2: Assign deterministic listing IDs using the COMPLETE reservation map (so `cache/m.fitq` +
+  // `cache/m/core.vxds` already sees reservation count == 2 and disambiguates `m.fitq` cleanly!).
+  std::set<std::string> seen_paths;
+  std::set<std::string> used_ids;
+  for (const auto& sr : scan_results) {
+    const fs::path& d = sr.d;
+    const bool is_root_dir = sr.is_root_dir;
     const std::string rel_dir = is_root_dir ? std::string() : relative_dir_label(d, root);
-    for (const auto& e : entries) {
+    for (const auto& e : sr.entries) {
       const fs::path canon = fs::weakly_canonical(e.path, ec);
       const std::string pkey = vx::platform::path_to_utf8(ec ? e.path : canon);
       if (!seen_paths.insert(pkey).second) continue;
@@ -2585,8 +2641,9 @@ std::vector<DiscoveredServeBundle> scan_serve_models_dir_impl(
 
       const std::string raw_stem = e.is_ds41_dir ? e.base_name : vx::platform::path_to_utf8(e.path.stem());
       const std::string raw_filename = e.is_ds41_dir ? e.base_name : vx::platform::path_to_utf8(e.path.filename());
-      const bool dup_ext_single =
-          (!e.is_split && !e.is_ds41_dir && reserved_stem_counts[stem_collision_key(raw_stem)] > 1);
+      const auto res_it = local_reservations.find({sr.dkey, stem_collision_key(raw_stem)});
+      const size_t res_cnt = (res_it != local_reservations.end()) ? res_it->second.size() : 0u;
+      const bool dup_ext_single = (!e.is_split && !e.is_ds41_dir && res_cnt > 1u);
       std::string intrinsic_name;
       if (e.is_ds41_dir) {
         intrinsic_name = (!is_root_dir && !rel_dir.empty()) ? rel_dir : raw_stem;
@@ -2615,42 +2672,9 @@ std::vector<DiscoveredServeBundle> scan_serve_models_dir_impl(
       }
       b.model_id = id;
       if (!e.is_ds41_dir) {
-        attach_siblings(d, b.model_path, no_drafter, no_vision, static_cast<int>(entries.size()), b);
+        attach_siblings(d, b.model_path, no_drafter, no_vision, static_cast<int>(sr.entries.size()), b);
       }
       out.push_back(std::move(b));
-    }
-  };
-
-  // Level 0: direct files in `root`
-  collect_dir(root, /*is_root_dir=*/true);
-
-  // Level 1 & Level 2 subdirectories (sorted deterministically; NEVER traverse symlinks/junctions or internal dot-dirs!).
-  // P1-8 & P1-19: Always traverse subdirectories even if `root` or a Level-1 dir contains a DS41 bundle or flat models,
-  // skipping only internal hidden dirs (`.vx_trash`, `.vx_rm_stage_*`) and HF DFlash drafter dirs.
-  auto is_hidden_internal_dir = [](const fs::path& p) {
-    const std::string fn = vx::platform::path_to_utf8(p.filename());
-    return !fn.empty() && fn[0] == '.';
-  };
-  std::vector<fs::path> level1;
-  for (const auto& e : fs::directory_iterator(root, ec)) {
-    const fs::path ep = root / e.path().filename();
-    if (is_hidden_internal_dir(ep) || is_symlink_or_reparse_point(ep)) continue;
-    if (e.is_directory(ec)) level1.push_back(ep);
-  }
-  std::sort(level1.begin(), level1.end());
-  for (const auto& sub : level1) {
-    if (is_hf_dflash_dir(sub)) continue;
-    collect_dir(sub, /*is_root_dir=*/false);
-    std::vector<fs::path> level2;
-    for (const auto& e2 : fs::directory_iterator(sub, ec)) {
-      const fs::path ep2 = sub / e2.path().filename();
-      if (is_hidden_internal_dir(ep2) || is_symlink_or_reparse_point(ep2)) continue;
-      if (e2.is_directory(ec)) level2.push_back(ep2);
-    }
-    std::sort(level2.begin(), level2.end());
-    for (const auto& sub2 : level2) {
-      if (is_hf_dflash_dir(sub2)) continue;
-      collect_dir(sub2, /*is_root_dir=*/false);
     }
   }
 
@@ -3188,10 +3212,10 @@ bool remove_cached_serve_model(std::string_view query,
   const auto index = build_unified_model_index(all_roots, /*first_is_cache=*/true, false, false, /*collect_blocked=*/true);
   const auto& unified = index.runnable;
 
-  // P1-1 (R16): Query the EXACT SAME `index.dir_stem_reservations` map populated by `vx list` ID assignment!
-  auto stem_reservation_count = [&](const fs::path& dir_p, std::string_view stem) -> int {
+  // P1-1 (R16 + R18): Query the EXACT SAME deduplicated `index.dir_stem_reservations` map populated by `vx list`!
+  auto stem_reservation_count = [&](const fs::path& dir_p, std::string_view stem) -> size_t {
     const auto it = index.dir_stem_reservations.find({normalized_dir_key(dir_p), stem_collision_key(stem)});
-    return (it != index.dir_stem_reservations.end()) ? it->second : 0;
+    return (it != index.dir_stem_reservations.end()) ? it->second.size() : 0u;
   };
 
   auto build_aliases = [&](const UnifiedModelEntry& ue,
@@ -3203,7 +3227,7 @@ bool remove_cached_serve_model(std::string_view query,
     const bool in_subdir = !rel_dir.empty();
     const std::string shard1_stem = b.is_ds41_dir ? b.display_name : vx::platform::path_to_utf8(b.model_path.stem());
     const std::string raw_filename = b.is_ds41_dir ? b.display_name : vx::platform::path_to_utf8(b.model_path.filename());
-    const bool stem_unique_in_dir = b.is_ds41_dir ? true : (stem_reservation_count(sd, b.display_name) <= 1);
+    const bool stem_unique_in_dir = (stem_reservation_count(sd, b.display_name) <= 1u);
 
     auto add = [&](const std::string& a, bool allow_ci) {
       if (a.empty() || a == ue.final_id) return;
@@ -3215,7 +3239,9 @@ bool remove_cached_serve_model(std::string_view query,
     add(b.display_name, true);
     if (in_subdir) {
       if (b.shard_count > 1 || stem_unique_in_dir) add(rel_dir + "/" + shard1_stem, true);
-      if (stem_unique_in_dir) add(rel_dir + "/" + b.display_name, true);
+      // P0-2 (R18): Always keep `rel_dir + "/" + b.display_name` visible in alias lookup (never silently
+      // dropping colliding split GGUFs from `combined_ci` so `vx rm org/DS` sees ALL colliding candidates!).
+      add(rel_dir + "/" + b.display_name, true);
       if (b.shard_count == 1 && !b.is_ds41_dir) {
         add(rel_dir + "/" + raw_filename, false);
         add(raw_filename, false);
@@ -3395,31 +3421,6 @@ bool remove_cached_serve_model(std::string_view query,
                 "' is in an external directory (not cache); vx rm only removes cached models";
       return false;
     }
-    // P1-1 (R16) + P0-2 (R17): Query the unified per-directory `index.dir_stem_reservations` table strictly
-    // within `final_exact[0]`'s OWN physical directory (covering BOTH single files AND DS41 directories such as
-    // `cache/ds/core.vxds` + `cache/ds-00001-of-00002.gguf`, while NEVER letting a split model in a DIFFERENT
-    // subdir like `org/M-00001-of-00002.gguf` falsely block deletion of exact root ID `m` for `m.fitq`!).
-    if (final_exact[0]->bundle.is_ds41_dir || final_exact[0]->bundle.shard_count == 1) {
-      const fs::path exact_sd = strip_trailing_separators(vx::platform::utf8_path(final_exact[0]->bundle.source_dir));
-      const std::string exact_stem = final_exact[0]->bundle.is_ds41_dir
-          ? final_exact[0]->bundle.display_name
-          : vx::platform::path_to_utf8(final_exact[0]->bundle.model_path.stem());
-      const std::string q_leaf = (q.find('/') != std::string::npos) ? q.substr(q.rfind('/') + 1) : q;
-      const bool exact_is_bare_stem_id = (stem_collision_key(q_leaf) == stem_collision_key(exact_stem));
-      if (exact_is_bare_stem_id && stem_reservation_count(exact_sd, exact_stem) > 1) {
-        std::vector<const UnifiedModelEntry*> same_dir_colliders = final_exact;
-        for (const auto* ce : combined_ci) {
-          if (ce == final_exact[0]) continue;
-          const fs::path ce_sd = strip_trailing_separators(vx::platform::utf8_path(ce->bundle.source_dir));
-          if (normalized_dir_key(ce_sd) == normalized_dir_key(exact_sd)) {
-            same_dir_colliders.push_back(ce);
-          }
-        }
-        err_out = "ambiguous model ID '" + std::string(query) + "' matches " + format_candidates(same_dir_colliders) +
-                  "; use the exact listed ID or 'hf:org/repo'";
-        return false;
-      }
-    }
     target_entry = final_exact[0];
   } else if (final_exact.size() > 1) {
     err_out = "ambiguous model ID '" + std::string(query) + "' matches " + format_candidates(final_exact) +
@@ -3477,6 +3478,39 @@ bool remove_cached_serve_model(std::string_view query,
   }
 
   if (target_entry != nullptr) {
+    // P1-1 (R16/R18) + P0-2 (R17/R18): Unified same-physical-directory stem-reservation collision check across
+    // ALL lookup paths (`final_exact`, `alias_exact`, AND `combined_ci` case-insensitive lookup!). Rejects any
+    // bare or dir-qualified colliding stem (e.g. `vx rm org/ds` AND `vx rm org/DS` when `org/ds/` collides with
+    // `org/ds-00001-of-00002.gguf`), while allowing disambiguated IDs (`m.fitq`, `m-2`, `ds-00001-of-00002`)
+    // and cross-directory matches (`19e`: root `m.fitq` + `org/M-00001-of-00002.gguf`)!
+    if (target_entry->bundle.is_ds41_dir || target_entry->bundle.shard_count == 1) {
+      const fs::path target_sd = strip_trailing_separators(vx::platform::utf8_path(target_entry->bundle.source_dir));
+      const std::string target_stem = target_entry->bundle.is_ds41_dir
+          ? target_entry->bundle.display_name
+          : vx::platform::path_to_utf8(target_entry->bundle.model_path.stem());
+      const std::string q_leaf = (q.find('/') != std::string::npos) ? q.substr(q.rfind('/') + 1) : q;
+      const bool query_matches_colliding_stem = (to_lower_ascii(q_leaf) == to_lower_ascii(target_stem));
+      if (query_matches_colliding_stem && stem_reservation_count(target_sd, target_stem) > 1u) {
+        std::vector<const UnifiedModelEntry*> same_dir_colliders = {target_entry};
+        const std::string target_sd_key = normalized_dir_key(target_sd);
+        const std::string target_stem_key = stem_collision_key(target_stem);
+        for (const auto& ue : unified) {
+          if (&ue == target_entry) continue;
+          const fs::path ue_sd = strip_trailing_separators(vx::platform::utf8_path(ue.bundle.source_dir));
+          if (normalized_dir_key(ue_sd) != target_sd_key) continue;
+          const std::string ue_stem = ue.bundle.is_ds41_dir
+              ? ue.bundle.display_name
+              : (ue.bundle.shard_count > 1 ? ue.bundle.display_name
+                                           : vx::platform::path_to_utf8(ue.bundle.model_path.stem()));
+          if (stem_collision_key(ue_stem) == target_stem_key) {
+            same_dir_colliders.push_back(&ue);
+          }
+        }
+        err_out = "ambiguous model ID '" + std::string(query) + "' matches " + format_candidates(same_dir_colliders) +
+                  "; use the exact listed ID or 'hf:org/repo'";
+        return false;
+      }
+    }
     if (check_repo_conflict_for_target(target_entry)) {
       err_out = "'" + std::string(query) +
                 "' matches both a cached repository directory and model '" + target_entry->final_id +
