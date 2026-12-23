@@ -1154,23 +1154,22 @@ function renderSidebar(){
     edBtn.textContent = t("edit");
     edBtn.onclick = () => {
       if (abortCtrl || sendingPending) return;
-      // P0-3 (R9): Pin the edit baseline from `renderedChatSnapshot` (frozen inside `renderChat()`), NOT
-      // `activeChat()`, so async `saveChats()` merges from unrelated actions (e.g. deleting chat Z) that
-      // updated memory without re-rendering X NEVER adopt unseen `[newQ, newA]` into `tailMsgIds`!
-      const snap = (renderedChatSnapshot && renderedChatSnapshot.chatId === activeChatId)
-        ? renderedChatSnapshot
-        : (() => {
-            const fb = activeChat();
-            return {
-              chatId: fb.id,
-              editEpoch: Number(fb.editEpoch) || 0,
-              msgIds: fb.messages.filter(m => !m.draft && !m.hiddenForRegen).map(m => m.id)
-            };
-          })();
+      // P0-5 (R10): NEVER fall back to live `activeChat()` when `renderedChatSnapshot` is missing or points to
+      // a different chat (e.g. async saveChats() switched activeChatId to Y while DOM still shows deleted chat X!).
+      // Immediately re-render the real active chat and abort Edit!
+      if (!renderedChatSnapshot || renderedChatSnapshot.chatId !== activeChatId){
+        renderSidebar(); renderChat();
+        return;
+      }
+      const snap = renderedChatSnapshot;
       const prevChatId = snap.chatId;
       const prevEpoch = snap.editEpoch;
       const prevIdx = snap.msgIds.indexOf(msg.id);
-      const prevTailIds = prevIdx >= 0 ? snap.msgIds.slice(prevIdx + 1) : [];
+      if (prevIdx < 0){
+        renderSidebar(); renderChat();
+        return;
+      }
+      const prevTailIds = snap.msgIds.slice(prevIdx + 1);
 
       const latestRemote = readStoredState();
       const latestMerged = mergeChatStates(chats, latestRemote.chats, deletedChats, latestRemote.tombs);
@@ -1237,17 +1236,33 @@ function renderSidebar(){
     rgBtn.textContent = t("regen");
     rgBtn.onclick = () => {
       if (abortCtrl || sendingPending) return;
-      if (editingState) exitEditMode("restore");
-      const ac = activeChat();
-      const targetChatId = ac.id;
+      // P0-4 (R10): Pin rendered target chat & message IDs STRICTLY BEFORE calling `exitEditMode("restore")`
+      // or syncing remote deletion, so a remote delete of X before `storage` event NEVER redirects Regenerate onto Y!
+      if (!renderedChatSnapshot || renderedChatSnapshot.chatId !== activeChatId){
+        renderSidebar(); renderChat();
+        return;
+      }
+      const targetChatId = renderedChatSnapshot.chatId;
       const targetReplaceMsgId = msg.id;
+      const renderedChatObj = findChatById(targetChatId);
       let targetUserMsgId = msg.replyTo || "";
-      if (!targetUserMsgId){
+      if (!targetUserMsgId && renderedChatObj){
         for (let k = idx - 1; k >= 0; k--){
-          if (ac.messages[k] && ac.messages[k].role === "user"){ targetUserMsgId = ac.messages[k].id; break; }
+          if (renderedChatObj.messages[k] && renderedChatObj.messages[k].role === "user"){
+            targetUserMsgId = renderedChatObj.messages[k].id;
+            break;
+          }
         }
       }
-      // P0-5: Non-destructive regenerate — pin target IDs before await and keep existing good answer intact until complete replacement!
+      if (editingState) exitEditMode("restore");
+      syncRemoteDeleteIfNeeded(targetChatId);
+      if (activeChatId !== targetChatId || isChatDeleted(targetChatId)) return;
+      const liveTarget = findChatById(targetChatId);
+      if (!liveTarget || !liveTarget.messages.some(m => m.id === targetReplaceMsgId)){
+        renderSidebar(); renderChat();
+        return;
+      }
+      // P0-5: Non-destructive regenerate — keep existing good answer intact until complete replacement!
       runAssistantTurn(targetChatId, targetUserMsgId, { replaceMsgId: targetReplaceMsgId });
     };
     acts.appendChild(rgBtn);
@@ -1940,8 +1955,13 @@ async function runAssistantTurn(targetChatId, replyToMsgId, opts){
     if (edSnap){
       const stashed = exitEditMode("submitted");
       if (edSnap.draftId) cancelReadsFor(r => r.draftId === edSnap.draftId);
+      const hasStashed = Boolean(
+        stashed &&
+        ((stashed.text || "").trim() || (stashed.images && stashed.images.length) ||
+         hasPendingReadForDraft(stashed.draftId))
+      );
       if (draftEpoch === startDraftEpoch && activeChatId === cId){
-        if (stashed && stashed.chatId === cId && (stashed.text || (stashed.images && stashed.images.length) || hasPendingReadForDraft(stashed.draftId))){
+        if (hasStashed && stashed.chatId === cId){
           if (stashed.draftId) plainDraftIds.set(cId, stashed.draftId);
           promptEl.value = stashed.text || "";
           pendingImages = (stashed.images || []).slice();
@@ -1954,6 +1974,20 @@ async function runAssistantTurn(targetChatId, replyToMsgId, opts){
         }
         promptEl.style.height = "auto";
         renderImageStrip();
+      } else if (hasStashed){
+        // P0-6 (R10): `draftEpoch` changed (e.g. edit image read completed or user typed new text) or chat
+        // switched during Web Lock wait -> NEVER drop `stashed`! Rescue it into `recoveredDrafts` under its own
+        // `draftId` so BOTH the new input AND the preserved plain draft survive independently!
+        const rescued = stashRecoveredDraft({
+          id: stashed.draftId || nextDraftId(),
+          fromChatId: stashed.chatId || cId,
+          kind: "plain",
+          text: stashed.text,
+          images: stashed.images
+        });
+        if (rescued && stashed.draftId && plainDraftIds.get(stashed.chatId || cId) === stashed.draftId){
+          rotatePlainDraftId(stashed.chatId || cId);
+        }
       }
     } else {
       chatDrafts.delete(cId);
