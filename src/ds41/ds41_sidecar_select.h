@@ -561,61 +561,185 @@ struct StrictJsonReader {
   }
 };
 
-// Scans a 64 KiB boundary slice of an oversized (>4 MiB) manifest for structural DS41 identity fields
-// (NEVER triggering on unrelated path strings like `"_name_or_path":"D:/ds41"`!).
-inline bool chunk_has_ds41_manifest_cue(std::string_view chunk) {
-  static constexpr std::string_view kTypeKeys[] = {
-      "\"model_type\"", "\"architecture\"", "\"arch\"", "\"format\""};
-  static constexpr std::string_view kArrayKeys[] = {
-      "\"engram_layer_ids\"", "\"csa_kv_source_layer_ids\""};
-  const size_t n = chunk.size();
-  auto skip_ws = [&](size_t& p) {
-    while (p < n && (chunk[p] == ' ' || chunk[p] == '\t' || chunk[p] == '\r' || chunk[p] == '\n')) ++p;
+// P0-3 (R20): Streaming O(1)-memory top-level JSON scanner for oversized (>4 MiB) manifests.
+// Inspects EVERY top-level identity key (`model_type`, `architecture`, `arch`, `format`,
+// `engram_layer_ids`, `csa_kv_source_layer_ids`) at brace depth 1 regardless of byte offset
+// (head, middle, or tail), skipping nested objects/arrays cleanly so nested fields never
+// false-positive and field ordering never breaks deletion protection!
+inline ManifestCheckStatus stream_oversized_manifest_for_ds41(std::ifstream& in,
+                                                              bool is_explicit_ds41_fname) {
+  if (is_explicit_ds41_fname) return ManifestCheckStatus::CorruptDs41;
+  constexpr uint64_t kMaxStreamScanBytes = 128ULL * 1024 * 1024;
+  constexpr size_t kBufSz = 64 * 1024;
+  in.clear();
+  in.seekg(0, std::ios::beg);
+  std::string buf(kBufSz, '\0');
+  size_t bpos = 0;
+  size_t blen = 0;
+  uint64_t total_read = 0;
+  bool hit_cap = false;
+
+  auto refill = [&]() -> bool {
+    if (total_read >= kMaxStreamScanBytes) {
+      hit_cap = true;
+      return false;
+    }
+    const size_t want = static_cast<size_t>(std::min<uint64_t>(kBufSz, kMaxStreamScanBytes - total_read));
+    in.read(buf.data(), static_cast<std::streamsize>(want));
+    blen = static_cast<size_t>(in.gcount());
+    bpos = 0;
+    total_read += blen;
+    return blen > 0;
   };
-  for (std::string_view kw : kTypeKeys) {
-    size_t off = 0;
-    while ((off = chunk.find(kw, off)) != std::string_view::npos) {
-      size_t p = off + kw.size();
-      off += kw.size();
-      skip_ws(p);
-      if (p >= n || chunk[p] != ':') continue;
-      ++p;
-      skip_ws(p);
-      if (p >= n || chunk[p] != '"') continue;
-      ++p;
+  auto peek_ch = [&](char& out) -> bool {
+    if (bpos >= blen && !refill()) return false;
+    out = buf[bpos];
+    return true;
+  };
+  auto next_ch = [&](char& out) -> bool {
+    if (bpos >= blen && !refill()) return false;
+    out = buf[bpos++];
+    return true;
+  };
+  auto skip_ws = [&]() {
+    char c = '\0';
+    while (peek_ch(c) && (c == ' ' || c == '\t' || c == '\r' || c == '\n')) ++bpos;
+  };
+  auto is_hex = [](char ch) {
+    return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+  };
+  auto read_str = [&](std::string* out, size_t max_keep) -> bool {
+    skip_ws();
+    char c = '\0';
+    if (!next_ch(c) || c != '"') return false;
+    if (out) out->clear();
+    while (next_ch(c)) {
+      if (c == '"') return true;
+      if (static_cast<unsigned char>(c) < 0x20) return false;
+      if (c == '\\') {
+        char e = '\0';
+        if (!next_ch(e)) return false;
+        char decoded = '\0';
+        switch (e) {
+          case '"': case '\\': case '/': decoded = e; break;
+          case 'b': decoded = '\b'; break;
+          case 'f': decoded = '\f'; break;
+          case 'n': decoded = '\n'; break;
+          case 'r': decoded = '\r'; break;
+          case 't': decoded = '\t'; break;
+          case 'u':
+            for (int k = 0; k < 4; ++k) {
+              char hx = '\0';
+              if (!next_ch(hx) || !is_hex(hx)) return false;
+            }
+            decoded = '?';
+            break;
+          default: return false;
+        }
+        if (out && out->size() < max_keep) out->push_back(decoded);
+      } else if (out && out->size() < max_keep) {
+        out->push_back(c);
+      }
+    }
+    return false;
+  };
+  auto skip_val_iterative = [&]() -> bool {
+    skip_ws();
+    char c = '\0';
+    if (!peek_ch(c)) return false;
+    if (c == '"') return read_str(nullptr, 0);
+    if (c == '{' || c == '[') {
+      std::vector<char> stk;
+      stk.reserve(16);
+      (void)next_ch(c);
+      stk.push_back(c);
+      while (!stk.empty() && peek_ch(c)) {
+        if (c == '"') {
+          if (!read_str(nullptr, 0)) return false;
+          continue;
+        }
+        (void)next_ch(c);
+        if (c == '{' || c == '[') {
+          if (stk.size() >= 64) return false;
+          stk.push_back(c);
+        } else if (c == '}') {
+          if (stk.back() != '{') return false;
+          stk.pop_back();
+        } else if (c == ']') {
+          if (stk.back() != '[') return false;
+          stk.pop_back();
+        }
+      }
+      return stk.empty();
+    }
+    bool any = false;
+    while (peek_ch(c) && c != ',' && c != '}' && c != ']' &&
+           c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+      ++bpos;
+      any = true;
+    }
+    return any;
+  };
+
+  if (!refill()) return ManifestCheckStatus::NotDs41;
+  if (blen >= 3 &&
+      static_cast<unsigned char>(buf[0]) == 0xEF &&
+      static_cast<unsigned char>(buf[1]) == 0xBB &&
+      static_cast<unsigned char>(buf[2]) == 0xBF) {
+    bpos = 3;
+  }
+
+  skip_ws();
+  char c = '\0';
+  if (!next_ch(c) || c != '{') return hit_cap ? ManifestCheckStatus::CorruptDs41 : ManifestCheckStatus::NotDs41;
+  skip_ws();
+  if (peek_ch(c) && c == '}') return ManifestCheckStatus::NotDs41;
+
+  while (true) {
+    std::string key;
+    if (!read_str(&key, 64)) break;
+    skip_ws();
+    if (!next_ch(c) || c != ':') break;
+    skip_ws();
+    const bool is_type_key = (key == "model_type" || key == "architecture" || key == "arch" || key == "format");
+    const bool is_array_key = (key == "engram_layer_ids" || key == "csa_kv_source_layer_ids");
+    if (is_type_key && peek_ch(c) && c == '"') {
       std::string val;
-      while (p < n && chunk[p] != '"' && val.size() < 128) {
-        if (chunk[p] == '\\' && p + 1 < n) ++p;
-        val.push_back(chunk[p++]);
+      if (!read_str(&val, 128)) break;
+      if (is_verified_ds41_model_type(val, /*allow_vxds_format=*/true)) {
+        return ManifestCheckStatus::CorruptDs41;
       }
-      if (p < n && chunk[p] == '"' && is_verified_ds41_model_type(val, /*allow_vxds_format=*/true)) {
-        return true;
+    } else if (is_array_key && peek_ch(c) && c == '[') {
+      (void)next_ch(c);
+      skip_ws();
+      if (peek_ch(c) && c == ']') {
+        (void)next_ch(c);
+      } else if (peek_ch(c)) {
+        return ManifestCheckStatus::CorruptDs41;
+      } else {
+        break;
       }
+    } else {
+      if (!skip_val_iterative()) break;
     }
-  }
-  for (std::string_view kw : kArrayKeys) {
-    size_t off = 0;
-    while ((off = chunk.find(kw, off)) != std::string_view::npos) {
-      size_t p = off + kw.size();
-      off += kw.size();
-      skip_ws(p);
-      if (p >= n || chunk[p] != ':') continue;
-      ++p;
-      skip_ws(p);
-      if (p < n && chunk[p] == '[') {
-        ++p;
-        skip_ws(p);
-        if (p < n && chunk[p] != ']') return true;
-      }
+    skip_ws();
+    if (peek_ch(c) && c == ',') {
+      (void)next_ch(c);
+      continue;
     }
+    if (peek_ch(c) && c == '}') {
+      return ManifestCheckStatus::NotDs41;
+    }
+    break;
   }
-  return false;
+  return hit_cap ? ManifestCheckStatus::CorruptDs41 : ManifestCheckStatus::NotDs41;
 }
 
 }  // namespace detail
 
-// P0-2 (R19): Validates the ENTIRE JSON manifest cleanly up to `kMaxDs41ManifestBytes` (4 MiB, unified with
-// `bundle_discovery.cpp` file-ref extraction!), and fails closed (`CorruptDs41`) on oversized DS41 manifests!
+// P0-2 (R19) + P0-3 (R20): Validates the ENTIRE JSON manifest cleanly up to `kMaxDs41ManifestBytes` (4 MiB,
+// unified with `bundle_discovery.cpp` file-ref extraction!), and streams oversized (>4 MiB) manifests across
+// ALL top-level keys (zero field-order blindness!), failing closed (`CorruptDs41`) on DS41 manifests!
 inline ManifestCheckStatus inspect_ds41_manifest_file(const std::filesystem::path& jp) {
   std::error_code ec;
   if (!std::filesystem::is_regular_file(jp, ec) || ec) return ManifestCheckStatus::NotDs41;
@@ -625,27 +749,8 @@ inline ManifestCheckStatus inspect_ds41_manifest_file(const std::filesystem::pat
 
   std::error_code szec;
   const uintmax_t fsz = std::filesystem::file_size(jp, szec);
-  auto inspect_oversized = [&]() -> ManifestCheckStatus {
-    if (is_explicit_ds41_fname) return ManifestCheckStatus::CorruptDs41;
-    constexpr size_t kProbeBytes = 64 * 1024;
-    in.clear();
-    in.seekg(0, std::ios::beg);
-    std::string head(kProbeBytes, '\0');
-    in.read(head.data(), static_cast<std::streamsize>(head.size()));
-    head.resize(static_cast<size_t>(in.gcount()));
-    if (detail::chunk_has_ds41_manifest_cue(head)) return ManifestCheckStatus::CorruptDs41;
-    if (!szec && fsz > kProbeBytes) {
-      in.clear();
-      in.seekg(static_cast<std::streamoff>(fsz - kProbeBytes), std::ios::beg);
-      std::string tail(kProbeBytes, '\0');
-      in.read(tail.data(), static_cast<std::streamsize>(tail.size()));
-      tail.resize(static_cast<size_t>(in.gcount()));
-      if (detail::chunk_has_ds41_manifest_cue(tail)) return ManifestCheckStatus::CorruptDs41;
-    }
-    return ManifestCheckStatus::NotDs41;
-  };
   if (!szec && fsz > kMaxDs41ManifestBytes) {
-    return inspect_oversized();
+    return detail::stream_oversized_manifest_for_ds41(in, is_explicit_ds41_fname);
   }
 
   const size_t read_cap = (!szec && fsz > 0 && fsz <= kMaxDs41ManifestBytes)
@@ -658,7 +763,7 @@ inline ManifestCheckStatus inspect_ds41_manifest_file(const std::filesystem::pat
     return is_explicit_ds41_fname ? ManifestCheckStatus::CorruptDs41 : ManifestCheckStatus::NotDs41;
   }
   if (n_read > kMaxDs41ManifestBytes) {
-    return inspect_oversized();
+    return detail::stream_oversized_manifest_for_ds41(in, is_explicit_ds41_fname);
   }
   raw.resize(n_read);
 

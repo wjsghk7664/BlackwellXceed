@@ -2515,6 +2515,14 @@ UnifiedModelIndex build_unified_model_index(const std::vector<fs::path>& dirs,
   std::set<std::string> seen_runnable_paths;
   std::set<std::string> seen_blocked_keys;
   std::set<std::string> seen_st_indexes;
+  // P0-2 (R20): Pre-reserve EVERY native runnable & blocked ID unconditionally (regardless of `collect_blocked`)
+  // BEFORE assigning any synthetic `-2`, `-3`, ... suffix so synthesized IDs NEVER steal a sibling's native name!
+  std::vector<std::set<std::string>> reserved_native_ids_per_root;
+  std::set<std::string> reserved_native_ids_all;
+  // P1-1 (R20): Determine `is_cache` from actual canonical containment inside `cache_root` (not first-discovering
+  // search root!) so deep models physically inside `cache/` discovered via `--models-dir cache/org` stay deletable!
+  const fs::path canonical_cache_root =
+      (first_is_cache && !dirs.empty()) ? resolve_existing_dir_canonical(dirs[0]) : fs::path{};
 
   // Global Phase 1: Discover all physical entries, blocked entries, SafeTensors indexes, and stem reservations
   // across ALL search roots BEFORE assigning any listing ID!
@@ -2528,6 +2536,7 @@ UnifiedModelIndex build_unified_model_index(const std::vector<fs::path>& dirs,
     if (rlbl.empty()) rlbl = "root" + std::to_string(roots_info.size() + 1);
     const size_t root_pos = roots_info.size();
     roots_info.push_back(RootScanInfo{root, rlbl, is_cache_root});
+    reserved_native_ids_per_root.emplace_back();
 
     std::vector<DirToScan> dirs_to_scan;
     dirs_to_scan.push_back(DirToScan{strip_trailing_separators(root), true});
@@ -2604,26 +2613,94 @@ UnifiedModelIndex build_unified_model_index(const std::vector<fs::path>& dirs,
         } else {
           b_dedup_key = "blocked_other:" + be_dkey + "/" + stem_collision_key(be.display_name);
         }
-        if (collect_blocked && seen_blocked_keys.insert(b_dedup_key).second) {
-          const std::string rel_dir = (be.dir_path == root) ? std::string() : relative_dir_label(be.dir_path, root);
-          const bool in_subdir = !rel_dir.empty();
-          std::string b_raw_id;
-          if (be.is_ds41_dir) {
-            b_raw_id = in_subdir ? rel_dir : be.display_name;
-          } else if (be.is_split) {
-            b_raw_id = in_subdir ? (rel_dir + "/" + be.primary_stem) : be.primary_stem;
-          } else {
-            b_raw_id = in_subdir ? (rel_dir + "/" + be.display_name) : be.display_name;
+
+        const std::string rel_dir = (be.dir_path == root) ? std::string() : relative_dir_label(be.dir_path, root);
+        const bool in_subdir = !rel_dir.empty();
+        std::string b_raw_id;
+        if (be.is_ds41_dir) {
+          b_raw_id = in_subdir ? rel_dir : be.display_name;
+        } else if (be.is_split) {
+          b_raw_id = in_subdir ? (rel_dir + "/" + be.primary_stem) : be.primary_stem;
+        } else {
+          b_raw_id = in_subdir ? (rel_dir + "/" + be.display_name) : be.display_name;
+        }
+        auto reserve_native_blocked = [&](const std::string& nid) {
+          if (nid.empty()) return;
+          const std::string nk = stem_collision_key(nid);
+          reserved_native_ids_per_root[root_pos].insert(nk);
+          reserved_native_ids_all.insert(nk);
+        };
+        reserve_native_blocked(b_raw_id);
+        if (be.is_split && !be.display_name.empty()) {
+          reserve_native_blocked(in_subdir ? (rel_dir + "/" + be.display_name) : be.display_name);
+        } else if (be.is_single && !be.raw_filename.empty()) {
+          reserve_native_blocked(in_subdir ? (rel_dir + "/" + be.raw_filename) : be.raw_filename);
+        }
+        if (!be.manifest_dir_path.empty() && be.manifest_dir_path != be.dir_path && !be.display_name.empty()) {
+          const std::string man_rel =
+              (be.manifest_dir_path == root) ? std::string() : relative_dir_label(be.manifest_dir_path, root);
+          if (!man_rel.empty()) {
+            reserve_native_blocked(man_rel + "/" + be.display_name);
+            if (be.is_single && !be.raw_filename.empty()) reserve_native_blocked(man_rel + "/" + be.raw_filename);
+            if (be.is_split && !be.primary_stem.empty()) reserve_native_blocked(man_rel + "/" + be.primary_stem);
           }
-          idx.blocked.push_back(UnifiedBlockedEntry{b_raw_id, b_raw_id, root, rlbl, is_cache_root, std::move(be)});
+        }
+
+        // P0-1 (R20): Key blocked dedup by `(rkey, physical_entity)` so overlapping search roots keep physical
+        // entity deduplication in `dir_stem_reservations` while preserving EVERY root's relative blocked aliases!
+        const std::string per_root_blocked_key = rkey + "|" + b_dedup_key;
+        if (collect_blocked && seen_blocked_keys.insert(per_root_blocked_key).second) {
+          const bool blocked_in_cache =
+              !canonical_cache_root.empty() &&
+              (is_strictly_inside_canonical_root(be.dir_path, canonical_cache_root) ||
+               be.dir_path == canonical_cache_root ||
+               (!be.manifest_dir_path.empty() &&
+                (is_strictly_inside_canonical_root(be.manifest_dir_path, canonical_cache_root) ||
+                 be.manifest_dir_path == canonical_cache_root)));
+          idx.blocked.push_back(UnifiedBlockedEntry{b_raw_id, b_raw_id, root, rlbl, blocked_in_cache, std::move(be)});
         }
       }
     }
   }
 
-  // Global Phase 2: Assign deterministic per-root listing IDs using the FINALIZED global reservation map
-  // and `stem_collision_key`-normalized per-root `used_ids` (so colliding single files get extensions AND
-  // colliding DS41 directories get `-2`.. across BOTH single-root and overlapping multi-root scans!).
+  // Pre-pass (P0-2 R20): Reserve EVERY runnable entry's native (un-suffixed) ID BEFORE allocating any
+  // synthetic `-2`, `-3`, ... disambiguation suffix!
+  for (const auto& re : raw_entries) {
+    const auto& ri = roots_info[re.root_pos];
+    const fs::path& d = re.dir;
+    const std::string rel_dir = re.is_root_dir ? std::string() : relative_dir_label(d, ri.root);
+    const auto& e = re.entry;
+    const std::string raw_stem = e.is_ds41_dir ? e.base_name : vx::platform::path_to_utf8(e.path.stem());
+    const std::string raw_filename = e.is_ds41_dir ? e.base_name : vx::platform::path_to_utf8(e.path.filename());
+    const std::string res_dkey =
+        (e.is_ds41_dir && d.has_parent_path()) ? normalized_dir_key(d.parent_path()) : re.dkey;
+    const auto res_it = idx.dir_stem_reservations.find({res_dkey, stem_collision_key(raw_stem)});
+    const size_t res_cnt = (res_it != idx.dir_stem_reservations.end()) ? res_it->second.size() : 0u;
+    const bool dup_ext_single = (!e.is_split && !e.is_ds41_dir && res_cnt > 1u);
+    std::string intrinsic_name;
+    if (e.is_ds41_dir) {
+      intrinsic_name = (!re.is_root_dir && !rel_dir.empty()) ? rel_dir : raw_stem;
+    } else {
+      const std::string leaf = dup_ext_single ? raw_filename : raw_stem;
+      intrinsic_name = (!re.is_root_dir && !rel_dir.empty()) ? (rel_dir + "/" + leaf) : leaf;
+    }
+    auto reserve_native = [&](const std::string& nid) {
+      if (nid.empty()) return;
+      const std::string nk = stem_collision_key(nid);
+      reserved_native_ids_per_root[re.root_pos].insert(nk);
+      reserved_native_ids_all.insert(nk);
+    };
+    reserve_native(intrinsic_name);
+    if (!e.is_split && !e.is_ds41_dir) {
+      reserve_native(re.is_root_dir ? raw_filename : (rel_dir.empty() ? raw_filename : (rel_dir + "/" + raw_filename)));
+      if (dup_ext_single) {
+        reserve_native(re.is_root_dir ? raw_stem : (rel_dir.empty() ? raw_stem : (rel_dir + "/" + raw_stem)));
+      }
+    }
+  }
+
+  // Global Phase 2: Assign deterministic per-root listing IDs using the FINALIZED global reservation map,
+  // pre-reserved native IDs, and `stem_collision_key`-normalized per-root `used_ids`!
   struct TaggedBundle {
     std::string root_label;
     fs::path root_dir;
@@ -2672,22 +2749,28 @@ UnifiedModelIndex build_unified_model_index(const std::vector<fs::path>& dirs,
       intrinsic_name = (!is_root_dir && !rel_dir.empty()) ? (rel_dir + "/" + leaf) : leaf;
     }
 
+    auto allocate_synthetic_id = [&](const std::string& base) -> std::string {
+      int suffix = 2;
+      while (true) {
+        std::string cand = base + "-" + std::to_string(suffix++);
+        const std::string ck = stem_collision_key(cand);
+        if (used_ids.count(ck) == 0 &&
+            reserved_native_ids_per_root[re.root_pos].count(ck) == 0 &&
+            reserved_native_ids_all.count(ck) == 0) {
+          used_ids.insert(ck);
+          return cand;
+        }
+      }
+    };
+
     std::string id = intrinsic_name;
     if (ds41_stem_collides) {
-      // P1-2 (R19): Reserve the colliding bare/dir-qualified DS41 name and assign a unique `-2`.. ID so
-      // `vx list` NEVER emits an ID that `vx rm` refuses as colliding (e.g. `org/ds-2`, `M-2`)!
+      // P1-2 (R19) + P0-2 (R20): Reserve the colliding bare/dir-qualified DS41 name and synthesize a suffix
+      // unused in BOTH `used_ids` AND pre-reserved native runnable/blocked IDs!
       used_ids.insert(stem_collision_key(intrinsic_name));
-      int suffix = 2;
-      id = intrinsic_name + "-" + std::to_string(suffix++);
-      while (!used_ids.insert(stem_collision_key(id)).second) {
-        id = intrinsic_name + "-" + std::to_string(suffix++);
-      }
+      id = allocate_synthetic_id(intrinsic_name);
     } else if (!used_ids.insert(stem_collision_key(id)).second) {
-      int suffix = 2;
-      id = intrinsic_name + "-" + std::to_string(suffix++);
-      while (!used_ids.insert(stem_collision_key(id)).second) {
-        id = intrinsic_name + "-" + std::to_string(suffix++);
-      }
+      id = allocate_synthetic_id(intrinsic_name);
     }
     if (!e.is_split && !e.is_ds41_dir) {
       if (is_root_dir) {
@@ -2703,8 +2786,10 @@ UnifiedModelIndex build_unified_model_index(const std::vector<fs::path>& dirs,
     if (!e.is_ds41_dir) {
       attach_siblings(d, b.model_path, no_drafter, no_vision, re.dir_entry_count, b);
     }
+    const bool entry_is_cache =
+        !canonical_cache_root.empty() && is_strictly_inside_canonical_root(b.model_path, canonical_cache_root);
     id_counts[stem_collision_key(b.model_id)]++;
-    collected.push_back(TaggedBundle{ri.root_label, ri.root, ri.is_cache, std::move(b)});
+    collected.push_back(TaggedBundle{ri.root_label, ri.root, entry_is_cache, std::move(b)});
   }
 
   // Global Phase 3: Cross-root ID disambiguation via `root_label/` prefixing (case-normalized on `_WIN32`).
@@ -3327,7 +3412,7 @@ bool remove_cached_serve_model(std::string_view query,
       bool hit = false;
       if (canonical_only) {
         hit = (rec.canonical_exact.count(q) > 0);
-        if (!hit && same_dir_exact && (be.is_split || be.is_single)) {
+        if (!hit && same_dir_exact && (be.is_split || be.is_single || be.is_ds41_dir)) {
           const fs::path sd = strip_trailing_separators(vx::platform::utf8_path(same_dir_exact->bundle.source_dir));
           auto dir_matches_blocked = [&](const fs::path& bdir) -> bool {
             if (bdir.empty()) return false;
@@ -3339,8 +3424,13 @@ bool remove_cached_serve_model(std::string_view query,
             return stem_collision_key(be.display_name) == stem_collision_key(q) ||
                    stem_collision_key(qualified_stem) == stem_collision_key(q);
           };
-          // P0-2 (R14): Check reservations for BOTH `be.dir_path` (actual subpath dir) AND `be.manifest_dir_path`!
-          if (dir_matches_blocked(be.dir_path) || dir_matches_blocked(be.manifest_dir_path)) {
+          // P0-2 (R14 + R20): Check same-directory blocked reservations for splits, singles, AND DS41 dirs!
+          if (be.is_ds41_dir) {
+            if (be.dir_path.has_parent_path() &&
+                dir_matches_blocked(strip_trailing_separators(be.dir_path.parent_path()))) {
+              hit = true;
+            }
+          } else if (dir_matches_blocked(be.dir_path) || dir_matches_blocked(be.manifest_dir_path)) {
             hit = true;
           }
         }
