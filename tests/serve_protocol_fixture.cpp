@@ -9361,7 +9361,7 @@ void test_v040_usability_suite() {
 
       // 13f. WebUI R5 markers
       const std::string& r5_html = vx::serve::webui_playground_html();
-      check(r5_html.find("chatDraftEpochs") != std::string::npos &&
+      check(r5_html.find("activeReads") != std::string::npos &&
                 r5_html.find("handleActiveChatRemotelyDeleted") != std::string::npos &&
                 r5_html.find("moveOrphanDraftTo") != std::string::npos,
             "r5-webui: embedded WebUI contains R5 P0-3/P0-4/P0-5 markers");
@@ -9470,7 +9470,8 @@ void test_v040_usability_suite() {
       fs::remove_all(r6c, ec);
     }
 
-    // 14d. P1-2: DS41 split with mismatched split.count/split.no is NOT re-registered as generic `ds/core-00001-of-00002`!
+    // 14d. P1-2 & R7 P0-1: DS41 split with mismatched split.count/split.no is NOT re-registered as generic
+    //      `ds/core-00001-of-00002` and refuses `vx rm` UNCONDITIONALLY in BOTH `CX_ENABLE_DS41=ON` and `OFF`!
     {
       const fs::path r6d = fs::temp_directory_path() / "vx_codex_r6_p12_invalid_split_rereg";
       fs::remove_all(r6d, ec);
@@ -9483,7 +9484,6 @@ void test_v040_usability_suite() {
       write_synth_gguf6(ddir / "core-00002-of-00002.gguf",
                         {}, {},
                         {{"split.count", static_cast<uint16_t>(3)}, {"split.no", static_cast<uint16_t>(1)}});
-#if defined(CX_ENABLE_DS41)
       const auto listed = vx::serve::list_cached_serve_models({}, r6d);
       const bool has_generic_rereg = std::any_of(listed.begin(), listed.end(), [](const auto& m) {
         return m.id.find("core-00001") != std::string::npos;
@@ -9493,21 +9493,114 @@ void test_v040_usability_suite() {
       std::string rid, rerr;
       check(!vx::serve::remove_cached_serve_model("ds/core-00001-of-00002", rid, rerr, r6d) &&
                 !vx::serve::remove_cached_serve_model("ds", rid, rerr, r6d) &&
+                rerr.find("split.count") != std::string::npos &&
                 fs::exists(ddir / "manifest.json", ec) &&
                 fs::exists(ddir / "core-00001-of-00002.gguf", ec) &&
                 fs::exists(ddir / "core-00002-of-00002.gguf", ec),
-            "r6-p1-2: neither 'ds/core-00001-of-00002' nor 'ds' can delete DS41 split with mismatched split.count");
-#endif
+            "r6-p1-2: neither 'ds/core-00001-of-00002' nor 'ds' can delete DS41 split with mismatched split.count (ON & OFF)");
       fs::remove_all(r6d, ec);
     }
 
-    // 14e. WebUI R6 markers
+    // 14e. WebUI R6 + R7 markers
     {
       const std::string& r6_html = vx::serve::webui_playground_html();
       check(r6_html.find("knownDeletedIds") != std::string::npos &&
                 r6_html.find("syncRemoteTombstones") != std::string::npos &&
-                r6_html.find("attachEditMsgId") != std::string::npos,
-            "r6-webui: embedded WebUI contains R6 P0-3/P0-4/P1-3 markers");
+                r6_html.find("savedPlainBeforeEdit") != std::string::npos &&
+                r6_html.find("cancelReadsFor") != std::string::npos,
+            "r6/r7-webui: embedded WebUI contains R6/R7 attachment & draft-separation markers");
+    }
+
+    // 15) Codex Round 7 Comprehensive Regression Suite (build-option-independent: runs in BOTH DS41=ON & OFF!):
+    //    15a. P0-1: Mixed-arch DS41 split (`deepseek_v41` shard 1 + `qwen35moe` shard 2) rejected in BOTH ON and OFF!
+    //    15b. P1-1: Mixed dir (`manifest.json` + healthy larger `core.gguf` + `qwen.gguf`) keeps `ds/core` & `ds/qwen`
+    //               individually discoverable, NO 0-byte `ds` model, `discover_serve_bundle` picks larger `core.gguf`,
+    //               and directory-level `vx rm ds` is strictly blocked!
+    //    15c. P1-2: Manifest-less DS41 split GGUF with `split.count` mismatch is excluded from `vx list` and refused by `vx rm`!
+    {
+      // 15a. P0-1: Mixed-arch split shards (`deepseek_v41` + `qwen35moe`)
+      const fs::path r7a = fs::temp_directory_path() / "vx_codex_r7_p01_mixed_arch_split";
+      fs::remove_all(r7a, ec);
+      const fs::path da = r7a / "ds";
+      fs::create_directories(da, ec);
+      std::ofstream(da / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
+      write_synth_gguf6(da / "core-00001-of-00002.gguf",
+                        {{"general.architecture", "deepseek_v41"}}, {},
+                        {{"split.count", static_cast<uint16_t>(2)}, {"split.no", static_cast<uint16_t>(0)}});
+      write_synth_gguf6(da / "core-00002-of-00002.gguf",
+                        {{"general.architecture", "qwen35moe"}}, {},
+                        {{"split.count", static_cast<uint16_t>(2)}, {"split.no", static_cast<uint16_t>(1)}});
+      const auto la = vx::serve::list_cached_serve_models({}, r7a);
+      check(la.empty(),
+            "r7-p0-1: mixed-arch DS41+Qwen split shards are NOT listed as runnable or generic models");
+      std::string rid, rerr;
+      check(!vx::serve::remove_cached_serve_model("ds", rid, rerr, r7a) &&
+                rerr.find("incompatible") != std::string::npos &&
+                !vx::serve::remove_cached_serve_model("ds/core-00001-of-00002", rid, rerr, r7a) &&
+                fs::exists(da / "manifest.json", ec) &&
+                fs::exists(da / "core-00001-of-00002.gguf", ec) &&
+                fs::exists(da / "core-00002-of-00002.gguf", ec),
+            "r7-p0-1: mixed-arch DS41+Qwen split refuses rm in BOTH CX_ENABLE_DS41=ON and OFF (preserves qwen35moe shard)");
+      fs::remove_all(r7a, ec);
+
+      // 15b. P1-1: Mixed dir (`manifest.json` + larger healthy `core.gguf` + smaller `qwen.gguf`)
+      const fs::path r7b = fs::temp_directory_path() / "vx_codex_r7_p11_mixed_healthy_ds41";
+      fs::remove_all(r7b, ec);
+      const fs::path db = r7b / "ds";
+      fs::create_directories(db, ec);
+      std::ofstream(db / "manifest.json", std::ios::binary) << R"({"model_type":"deepseek_v41","version":1})";
+      write_synth_gguf6(db / "core.gguf", {{"general.architecture", "deepseek_v41"}});
+      // Pad core.gguf so it is strictly larger than qwen.gguf (matches Codex R7 P1-1 repro!)
+      {
+        std::ofstream pad(db / "core.gguf", std::ios::binary | std::ios::app);
+        std::string z(4096, '\0');
+        pad.write(z.data(), static_cast<std::streamsize>(z.size()));
+      }
+      write_synth_gguf6(db / "qwen.gguf", {{"general.architecture", "qwen35moe"}});
+
+      const auto lb = vx::serve::list_cached_serve_models({}, r7b);
+      const bool has_ds_core = std::any_of(lb.begin(), lb.end(), [](const auto& m) {
+        return m.id == "ds/core" && m.bundle.total_bytes >= 4096;
+      });
+      const bool has_ds_qwen = std::any_of(lb.begin(), lb.end(), [](const auto& m) {
+        return m.id == "ds/qwen" && m.bundle.total_bytes > 0;
+      });
+      const bool has_zero_ds = std::any_of(lb.begin(), lb.end(), [](const auto& m) {
+        return m.id == "ds" || m.bundle.total_bytes == 0;
+      });
+      check(has_ds_core && has_ds_qwen && !has_zero_ds,
+            "r7-p1-1: mixed DS41 dir lists BOTH healthy ds/core and ds/qwen with ZERO 0-byte directory entry");
+      const auto db_pick = vx::serve::discover_serve_bundle(db);
+      check(db_pick.model_path.filename() == "core.gguf",
+            "r7-p1-1: discover_serve_bundle on mixed dir selects the larger healthy DS41 core.gguf");
+      check(!vx::serve::remove_cached_serve_model("ds", rid, rerr, r7b) &&
+                rerr.find("ambiguous") != std::string::npos &&
+                fs::exists(db / "manifest.json", ec) &&
+                fs::exists(db / "core.gguf", ec) &&
+                fs::exists(db / "qwen.gguf", ec),
+            "r7-p1-1: directory-level vx rm ds stays strictly blocked on ambiguous mixed dir");
+      fs::remove_all(r7b, ec);
+
+      // 15c. P1-2: Manifest-less DS41 split GGUF with split.count mismatch (3 vs 2)
+      const fs::path r7c = fs::temp_directory_path() / "vx_codex_r7_p12_manifestless_ds41_split";
+      fs::remove_all(r7c, ec);
+      const fs::path dc = r7c / "ds";
+      fs::create_directories(dc, ec);
+      // Intentionally NO manifest.json!
+      write_synth_gguf6(dc / "core-00001-of-00002.gguf",
+                        {{"general.architecture", "deepseek_v41"}}, {},
+                        {{"split.count", static_cast<uint16_t>(2)}, {"split.no", static_cast<uint16_t>(0)}});
+      write_synth_gguf6(dc / "core-00002-of-00002.gguf",
+                        {}, {},
+                        {{"split.count", static_cast<uint16_t>(3)}, {"split.no", static_cast<uint16_t>(1)}});
+      const auto lc = vx::serve::list_cached_serve_models({}, r7c);
+      check(lc.empty(),
+            "r7-p1-2: manifest-less DS41 split with split.count mismatch is excluded from vx list & --models-dir");
+      check(!vx::serve::remove_cached_serve_model("ds/core-00001-of-00002", rid, rerr, r7c) &&
+                fs::exists(dc / "core-00001-of-00002.gguf", ec) &&
+                fs::exists(dc / "core-00002-of-00002.gguf", ec),
+            "r7-p1-2: manifest-less DS41 split with split.count mismatch cannot enter generic vx rm");
+      fs::remove_all(r7c, ec);
     }
   }
 }

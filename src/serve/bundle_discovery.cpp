@@ -279,6 +279,119 @@ std::string read_small_text_prefix(const fs::path& p, size_t max_bytes = 65536) 
   return buf;
 }
 
+struct GgufSplitMetaPeek {
+  bool valid_gguf = false;
+  std::string arch;
+  bool has_split_count = false;
+  uint32_t split_count = 0;
+  bool has_split_no = false;
+  uint32_t split_no = 0;
+};
+
+// Build-option-independent GGUF header peek for architecture + split.count / split.no (active in BOTH
+// `CX_ENABLE_DS41=ON` and `CX_ENABLE_DS41=OFF` builds so DS41 validation never silently relaxes!).
+GgufSplitMetaPeek peek_gguf_split_meta(const fs::path& p) {
+  GgufSplitMetaPeek m;
+  if (!ends_with_ci(vx::platform::path_to_utf8(p.filename()), ".gguf")) return m;
+  try {
+    const auto sh = vx::gguf::read_shard(p, 0);
+    m.valid_gguf = true;
+    auto read_u32 = [](const vx::gguf::Value& v, uint32_t& out) -> bool {
+      using VT = vx::gguf::ValueType;
+      if (v.type == VT::U8 || v.type == VT::U16 || v.type == VT::U32 || v.type == VT::U64) {
+        const uint64_t uv = static_cast<uint64_t>(v.i);
+        if (uv > 0xFFFFFFFFull) return false;
+        out = static_cast<uint32_t>(uv);
+        return true;
+      }
+      if (v.type == VT::I8 || v.type == VT::I16 || v.type == VT::I32 || v.type == VT::I64) {
+        if (v.i < 0 || v.i > 0x7FFFFFFFll) return false;
+        out = static_cast<uint32_t>(v.i);
+        return true;
+      }
+      return false;
+    };
+    for (const auto& [kk, vv] : sh.kv) {
+      if (kk == "general.architecture" && vv.type == vx::gguf::ValueType::STRING) {
+        m.arch = to_lower_ascii(vv.s);
+      } else if (kk == "split.count") {
+        uint32_t v = 0;
+        if (read_u32(vv, v)) {
+          m.has_split_count = true;
+          m.split_count = v;
+        }
+      } else if (kk == "split.no") {
+        uint32_t v = 0;
+        if (read_u32(vv, v)) {
+          m.has_split_no = true;
+          m.split_no = v;
+        }
+      }
+    }
+  } catch (const std::exception&) {
+  }
+  return m;
+}
+
+// Mirrors `src/ds41/vxds_format.cpp:576-602` independently of `CX_ENABLE_DS41`:
+// Verifies shard completeness `1..shard_total`, valid GGUF header on every shard, rejects ANY non-DS41
+// architecture (e.g. `qwen35moe` paired with `deepseek_v41`), and checks `split.count` / `split.no` parity!
+bool validate_ds41_split_shards(const std::string& stem,
+                                int shard_total,
+                                const std::map<int, fs::path>& shards_by_idx,
+                                bool filename_inconsistent,
+                                std::string& err_out) {
+  if (filename_inconsistent || shard_total < 1 ||
+      static_cast<int>(shards_by_idx.size()) != shard_total ||
+      shards_by_idx.empty() || shards_by_idx.begin()->first != 1 ||
+      shards_by_idx.rbegin()->first != shard_total) {
+    int missing_idx = 1;
+    for (int idx = 1; idx <= shard_total; ++idx) {
+      if (!shards_by_idx.count(idx)) {
+        missing_idx = idx;
+        break;
+      }
+    }
+    err_out = "incomplete DS41 split GGUF set '" + stem + "': missing or duplicate shard " +
+              std::to_string(missing_idx) + " of " + std::to_string(shard_total);
+    return false;
+  }
+  bool any_ds41_arch = false;
+  for (int idx = 1; idx <= shard_total; ++idx) {
+    const fs::path& sp = shards_by_idx.at(idx);
+    const GgufSplitMetaPeek meta = peek_gguf_split_meta(sp);
+    if (!meta.valid_gguf) {
+      err_out = "invalid GGUF split shard: " + vx::platform::path_to_utf8(sp.filename());
+      return false;
+    }
+    if (!meta.arch.empty()) {
+      if (meta.arch.rfind("deepseek_v41", 0) != 0) {
+        err_out = "incompatible GGUF general.architecture '" + meta.arch + "' in " +
+                  vx::platform::path_to_utf8(sp.filename()) + " (expected deepseek_v41*)";
+        return false;
+      }
+      any_ds41_arch = true;
+    }
+    if (meta.has_split_count && meta.split_count != static_cast<uint32_t>(shard_total)) {
+      err_out = "GGUF split.count mismatch in " + vx::platform::path_to_utf8(sp.filename()) +
+                ": header has " + std::to_string(meta.split_count) + ", filename expects " +
+                std::to_string(shard_total);
+      return false;
+    }
+    if (meta.has_split_no && meta.split_no != static_cast<uint32_t>(idx - 1)) {
+      err_out = "GGUF split.no mismatch in " + vx::platform::path_to_utf8(sp.filename()) +
+                ": header has " + std::to_string(meta.split_no) + ", expected " +
+                std::to_string(idx - 1);
+      return false;
+    }
+  }
+  if (!any_ds41_arch) {
+    err_out = "DS41 split GGUF set '" + stem + "' has no shard declaring deepseek_v41 architecture";
+    return false;
+  }
+  return true;
+}
+
 std::string peek_gguf_kv_string(const fs::path& p, std::string_view key, bool* out_valid_gguf = nullptr) {
   if (out_valid_gguf) *out_valid_gguf = false;
   if (!ends_with_ci(vx::platform::path_to_utf8(p.filename()), ".gguf")) return {};
@@ -723,18 +836,22 @@ bool dir_has_non_ds41_models(const fs::path& dir,
   return false;
 }
 
-// P0-1, P0-2, P0-3, P1-1, P1-2, P1-4: Single unified tri-state DS41 directory validator & ownership collector
+// P0-1, P0-2, P0-3, P1-1, P1-2, P1-4: Single unified DS41 directory validator & ownership collector
 // shared by BOTH directory discovery (`scan_runnable_entries_in_dir`) and deletion (`remove_cached_serve_model`).
 // - `NotDs41`: directory is not a DS41 checkpoint directory.
 // - `Valid`: `owned_files` holds the exact verified set of files owned by the DS41 bundle.
-// - `Invalid`: DS41 checkpoint is incomplete/ambiguous/corrupted; `claimed_filenames` STILL contains all
-//   associated DS41 shards so generic GGUF discovery NEVER re-registers them as standalone deletable models!
-enum class Ds41CheckStatus { NotDs41, Valid, Invalid };
+// - `DirAmbiguous`: directory contains multiple distinct healthy GGUF models (e.g. DS41 `core.gguf` + `qwen.gguf`)
+//   without a VXDS/RawSafetensors core; directory-level `vx rm ds` is blocked, while healthy individual models
+//   remain discoverable & selectable in `--models-dir` / `vx list` (NO 0-byte directory model emitted!).
+// - `Invalid`: DS41 checkpoint is incomplete/corrupted/mixed-arch; `corrupted_filenames` excludes ONLY genuinely
+//   corrupted shard groups from generic fallback discovery while keeping healthy co-located models discoverable!
+enum class Ds41CheckStatus { NotDs41, Valid, DirAmbiguous, Invalid };
 
 struct Ds41DirEval {
   Ds41CheckStatus status = Ds41CheckStatus::NotDs41;
   std::vector<fs::path> owned_files;
   std::set<std::string> claimed_filenames;
+  std::set<std::string> corrupted_filenames;
   bool security_violation = false;
   std::string error;
 };
@@ -807,7 +924,6 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir, const fs::path* enforce_canon
             } else if (key_is_ref) {
               self(v, true, self);
             } else if (in_file_ref && v.is_object()) {
-              // Inside e.g. `shards: [{ "path": "core-001.vxds", "sha256": "..." }]`, only nested file-ref keys count.
               self(v, false, self);
             }
           }
@@ -824,9 +940,6 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir, const fs::path* enforce_canon
                           fs::is_regular_file(dir / "model.safetensors", ec);
   const bool has_any_manifest = fs::is_regular_file(dir / "manifest.json", ec);
   const bool has_verified_manifest = is_verified_ds41_manifest_file(dir / "manifest.json");
-  // P0-1: Claim unreferenced RawSafetensors ONLY when a structurally verified DS41 `config.json` is present,
-  // and claim `manifest.json` ONLY when `manifest.json` ITSELF structurally verifies as DS41 (never because
-  // sibling `ds41_manifest.json` exists!).
   const bool ds41_owns_safetensors = has_ds_cfg;
   if (fs::is_regular_file(dir / "ds41_manifest.json", ec)) {
     owned.insert("ds41_manifest.json");
@@ -837,7 +950,6 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir, const fs::path* enforce_canon
     extract_ds41_manifest_file_refs(dir / "manifest.json");
   }
 
-  // RawSafetensors index: own ONLY shards explicitly listed in `weight_map`, NEVER arbitrary `.safetensors`!
   bool has_ds41_st_core = false;
   if (ds41_owns_safetensors && fs::is_regular_file(dir / "model.safetensors.index.json", ec)) {
     has_ds41_st_core = true;
@@ -858,11 +970,11 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir, const fs::path* enforce_canon
     owned.insert("model.safetensors");
   }
 
-  // Exclusive VXDS binary shards + verified deepseek_v41 GGUFs + independent split-GGUF group audit (P1-1 & P1-2).
+  // Build-option-independent audit of all GGUF files in `dir` (P0-1, P1-1, P1-2).
   struct SplitAuditGroup {
     std::string stem;
     int total = 0;
-    std::map<int, std::string> shards_by_idx;
+    std::map<int, fs::path> shards_by_idx;
     std::vector<std::string> all_filenames;
     bool inconsistent = false;
     bool has_ds41_arch = false;
@@ -878,7 +990,12 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir, const fs::path* enforce_canon
 
   bool has_vxds_core = false;
   bool has_any_ds41_gguf = false;
-  std::set<std::string> ds41_gguf_candidates;
+  int distinct_gguf_model_stems = 0;
+  std::set<std::string> distinct_gguf_keys;
+  std::set<std::string> healthy_ds41_gguf_files;
+  std::set<std::string> corrupted_gguf_files;
+  std::string invalid_reason;
+
   for (const auto& fn : dir_files_exact) {
     const std::string lo = to_lower_ascii(fn);
     if (ends_with_ci(lo, ".vxds") || ends_with_ci(lo, ".vxengram") || ends_with_ci(lo, ".vxvis")) {
@@ -888,56 +1005,64 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir, const fs::path* enforce_canon
       if (is_vision_filename(fn) || is_drafter_filename(fn) || is_ds41_aux_gguf_filename(fn)) continue;
       const fs::path fp = dir / vx::platform::utf8_path(fn);
       if (is_lora_filename_or_header(fp, fn)) continue;
-      const std::string arch = peek_gguf_kv_string(fp, "general.architecture");
-      const bool is_ds41_arch = (arch.rfind("deepseek_v41", 0) == 0);
-      if (is_ds41_arch) {
-        has_any_ds41_gguf = true;
-        owned.insert(fn);
-        ds41_gguf_candidates.insert(fn);
-      }
+      const GgufSplitMetaPeek meta = peek_gguf_split_meta(fp);
+      const bool is_ds41_arch = (meta.arch.rfind("deepseek_v41", 0) == 0);
       const SplitShardInfo sp = parse_split_gguf_name(fn);
       if (sp.is_split) {
+        distinct_gguf_keys.insert("split:" + to_lower_ascii(sp.base_stem) + ":" + std::to_string(sp.shard_total));
         const auto key = std::make_pair(sp.base_stem, sp.shard_total);
         auto& g = split_audit[key];
         g.stem = sp.base_stem;
         g.total = sp.shard_total;
         g.all_filenames.push_back(fn);
         if (manifest_split_keys.count(key)) g.manifest_referenced = true;
-        if (is_ds41_arch) g.has_ds41_arch = true;
-        else if (!arch.empty()) g.has_non_ds41_arch = true;
+        if (is_ds41_arch) {
+          has_any_ds41_gguf = true;
+          g.has_ds41_arch = true;
+        } else if (!meta.arch.empty()) {
+          g.has_non_ds41_arch = true;
+        }
         if (sp.shard_idx < 1 || sp.shard_idx > sp.shard_total || sp.shard_total < 1) {
           g.inconsistent = true;
-        } else if (!g.shards_by_idx.emplace(sp.shard_idx, fn).second) {
+        } else if (!g.shards_by_idx.emplace(sp.shard_idx, fp).second) {
           g.inconsistent = true;
+        }
+      } else {
+        distinct_gguf_keys.insert("single:" + to_lower_ascii(fn));
+        if (is_ds41_arch) {
+          has_any_ds41_gguf = true;
+          if (!meta.valid_gguf || (meta.has_split_count && meta.split_count > 1u)) {
+            corrupted_gguf_files.insert(fn);
+            if (invalid_reason.empty()) {
+              invalid_reason = "GGUF file " + fn + " declares split.count=" + std::to_string(meta.split_count) +
+                               " but filename does not match <stem>-NNNNN-of-MMMMM.gguf";
+            }
+          } else {
+            healthy_ds41_gguf_files.insert(fn);
+            owned.insert(fn);
+          }
         }
       }
     }
   }
+  distinct_gguf_model_stems = static_cast<int>(distinct_gguf_keys.size());
 
-  // P1-1 & P1-2: Independently validate DS41 manifest refs AND split-GGUF completeness (including when
-  // shard 1 is missing and remaining shards legitimately omit `general.architecture`!).
+  // P0-1 + P1-1 + P1-2: Validate every DS41 split group independently of `CX_ENABLE_DS41`!
   const bool has_non_gguf_ds41_core = has_vxds_core || has_ds41_st_core;
-  std::string invalid_reason;
   for (const auto& [key, g] : split_audit) {
     (void)key;
     const bool all_arch_empty = (!g.has_ds41_arch && !g.has_non_ds41_arch);
     const bool is_ds41_group =
         g.has_ds41_arch || g.manifest_referenced || (all_arch_empty && !has_non_gguf_ds41_core);
     if (!is_ds41_group) continue;
-    for (const auto& sfn : g.all_filenames) ds41_gguf_candidates.insert(sfn);
-    if (g.inconsistent || static_cast<int>(g.shards_by_idx.size()) != g.total ||
-        g.shards_by_idx.empty() || g.shards_by_idx.begin()->first != 1 ||
-        g.shards_by_idx.rbegin()->first != g.total) {
-      int missing_idx = 1;
-      for (int idx = 1; idx <= g.total; ++idx) {
-        if (!g.shards_by_idx.count(idx)) {
-          missing_idx = idx;
-          break;
-        }
-      }
-      if (invalid_reason.empty()) {
-        invalid_reason = "incomplete DS41 split GGUF set '" + g.stem + "': missing or duplicate shard " +
-                         std::to_string(missing_idx) + " of " + std::to_string(g.total);
+    std::string gerr;
+    if (!validate_ds41_split_shards(g.stem, g.total, g.shards_by_idx, g.inconsistent, gerr)) {
+      for (const auto& sfn : g.all_filenames) corrupted_gguf_files.insert(sfn);
+      if (invalid_reason.empty()) invalid_reason = std::move(gerr);
+    } else {
+      for (const auto& sfn : g.all_filenames) {
+        healthy_ds41_gguf_files.insert(sfn);
+        owned.insert(sfn);
       }
     }
   }
@@ -945,23 +1070,27 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir, const fs::path* enforce_canon
     invalid_reason = "DS41 manifest references missing file '" + missing_manifest_refs.front() + "'";
   }
 
-  auto build_invalid = [&](std::string reason) -> Ds41DirEval {
-    ev.status = Ds41CheckStatus::Invalid;
-    ev.error = std::move(reason);
-    ev.claimed_filenames = owned;
-    for (const auto& fn : ds41_gguf_candidates) ev.claimed_filenames.insert(fn);
-    return ev;
-  };
   if (!invalid_reason.empty()) {
-    return build_invalid(std::move(invalid_reason));
+    ev.status = Ds41CheckStatus::Invalid;
+    ev.error = std::move(invalid_reason);
+    ev.corrupted_filenames = std::move(corrupted_gguf_files);
+    return ev;
   }
 
-  std::set<std::string> vtq_core_files;
+  // P1-1: Distinguish directory-level GGUF ambiguity (e.g. `manifest.json` + healthy DS41 `core.gguf` +
+  // unrelated `qwen.gguf`, with no VXDS/RawSafetensors core) from shard corruption!
+  // Both `CX_ENABLE_DS41=ON` and `OFF` return `DirAmbiguous` with empty `corrupted_filenames` so healthy
+  // `ds/core` and `ds/qwen` BOTH remain individually discoverable while directory-level `vx rm ds` is blocked!
+  if (!has_non_gguf_ds41_core && has_any_ds41_gguf && distinct_gguf_model_stems > 1) {
+    ev.status = Ds41CheckStatus::DirAmbiguous;
+    ev.error = "ambiguous GGUF directory '" + vx::platform::path_to_utf8(dir) + "': found " +
+               std::to_string(distinct_gguf_model_stems) +
+               " distinct model stems; select an explicit model ID or .gguf file";
+    return ev;
+  }
+
+  std::set<std::string> vtq_core_files = healthy_ds41_gguf_files;
 #if defined(CX_ENABLE_DS41)
-  // P1-1, P1-2, P0-2: Validate core resolution (`core_only`) so verified `SourceFormat::VtqGguf` split sets
-  // (where shard 2..N omit `general.architecture`) have ALL `rp.core_paths` collected, AND any resolver
-  // rejection (split.count/split.no mismatch, ambiguity, missing shard) returns `Invalid` with all
-  // `ds41_gguf_candidates` excluded from generic GGUF fallback!
   {
     vx::ds41::ResolvedDs41Paths rp_core;
     std::string core_err;
@@ -969,8 +1098,16 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir, const fs::path* enforce_canon
                                                  /*discover_vision=*/false};
     const bool core_ok = vx::ds41::resolve_deepseek_v41_paths(dir, &rp_core, &core_err, core_only);
     if (!core_ok) {
-      if (has_any_ds41_gguf || !ds41_gguf_candidates.empty()) {
-        return build_invalid(core_err.empty() ? "incomplete or ambiguous DS41 split GGUF set" : core_err);
+      if (has_any_ds41_gguf) {
+        if (core_err.find("ambiguous GGUF directory") != std::string::npos) {
+          ev.status = Ds41CheckStatus::DirAmbiguous;
+          ev.error = core_err;
+        } else {
+          ev.status = Ds41CheckStatus::Invalid;
+          ev.error = core_err.empty() ? "incomplete or invalid DS41 GGUF set" : core_err;
+          ev.corrupted_filenames = healthy_ds41_gguf_files;
+        }
+        return ev;
       }
     } else if (rp_core.format == vx::ds41::SourceFormat::VtqGguf) {
       const fs::path ndir = strip_trailing_separators(dir);
@@ -986,8 +1123,7 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir, const fs::path* enforce_canon
     }
 
     // P0-2: For resolver-selected auxiliary sidecar `.gguf` files (not already referenced by a verified
-    // DS41 manifest), require explicit DS41-specific GGUF metadata `general.architecture` ONLY — NEVER
-    // filename substring or core-stem matching (protects e.g. `mmproj-DeepSeek-OCR-F16.gguf` & VL2)!
+    // DS41 manifest), require explicit DS41-specific GGUF metadata `general.architecture` ONLY!
     vx::ds41::ResolvedDs41Paths rp_aux;
     const vx::ds41::ResolveDs41Options ropts{/*discover_dspark=*/true, /*discover_engram=*/true, /*discover_vision=*/true};
     if (vx::ds41::resolve_deepseek_v41_paths(dir, &rp_aux, nullptr, ropts) &&
@@ -1015,12 +1151,6 @@ Ds41DirEval evaluate_ds41_dir(const fs::path& dir, const fs::path* enforce_canon
       maybe_claim_resolved_sidecar(rp_aux.engram_path);
       maybe_claim_resolved_sidecar(rp_aux.vision_path);
     }
-  }
-#else
-  (void)has_any_ds41_gguf;
-  for (const auto& sfn : ds41_gguf_candidates) {
-    mark_if_present(sfn);
-    vtq_core_files.insert(sfn);
   }
 #endif
 
@@ -1156,19 +1286,19 @@ std::vector<ScannedServeEntry> scan_runnable_entries_in_dir(const fs::path& dir,
   std::error_code ec;
   if (dir.empty() || !fs::is_directory(dir, ec)) return out;
 
-  // P1-16 + P1-8 + P1-2: Tri-state DS41 evaluation (`NotDs41` / `Valid` / `Invalid`).
-  // Even when `Invalid` (e.g. mismatched split.count/split.no or missing shard 1), `ds_eval.claimed_filenames`
-  // excludes all associated DS41 shards from fallback generic GGUF discovery so they cannot be re-registered!
-  std::set<std::string> ds41_claimed_files;
+  // P1-16 + P1-8 + P1-1 + P1-2: Unified DS41 directory evaluation.
+  // - `Valid`: register the DS41 directory bundle with exact owned byte sum and skip its owned files below.
+  // - `DirAmbiguous`: do NOT emit a 0-byte directory model; allow healthy individual DS41 & non-DS41 GGUFs to be discovered!
+  // - `Invalid`: do NOT emit a 0-byte directory model; exclude ONLY `corrupted_filenames` so broken shard groups
+  //   cannot re-register as generic GGUFs while co-located healthy models stay discoverable!
+  std::set<std::string> ds41_skip_files;
   const Ds41DirEval ds_eval = evaluate_ds41_dir(dir, enforce_canon_root);
-  if (ds_eval.status != Ds41CheckStatus::NotDs41) {
-    ds41_claimed_files = ds_eval.claimed_filenames;
+  if (ds_eval.status == Ds41CheckStatus::Valid) {
+    ds41_skip_files = ds_eval.claimed_filenames;
     uint64_t sum = 0;
-    if (ds_eval.status == Ds41CheckStatus::Valid) {
-      for (const auto& fp : ds_eval.owned_files) {
-        const auto sz = fs::file_size(fp, ec);
-        if (!ec) sum += sz;
-      }
+    for (const auto& fp : ds_eval.owned_files) {
+      const auto sz = fs::file_size(fp, ec);
+      if (!ec) sum += sz;
     }
     ScannedServeEntry ds;
     ds.path = strip_trailing_separators(dir);
@@ -1177,9 +1307,11 @@ std::vector<ScannedServeEntry> scan_runnable_entries_in_dir(const fs::path& dir,
     ds.shard_count = 1;
     ds.is_ds41_dir = true;
     out.push_back(std::move(ds));
-    if (!dir_has_non_ds41_models(dir, enforce_canon_root, &ds41_claimed_files)) {
+    if (!dir_has_non_ds41_models(dir, enforce_canon_root, &ds41_skip_files)) {
       return out;
     }
+  } else if (ds_eval.status == Ds41CheckStatus::Invalid) {
+    ds41_skip_files = ds_eval.corrupted_filenames;
   }
 
   struct SplitGroup {
@@ -1196,7 +1328,7 @@ std::vector<ScannedServeEntry> scan_runnable_entries_in_dir(const fs::path& dir,
     if (!e.is_regular_file(ec)) continue;
     if (enforce_canon_root && !is_strictly_inside_canonical_root(e.path(), *enforce_canon_root)) continue;
     const std::string fname = vx::platform::path_to_utf8(e.path().filename());
-    if (ds41_claimed_files.count(fname)) continue;
+    if (ds41_skip_files.count(fname)) continue;
     if (is_vision_filename(fname) || is_drafter_filename(fname) || is_ds41_aux_gguf_filename(fname)) continue;
     if (ends_with_ci(fname, ".fitq")) {
       single_files.push_back(e.path());
@@ -1243,6 +1375,22 @@ std::vector<ScannedServeEntry> scan_runnable_entries_in_dir(const fs::path& dir,
     if (static_cast<int>(g.shard_paths.size()) != shard_total ||
         g.shard_paths.begin()->first != 1 || g.shard_paths.rbegin()->first != shard_total) {
       continue;
+    }
+    // P1-2: Even WITHOUT `manifest.json`, validate any split GGUF group containing a `deepseek_v41` shard
+    // using the exact build-option-independent metadata validator (`general.architecture`, `split.count`, `split.no`)!
+    bool any_ds41_shard = false;
+    for (const auto& [idx, spath] : g.shard_paths) {
+      (void)idx;
+      if (peek_gguf_kv_string(spath, "general.architecture").rfind("deepseek_v41", 0) == 0) {
+        any_ds41_shard = true;
+        break;
+      }
+    }
+    if (any_ds41_shard) {
+      std::string ds_err;
+      if (!validate_ds41_split_shards(stem, shard_total, g.shard_paths, g.inconsistent, ds_err)) {
+        continue;
+      }
     }
     ScannedServeEntry e;
     e.path = g.shard1_path;
@@ -2016,7 +2164,7 @@ bool remove_cached_serve_model(std::string_view query,
         err_out = "refusing to delete symlink/junction or path outside cache directory";
         return false;
       }
-      if (ds_eval.status == Ds41CheckStatus::Invalid) {
+      if (ds_eval.status == Ds41CheckStatus::Invalid || ds_eval.status == Ds41CheckStatus::DirAmbiguous) {
         err_out = "refusing to delete incomplete or ambiguous DS41 bundle '" + target_entry->final_id + "': " + ds_eval.error;
         return false;
       }
@@ -2078,6 +2226,22 @@ bool remove_cached_serve_model(std::string_view query,
         err_out = "refusing to delete incomplete or modified split model '" + target_entry->final_id + "'";
         return false;
       }
+      // P0-1 + P1-2: Defense-in-depth — validate DS41 split metadata before deleting ANY manifest-less DS41 split!
+      bool any_ds41_shard = false;
+      for (const auto& [idx, spath] : verified_shards) {
+        (void)idx;
+        if (peek_gguf_kv_string(spath, "general.architecture").rfind("deepseek_v41", 0) == 0) {
+          any_ds41_shard = true;
+          break;
+        }
+      }
+      if (any_ds41_shard) {
+        std::string ds_err;
+        if (!validate_ds41_split_shards(target_si.base_stem, target_si.shard_total, verified_shards, false, ds_err)) {
+          err_out = "refusing to delete invalid DS41 split model '" + target_entry->final_id + "': " + ds_err;
+          return false;
+        }
+      }
 
       std::vector<fs::path> shard_vec;
       shard_vec.reserve(verified_shards.size());
@@ -2103,6 +2267,21 @@ bool remove_cached_serve_model(std::string_view query,
       prune_empty_ancestors(sd);
       removed_id_out = target_entry->final_id;
       return true;
+    }
+  }
+
+  // P1-1 + P1-2: If query targets a cached DS41 directory that was excluded from runnable models because it is
+  // Invalid (incomplete/corrupted/mixed-arch) or DirAmbiguous (multiple healthy GGUFs), refuse explicitly BEFORE
+  // falling through to generic repository or not-found handling!
+  {
+    const fs::path cand_dir = root / vx::platform::utf8_path(query);
+    std::error_code dec;
+    if (fs::is_directory(cand_dir, dec) && !dec && is_strictly_inside_canonical_root(cand_dir, root)) {
+      const Ds41DirEval ds_eval = evaluate_ds41_dir(cand_dir, &root);
+      if (ds_eval.status == Ds41CheckStatus::Invalid || ds_eval.status == Ds41CheckStatus::DirAmbiguous) {
+        err_out = "refusing to delete incomplete or ambiguous DS41 bundle '" + std::string(query) + "': " + ds_eval.error;
+        return false;
+      }
     }
   }
 
