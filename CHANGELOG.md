@@ -4,6 +4,24 @@ All notable changes to **CUDAXceed** (portable CUDA upstream base) and its archi
 
 ---
 
+## [1.0.0] - 2026-12-24 — Ecosystem Convergence Release (BlackwellXceed · SSOT Sync)
+
+### English
+
+- Synced 1:1 from **CUDAXceed v1.0.0 SSOT** with active `fork/profile.cmake` (`blackwell;ampere;portable` arch packs, `sm_120a` / ARM64 `sm_121a`). Local-only branch pending Blackwell MoE Vast.ai physical benchmarks.
+- Unifies **5th-gen `NVFP4`/`MXFP4` (`m16n8k64.kind::mxf4nvf4`)** and **`MXFP8`** MoE kernels for Qwen4Exp, Mistral 5 (incl. Flash-422B ragged `ffn_exp_ff`), and DeepSeek-V4.1 with **Hyper Waves 1A–2**, **PR #58 `logprobs`**, `/v1/embeddings`, and full OpenAI/Ollama/Anthropic + Router serving.
+- Includes the converged **Blackwell Dense/VLM v1.0.0** core (`pp_engine`, `kv_page_pool`, `gguf_writer`, `DGX Spark sm_121a`, `W4A4`/`NVFP4`/`MXFP8`, zero-spill `audit_ptxas_spills.py`).
+- Verified on Linux GCC 13.3 `-Werror` (**27/27 CTest PASS**, 0 warnings).
+
+### 한국어
+
+- **CUDAXceed v1.0.0 SSOT**에서 `fork/profile.cmake`(`blackwell;ampere;portable` 팩, `sm_120a` / ARM64 `sm_121a`)로 1:1 동기화했습니다 (Blackwell MoE Vast.ai 실측 전 로컬 전용 브랜치).
+- Qwen4Exp, Mistral 5(Flash-422B 가변 `ffn_exp_ff` 포함), DeepSeek-V4.1용 **5세대 `NVFP4`/`MXFP4`(`m16n8k64.kind::mxf4nvf4`)** 및 **`MXFP8`** 커널과 **Hyper Waves 1A–2**, **PR #58 `logprobs`**, `/v1/embeddings`, OpenAI/Ollama/Anthropic + Router 서빙을 통합했습니다.
+- `pp_engine`, `kv_page_pool`, `gguf_writer`, `DGX Spark sm_121a`, `W4A4`/`NVFP4`/`MXFP8`, zero-spill `audit_ptxas_spills.py`가 포함된 **Blackwell Dense/VLM v1.0.0** 코어를 내장합니다.
+- Linux GCC 13.3 `-Werror` **27/27 CTest PASS**(경고 0건) 검증 완료.
+
+---
+
 ## [0.7.0] - 2026-12-21
 
 ### Native Ampere `Gemma 4 26B-A4B` MoE + `DFlash B=16`, Ubuntu 22.04 Portable Releases & Docker, 8–12 GB Consumer OOB Defaults, & Fast 1×-RAM Startup (`VX_RQ_CACHE` / `VX_MMAP_OFFLOAD`) (PR #47)

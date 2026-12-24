@@ -183,7 +183,8 @@ const std::set<std::string> kFlags = {
     "remeasure", "no-reuse", "no-async-overlap", "no-think", "yes", "check", "check-invariance", "no-gpu",
     "show-reasoning", "no-share", "json", "probe", "no-probe", "stream", "verbose", "no-mem", "no-link",
     "ignore-driver", "notice", "raw", "think", "each-item", "list", "all", "enable-swap",
-    "allow-remote-images", "no-remote-images", "allow-private-image-urls", "no-vision", "help"};
+    "allow-remote-images", "no-remote-images", "allow-private-image-urls", "no-vision",
+    "no-external-mmproj", "drafter-auto", "help"};
 
 const std::set<std::string> kBooleanOr01Flags = {
     "verify", "reproducible", "no-prefill", "no-drafter", "allow-hdd", "snapshots-off", "ple-map", "ple-direct",
@@ -197,7 +198,7 @@ const std::set<std::string> kValueOpts = {
     "model", "mmproj", "image", "tok-dir", "template", "backend", "slots", "requests", "ctx", "max-context", "rows", "engine-rows",
     "max-rows", "mtp-rows", "max-save", "s3-staging", "staging-slots", "mock-window-ms", "mock-row-ms",
     "mock-prefill-ms", "mock-eos-after", "mock-lanes", "mock-miss-ms", "mock-kv-pages", "stages", "device",
-    "replicas", "parallel", "n", "concurrency", "max-active", "max-queue", "queue-timeout-s", "ram-guard-gb",
+    "replicas", "parallel", "gpu-mode", "gpu-share", "n", "concurrency", "max-active", "max-queue", "queue-timeout-s", "ram-guard-gb",
     "repeat-stop", "max-think-tokens", "reasoning-budget-tokens", "mix", "decode-gap-ms", "chunk-min", "chunk-max", "debug-prefill-path",
     "min-reuse", "snapshots", "park", "idle-sleep", "prefix-cache-dir", "prefix-cache-ram", "prefix-cache-max-gb",
     "lora", "draft", "draft-conf", "depth-rule", "debug-stagger",
@@ -213,8 +214,8 @@ const std::set<std::string> kValueOpts = {
     "keep-alive-timeout-s", "keep-alive-max-count", "http-max-body-mib", "access-log", "port-file", "url", "system", "max-tokens", "set", "relax",
     "relax-prose", "route-tau", "pf-far-topk", "pf-far-near", "seed", "item-idx", "reps", "cancel-after", "turns", "turns-items", "out", "python", "swap-dir",
     "conns", "tool", "dir", "rev", "ram", "mtp-gb", "bw-cpu", "cards", "what-if", "storage", "plan-margin-gb",
-    "plan-hit-threshold", "vision-max-tokens",
-    "config", "models-dir", "cors-origin", "alias", "cache-dir"};
+    "plan-hit-threshold", "vision-max-tokens", "vision-quant", "dflash2-dir",
+    "config", "models-dir", "cors-origin", "alias", "cache-dir", "tensor-split"};
 
 std::vector<std::string> all_serve_option_names() {
   std::vector<std::string> out;
@@ -262,9 +263,6 @@ Args parse(int argc, char** argv, int from) {
       if (const size_t eq = key.find('='); eq != std::string::npos) {
         eq_val = key.substr(eq + 1);
         key = key.substr(0, eq);
-      }
-      if (key == "tensor-split" || key == "gpu-share") {
-        fail("--{} is not supported yet; use --parallel auto|pp|tp_ep|hybrid and --stages for multi-GPU placement", key);
       }
       if (kFlags.count(key)) {
         explicit_keys.insert(key);
@@ -339,35 +337,6 @@ Args parse(int argc, char** argv, int from) {
     }
   }
 
-  // Normalize CLI aliases and detect explicit CLI-vs-CLI conflicts BEFORE loading `--config`
-  // so CLI flags always cleanly override config-file defaults regardless of alias spelling.
-  auto canonical_opt_key = [](const std::string& k) -> std::string {
-    if (k == "cors-origin") return "cors-allow-origin";
-    if (k == "alias") return "model-id";
-    if (k == "dflash") return "drafter";
-    if (k == "reasoning-budget-tokens") return "max-think-tokens";
-    if (k == "max-context") return "ctx";
-    return k;
-  };
-  auto merge_cli_alias = [&](const char* alias_k, const char* canon_k, bool ci_eq = false) {
-    if (!a.opt.count(alias_k)) return;
-    if (a.opt.count(canon_k)) {
-      const bool same = ci_eq ? (to_lower_copy(a.opt[canon_k]) == to_lower_copy(a.opt[alias_k]))
-                              : (a.opt[canon_k] == a.opt[alias_k]);
-      if (!same) {
-        fail("conflicting options --{} and --{} (use only one)", alias_k, canon_k);
-      }
-    }
-    a.opt[canon_k] = a.opt[alias_k];
-    a.opt.erase(alias_k);
-    explicit_keys.insert(canon_k);
-  };
-  merge_cli_alias("cors-origin", "cors-allow-origin");
-  merge_cli_alias("alias", "model-id");
-  merge_cli_alias("dflash", "drafter");
-  merge_cli_alias("reasoning-budget-tokens", "max-think-tokens");
-  merge_cli_alias("max-context", "ctx", /*ci_eq=*/true);
-
   // Load optional `--config <file.toml|.json>` defaults (CLI flags always take precedence).
   std::string cfg_file = a.get("config", "");
   if (cfg_file.empty()) {
@@ -381,22 +350,11 @@ Args parse(int argc, char** argv, int from) {
     if (!load_serve_config_file(utf8_path(cfg_file), cfg_kv, cfg_err)) {
       fail("--config '{}': {}", cfg_file, cfg_err);
     }
-    std::map<std::string, std::string> cfg_canon;
     for (const auto& [raw_k, raw_v] : cfg_kv) {
-      if (raw_k == "tensor-split" || raw_k == "gpu-share") {
-        fail("--config '{}': '{}' is not supported yet; use parallel/stages for multi-GPU placement", cfg_file, raw_k);
-      }
-      const std::string k = canonical_opt_key(raw_k);
-      if (auto it = cfg_canon.find(k); it != cfg_canon.end()) {
-        const bool same = (k == "ctx") ? (to_lower_copy(it->second) == to_lower_copy(raw_v)) : (it->second == raw_v);
-        if (!same) {
-          fail("--config '{}': conflicting config keys mapping to '{}'", cfg_file, k);
-        }
-      } else {
-        cfg_canon.emplace(k, raw_v);
-      }
-    }
-    for (const auto& [k, raw_v] : cfg_canon) {
+      std::string k = raw_k;
+      if (k == "cors-origin") k = "cors-allow-origin";
+      else if (k == "alias") k = "model-id";
+      else if (k == "tensor-split") k = "gpu-share";
       if (explicit_keys.count(k) || a.opt.count(k)) continue;
       if (k == "model" && !a.pos.empty()) continue;
       if (kFlags.count(k)) {
@@ -414,119 +372,80 @@ Args parse(int argc, char** argv, int from) {
     }
   }
 
-  // Normalize `--ctx auto` / `--max-context auto` -> `ctx-auto = "1"`, and explicitly erase `ctx-auto` when numeric.
-  if (a.opt.count("ctx")) {
-    if (to_lower_copy(a.opt["ctx"]) == "auto") {
+  if (a.opt.count("cors-origin")) {
+    if (a.opt.count("cors-allow-origin") && a.opt["cors-allow-origin"] != a.opt["cors-origin"]) {
+      fail("conflicting options --cors-origin and --cors-allow-origin (use only one)");
+    }
+    a.opt["cors-allow-origin"] = a.opt["cors-origin"];
+    a.opt.erase("cors-origin");
+  }
+  if (a.opt.count("alias")) {
+    if (a.opt.count("model-id") && a.opt["model-id"] != a.opt["alias"]) {
+      fail("conflicting options --alias and --model-id (use only one)");
+    }
+    a.opt["model-id"] = a.opt["alias"];
+    a.opt.erase("alias");
+  }
+  if (a.opt.count("tensor-split")) {
+    if (!a.opt.count("gpu-share")) a.opt["gpu-share"] = a.opt["tensor-split"];
+    a.opt.erase("tensor-split");
+  }
+  if (a.opt.count("dflash")) {
+    if (a.opt.count("drafter") && a.opt["drafter"] != a.opt["dflash"]) {
+      fail("conflicting options --drafter and --dflash (use only one)");
+    }
+    a.opt["drafter"] = a.opt["dflash"];
+    a.opt.erase("dflash");
+  }
+  if (a.opt.count("gpu-mode") && !a.opt.count("parallel")) {
+    a.opt["parallel"] = a.opt["gpu-mode"];
+  }
+  if (a.opt.count("reasoning-budget-tokens")) {
+    if (a.opt.count("max-think-tokens") && a.opt["max-think-tokens"] != a.opt["reasoning-budget-tokens"]) {
+      fail("conflicting options --max-think-tokens and --reasoning-budget-tokens (use only one)");
+    }
+    a.opt["max-think-tokens"] = a.opt["reasoning-budget-tokens"];
+    a.opt.erase("reasoning-budget-tokens");
+  }
+  // Normalize `--ctx auto` / `--max-context auto` -> `ctx-auto = "1"` so auto-budget runs cleanly across all backends.
+  for (const char* ck : {"ctx", "max-context"}) {
+    if (a.opt.count(ck) && to_lower_copy(a.opt[ck]) == "auto") {
       a.opt.erase("ctx");
       a.opt.erase("max-context");
       a.opt["ctx-auto"] = "1";
-    } else {
-      a.opt.erase("ctx-auto");
+      break;
     }
   }
   plan::normalize_cli_gpu_selection_opts(a.opt);
   return a;
 }
 
-struct ExplicitDrafterEnvState {
-  bool effective_no_drafter = false;
-  bool explicit_drafter = false;
-  bool explicit_dflash2 = false;
-  bool effective_no_vision = false;
-  bool explicit_mmproj = false;
-};
-
-// P1-2: Unified CLI + environment drafter/vision explicit-override resolver shared between
-// direct startup (`apply_serve_bundle_discovery`) and Router catalog loads (`resolve_serve_catalog_or_initial_opts`).
-ExplicitDrafterEnvState inspect_explicit_drafter_vision_state(
-    const std::map<std::string, std::string>& opt,
-    bool force_no_drafter = false,
-    bool force_no_vision = false) {
-  ExplicitDrafterEnvState st;
-  auto is_off_val = [](std::string_view v) {
-    const std::string lo = to_lower_copy(v);
-    return lo == "0" || lo == "off" || lo == "none" || lo == "false";
-  };
-  const auto env_mmproj = platform::env_utf8("VX_MMPROJ");
-  const auto env_drafter = platform::env_utf8("VX_DRAFTER");
-  const auto env_dflash2 = platform::env_utf8("VX_DFLASH2_MODEL");
-
-  const bool has_mm_opt = opt.count("mmproj") > 0;
-  const bool mm_opt_is_auto = opt.count("mmproj-auto") > 0;
-  const bool mm_opt_explicit = has_mm_opt && !mm_opt_is_auto;
-  const bool mmproj_opt_off = mm_opt_explicit && is_off_val(opt.at("mmproj"));
-  const bool mmproj_env_off = !mm_opt_explicit && env_mmproj && is_off_val(*env_mmproj);
-  const bool no_vision_opt = (opt.count("no-vision") > 0 && opt.at("no-vision") != "0");
-  st.effective_no_vision = force_no_vision || no_vision_opt || mmproj_opt_off || mmproj_env_off;
-  const bool mmproj_env_set = env_mmproj && !env_mmproj->empty() && !is_off_val(*env_mmproj);
-  st.explicit_mmproj = !st.effective_no_vision && (mm_opt_explicit || mmproj_env_set);
-
-  const bool has_dr_opt = opt.count("drafter") > 0;
-  const bool dr_opt_is_auto = opt.count("drafter-auto") > 0;
-  const bool dr_opt_explicit = has_dr_opt && !dr_opt_is_auto;
-  const bool drafter_opt_off = dr_opt_explicit && is_off_val(opt.at("drafter"));
-  const bool drafter_env_off = !dr_opt_explicit && env_drafter && is_off_val(*env_drafter);
-  const bool no_drafter_opt = (opt.count("no-drafter") > 0 && opt.at("no-drafter") != "0");
-  st.effective_no_drafter = force_no_drafter || no_drafter_opt || drafter_opt_off || drafter_env_off;
-  const bool drafter_env_set = env_drafter && !env_drafter->empty() && !is_off_val(*env_drafter);
-  const bool dflash2_env_set = env_dflash2 && !env_dflash2->empty() && !is_off_val(*env_dflash2);
-  st.explicit_drafter = !st.effective_no_drafter && (dr_opt_explicit || drafter_env_set);
-  st.explicit_dflash2 = !st.effective_no_drafter && ((opt.count("dflash2-dir") > 0) || dflash2_env_set);
-  return st;
-}
-
 void apply_serve_bundle_discovery(Args& a) {
-  const auto st = inspect_explicit_drafter_vision_state(a.opt);
-  if (st.effective_no_vision) {
-    // Explicit off sentinel prevents GpuBackend/Gemma4Backend/Ds41Backend from re-discovering mmproj or enabling embedded ViT tensors.
-    a.opt["mmproj"] = "off";
-    a.opt["no-vision"] = "1";
-    a.opt.erase("no-external-mmproj");
-    a.opt.erase("mmproj-auto");
-  }
-  if (st.effective_no_drafter) {
-    // Normalize CLI/env off-sentinels to `no-drafter=1` so backends never interpret "off" as a drafter file path.
-    a.opt.erase("drafter");
-    a.opt.erase("drafter-auto");
-    a.opt.erase("dflash2-dir");
-    a.opt["no-drafter"] = "1";
-  }
-
+  const bool no_drafter = a.get("no-drafter", "0") != "0";
+  const bool no_vision = a.has("no-vision");
+  if (no_vision) a.opt.erase("mmproj");
   const std::string raw = a.has("model") ? a.get("model") : (!a.pos.empty() ? a.pos[0] : std::string());
   if (raw.empty()) return;
   const fs::path p = utf8_path(raw);
   std::error_code ec;
   if (!fs::exists(p, ec)) return;
-  const DiscoveredServeBundle b = discover_serve_bundle(p, st.effective_no_drafter, st.effective_no_vision);
+  const DiscoveredServeBundle b = discover_serve_bundle(p, no_drafter, no_vision);
   if (b.model_path.empty()) return;
   const std::string resolved = path_to_utf8(b.model_path);
   if (a.has("model")) a.opt["model"] = resolved;
   else if (!a.pos.empty()) a.pos[0] = resolved;
-  if (!st.effective_no_drafter && !st.explicit_drafter && !b.drafter_path.empty()) {
+  if (!no_drafter && !a.has("drafter") && !b.drafter_path.empty()) {
     a.opt["drafter"] = path_to_utf8(b.drafter_path);
     a.opt["drafter-auto"] = "1";
-  } else {
-    a.opt.erase("drafter-auto");
   }
-  // P1-2 & P1-3: Explicit user `--drafter` / `VX_DRAFTER` blocks auto `dflash2-dir`, while auto-discovered
-  // sibling `mtp.vxd` (`drafter-auto=1`) allows co-located compatible HF `DFlash2-DMTP/` to activate alongside it!
-  if (!st.effective_no_drafter && !st.explicit_drafter && !st.explicit_dflash2 && !b.dflash_dir.empty()) {
+  if (!no_drafter && !a.has("dflash2-dir") && !b.dflash_dir.empty()) {
     a.opt["dflash2-dir"] = path_to_utf8(b.dflash_dir);
   }
-  if (!st.effective_no_vision && !st.explicit_mmproj) {
-    if (!b.vision_path.empty()) {
-      a.opt["mmproj"] = path_to_utf8(b.vision_path);
-      // P1-2: Distinguish auto-discovered mmproj from explicit user `--mmproj` so backend still enforces hidden-size checks.
-      a.opt["mmproj-auto"] = "1";
-      a.opt.erase("no-external-mmproj");
-    } else if (b.vision_external_suppressed) {
-      // Incompatible external mmproj was explicitly rejected by bundle_discovery; keep embedded ViT enabled
-      // while blocking backend auto-rediscovery of the rejected external file.
-      a.opt["no-external-mmproj"] = "1";
-      a.opt.erase("mmproj-auto");
-    }
-  } else {
-    a.opt.erase("mmproj-auto");
+  if (!no_vision && !a.has("mmproj") && !b.vision_path.empty()) {
+    a.opt["mmproj"] = path_to_utf8(b.vision_path);
+  }
+  if (!no_vision && !a.has("mmproj") && b.vision_external_suppressed) {
+    a.opt["no-external-mmproj"] = "1";
   }
 }
 
@@ -1218,8 +1137,8 @@ ReplicaPlan resolve_replica_plan(const Args& a, const ModelCtx& m, const GpuHook
       else if (c == '-') s.push_back('_');
       else s.push_back(c);
     }
-    return s == "auto" || s == "pp" || s == "pipeline" || s == "tp_ep" || s == "tpep" || s == "tp+ep" ||
-           s == "hybrid" || s == "pp_tpep" || s == "hybrid_tpep";
+    return s == "auto" || s == "pp" || s == "pipeline" || s == "split" || s == "tp_ep" || s == "tpep" || s == "tp+ep" ||
+           s == "tensor" || s == "hybrid" || s == "pp_tpep" || s == "hybrid_tpep" || s == "peer" || s == "peer_tier" || s == "pool";
   };
   const bool has_num_parallel = a.has("parallel") && !is_parallel_mode_str(a.get("parallel"));
   int num_parallel = a.geti("max-active", 1);
@@ -1836,14 +1755,9 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   const bool want_gpu = a.get("backend", gpu && gpu->make_backend ? "gpu" : "mock") == "gpu";
 
   Args a_serve = a;
-  auto is_off_serve = [](std::string_view v) {
-    const std::string lo = to_lower_copy(v);
-    return lo == "0" || lo == "off" || lo == "none" || lo == "false";
-  };
+  const bool no_drafter_cli = a_serve.get("no-drafter", "0") != "0";
+  const bool no_vision_cli = a_serve.has("no-vision");
   apply_serve_bundle_discovery(a_serve);
-  const bool effective_no_drafter = a_serve.get("no-drafter", "0") != "0";
-  const bool effective_no_vision =
-      a_serve.has("no-vision") || (a_serve.has("mmproj") && is_off_serve(a_serve.get("mmproj")));
 
   // Discover `--models-dir` Router Mode catalog (plus VX_MODELS_DIR if set).
   std::vector<fs::path> models_dirs;
@@ -1853,19 +1767,18 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   if (const auto env_md = platform::env_utf8("VX_MODELS_DIR"); env_md && !env_md->empty() && models_dirs.empty()) {
     models_dirs.push_back(utf8_path(*env_md));
   }
-  const bool explicit_mock = !want_gpu && a_serve.get("backend", "") == "mock";
-  const bool has_initial_model = !a_serve.pos.empty() || a_serve.has("model") || a_serve.has("tok-dir") || explicit_mock;
+  const bool has_initial_model = !a_serve.pos.empty() || a_serve.has("model") || a_serve.has("tok-dir");
   if (!has_initial_model && models_dirs.empty()) {
     const fs::path cache_dir = default_vx_cache_dir(a_serve.has("cache-dir") ? utf8_path(a_serve.get("cache-dir")) : fs::path{});
-    if (!scan_serve_models_dir(cache_dir, effective_no_drafter, effective_no_vision).empty()) {
+    if (!scan_serve_models_dir(cache_dir, no_drafter_cli, no_vision_cli).empty()) {
       models_dirs.push_back(cache_dir);
     }
   }
 
   std::map<std::string, DiscoveredServeBundle> catalog_map;
   std::vector<HttpModelEntry> http_catalog;
-  if (!models_dirs.empty()) {
-    auto found = scan_serve_models_dirs(models_dirs, effective_no_drafter, effective_no_vision);
+  {
+    auto found = scan_serve_models_dirs(models_dirs, no_drafter_cli, no_vision_cli);
     for (auto& b : found) {
       if (catalog_map.count(b.model_id)) continue;
       HttpModelEntry entry;
@@ -1882,52 +1795,14 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     fail("vx serve: specify a model path, directory, --tok-dir, or --models-dir <dir>");
   }
 
-  auto same_physical_model_path = [](const fs::path& p1, const fs::path& p2) -> bool {
-    if (p1.empty() || p2.empty()) return false;
-    std::error_code ec;
-    if (fs::equivalent(p1, p2, ec) && !ec) return true;
-    ec.clear();
-    const fs::path c1 = fs::weakly_canonical(p1, ec);
-    if (ec) return false;
-    ec.clear();
-    const fs::path c2 = fs::weakly_canonical(p2, ec);
-    if (ec) return false;
-    return c1 == c2;
-  };
-  const fs::path initial_model_path =
-      a_serve.has("model") ? utf8_path(a_serve.get("model"))
-                           : (!a_serve.pos.empty() ? utf8_path(a_serve.pos[0]) : fs::path{});
-  std::string initial_pending_id;
-  if (has_initial_model) {
-    initial_pending_id = a_serve.has("model-id")
-                             ? a_serve.get("model-id")
-                             : (a_serve.has("model")
-                                    ? path_to_utf8(utf8_path(a_serve.get("model")).stem())
-                                    : (!a_serve.pos.empty()
-                                           ? path_to_utf8(utf8_path(a_serve.pos[0]).stem())
-                                           : (explicit_mock ? std::string("mock") : std::string("model"))));
-    // P1-1: Pre-check startup collision ONLY for explicit `--alias`/`--model-id`.
-    // Automatic IDs (derived from GGUF `general.name`/architecture in `api_config()`) are validated after
-    // metadata resolves inside `loader_thread` against the actual `pub_id` so distinct-pub-id stems never false-fail.
-    if (a_serve.has("model-id") && !catalog_map.empty()) {
-      if (auto cat_it = catalog_map.find(initial_pending_id); cat_it != catalog_map.end()) {
-        if (!same_physical_model_path(initial_model_path, cat_it->second.model_path)) {
-          fail("vx serve: initial model '{}' ({}) conflicts with --models-dir catalog entry '{}' ({}); pass a distinct --alias or remove the conflicting file",
-               initial_pending_id,
-               initial_model_path.empty() ? "(virtual)" : path_to_utf8(initial_model_path),
-               cat_it->first,
-               path_to_utf8(cat_it->second.model_path));
-        }
-      }
-    }
-  }
-
   // Parse & validate HTTP + swap/LoRA filesystem policies BEFORE binding or loading model weights.
   HttpConfig hc;
   hc.host = a_serve.get("host", "127.0.0.1");
   hc.port = a_serve.geti("port", 8080);
   if (hc.port < 0 || hc.port > 65535) fail("--port {}: expected integer in [0, 65535]", hc.port);
   hc.api_key = a_serve.get("api-key", std::getenv("VX_API_KEY") ? std::getenv("VX_API_KEY") : "");
+  // Per SECURITY.md, cross-origin browser requests are disabled by default on unauthenticated localhost;
+  // pass --cors-allow-origin <origin> (or "*") explicitly when serving external browser origins.
   std::string cors_val = a_serve.get("cors-allow-origin", "");
   if (const std::string lo = to_lower_copy(cors_val); lo == "none" || lo == "off") cors_val.clear();
   hc.cors_allow_origin = std::move(cors_val);
@@ -1967,11 +1842,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       fail("--swap-dir '{}': must be an existing directory", swap_dir_str);
     }
   }
-  // Separate Router Mode catalog-ID loading policy from arbitrary file-path swap & runtime LoRA policy
-  // so `--models-dir` on a non-loopback host NEVER weakens `--enable-swap` / `--swap-dir` restrictions.
-  const bool allow_path_swap = loopback_host || a_serve.has("enable-swap") || !swap_root.empty();
-  const bool allow_catalog_load = !catalog_map.empty();
-  const bool allow_swap_endpoint = allow_path_swap || allow_catalog_load;
+  const bool allow_swap = loopback_host || a_serve.has("enable-swap") || !swap_root.empty() || !catalog_map.empty();
   auto validate_swap_file = [&](const std::string& raw, const char* kind, std::string& err_out,
                                 bool allow_fitq_dir = false, bool allow_dflash_dir = false) -> bool {
     return validate_swap_path(raw, kind, swap_root, loopback_host, allow_fitq_dir, err_out, allow_dflash_dir);
@@ -2041,23 +1912,6 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     }
   }
 
-  // Construct HttpServer EARLY so `/health` immediately serves `503 {"status":"loading"}` while initial weights load,
-  // or `200 {"status":"ok","loaded":false}` immediately in Router Mode (`--models-dir` without initial model)!
-  std::unique_ptr<ServeRuntime> rt;
-  Args cur_args = a_serve;
-  std::mutex init_meta_mu;
-  std::string initial_model_id;
-  Args initial_model_args = a_serve;
-  std::string init_load_error;
-  std::atomic<bool> init_fatal_conflict{false};
-  ApiConfig serve_ac;
-
-  HttpServer http(nullptr, hc);
-  if (!http_catalog.empty()) http.set_model_catalog(http_catalog);
-  if (has_initial_model) {
-    http.set_loading_state(true, initial_pending_id);
-  }
-
   // Unified ServeRuntime builder used by initial startup, live hot-swap/load, and swap failure rollback.
   auto build_runtime = [&](const Args& runtime_args,
                            std::unique_ptr<ServeRuntime> target,
@@ -2077,9 +1931,8 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       target->sched->add_replica(*target->backends[r]);
     }
     ApiConfig ac = api_config(runtime_args, &target->m, target->backends[0].get());
-    ac.response_store = http.response_store();
-    ac.validate_lora_path = [allow_path_swap, swap_root, loopback_host](const std::string& raw, std::string& err_out) -> bool {
-      if (!allow_path_swap) {
+    ac.validate_lora_path = [allow_swap, swap_root, loopback_host](const std::string& raw, std::string& err_out) -> bool {
+      if (!allow_swap) {
         err_out = "runtime LoRA loading on non-loopback host requires --enable-swap or --swap-dir";
         return false;
       }
@@ -2091,8 +1944,26 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     return target;
   };
 
+  // Construct HttpServer EARLY so `/health` immediately serves `503 {"status":"loading"}` while initial weights load,
+  // or `200 {"status":"ok","loaded":false}` immediately in Router Mode (`--models-dir` without initial model)!
+  std::unique_ptr<ServeRuntime> rt;
+  Args cur_args = a_serve;
+  std::string init_load_error;
+  std::string initial_pending_id;
+  ApiConfig serve_ac;
+
+  HttpServer http(nullptr, hc);
+  if (!http_catalog.empty()) http.set_model_catalog(http_catalog);
+  if (has_initial_model) {
+    initial_pending_id = a_serve.has("model-id")
+                             ? a_serve.get("model-id")
+                             : (a_serve.has("model") ? path_to_utf8(utf8_path(a_serve.get("model")).stem())
+                                                     : (!a_serve.pos.empty() ? path_to_utf8(utf8_path(a_serve.pos[0]).stem()) : std::string("model")));
+    http.set_loading_state(true, initial_pending_id);
+  }
+
   // Live Model Hot-Swap & Router Mode Load (`POST /v1/models/swap` & `POST /v1/models/load`).
-  if (allow_swap_endpoint) http.set_swap_handler([&](const std::string& body, std::function<void(Api*)> publish) -> HttpReply {
+  if (allow_swap) http.set_swap_handler([&](const std::string& body, std::function<void(Api*)> publish) -> HttpReply {
     const auto t0 = std::chrono::steady_clock::now();
     auto swap_err = [](int status, const std::string& msg, const char* type) -> HttpReply {
       return HttpReply{status, "application/json",
@@ -2108,83 +1979,34 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     if (!j.is_object() || !j.contains("model") || !j["model"].is_string() || j["model"].get<std::string>().empty()) {
       return swap_err(400, "swap/load requires non-empty string 'model'", "invalid_request_error");
     }
-    std::string req_model = j["model"].get<std::string>();
-    std::string init_id_copy;
-    Args init_args_copy;
-    {
-      std::lock_guard lk(init_meta_mu);
-      init_id_copy = initial_model_id;
-      init_args_copy = initial_model_args;
-    }
+    std::string new_model = j["model"].get<std::string>();
     Args next_a = cur_args;
-    bool from_initial_preset = false;
-    std::string resolved_pos0 = next_a.pos.empty() ? std::string{} : next_a.pos[0];
-    const std::string init_pos0 = init_args_copy.pos.empty() ? std::string{} : init_args_copy.pos[0];
-    if (resolve_serve_catalog_or_initial_opts(req_model, init_id_copy, init_args_copy.opt, init_pos0, catalog_map,
-                                              effective_no_drafter, effective_no_vision, next_a.opt, resolved_pos0,
-                                              &from_initial_preset)) {
-      if (from_initial_preset) {
-        next_a = init_args_copy;
-      } else if (!resolved_pos0.empty()) {
-        if (next_a.pos.empty()) next_a.pos.push_back(resolved_pos0);
-        else next_a.pos[0] = resolved_pos0;
+    next_a.opt.erase("model");
+    next_a.opt.erase("model-id");
+    if (auto cat_it = catalog_map.find(new_model); cat_it != catalog_map.end()) {
+      // Trusted `--models-dir` catalog lookup by model ID
+      const auto& b = cat_it->second;
+      new_model = path_to_utf8(b.model_path);
+      next_a.opt["model-id"] = b.model_id;
+      if (!no_drafter_cli && !b.drafter_path.empty()) {
+        next_a.opt["drafter"] = path_to_utf8(b.drafter_path);
+        next_a.opt.erase("no-drafter");
+      } else {
+        next_a.opt.erase("drafter");
       }
-    } else {
-      std::error_code ec;
-      const bool path_exists = fs::exists(utf8_path(req_model), ec) && !ec;
-      const std::string lo_req = to_lower_copy(req_model);
-      const bool looks_like_path = path_exists ||
-                                   req_model.find('\\') != std::string::npos ||
-                                   (req_model.size() >= 2 && req_model[1] == ':') ||
-                                   (!req_model.empty() && req_model[0] == '/') ||
-                                   lo_req.ends_with(".gguf") || lo_req.ends_with(".fitq") || lo_req.ends_with(".vxds");
-      if (!allow_path_swap) {
-        if (looks_like_path) {
-          return swap_err(403, "arbitrary file-path model swap on non-loopback host requires --enable-swap or --swap-dir",
-                          "permission_error");
-        }
-        return HttpReply{404, "application/json",
-                         json{{"error",
-                               {{"message", std::format("model '{}' not found in model catalog", req_model)},
-                                {"type", "invalid_request_error"},
-                                {"param", "model"},
-                                {"code", "model_not_found"}}}}
-                             .dump(-1, ' ', false, json::error_handler_t::replace)};
-      }
-      if (!catalog_map.empty() && !path_exists) {
-        return HttpReply{404, "application/json",
-                         json{{"error",
-                               {{"message", std::format("model '{}' not found in model catalog", req_model)},
-                                {"type", "invalid_request_error"},
-                                {"param", "model"},
-                                {"code", "model_not_found"}}}}
-                             .dump(-1, ' ', false, json::error_handler_t::replace)};
-      }
-      std::string perr;
-      if (!validate_swap_file(req_model, "model", perr, /*allow_fitq_dir=*/true)) {
-        return swap_err(400, perr, "invalid_request_error");
-      }
-      next_a.opt.erase("model");
-      next_a.opt.erase("model-id");
-      next_a.opt.erase("drafter");
-      next_a.opt.erase("drafter-auto");
-      next_a.opt.erase("dflash2-dir");
-      next_a.opt.erase("no-external-mmproj");
-      next_a.opt.erase("mmproj-auto");
-      if (effective_no_drafter) next_a.opt["no-drafter"] = "1";
-      else next_a.opt.erase("no-drafter");
-      if (effective_no_vision) {
-        next_a.opt["mmproj"] = "off";
-        next_a.opt["no-vision"] = "1";
+      if (!no_vision_cli && !b.vision_path.empty()) {
+        next_a.opt["mmproj"] = path_to_utf8(b.vision_path);
       } else {
         next_a.opt.erase("mmproj");
-        next_a.opt.erase("no-vision");
       }
-      if (next_a.pos.empty()) next_a.pos.push_back(req_model);
-      else next_a.pos[0] = req_model;
-      apply_serve_bundle_discovery(next_a);
+    } else {
+      std::string perr;
+      if (!validate_swap_file(new_model, "model", perr, /*allow_fitq_dir=*/true)) {
+        return swap_err(400, perr, "invalid_request_error");
+      }
     }
-    (void)from_initial_preset;
+    if (next_a.pos.empty()) next_a.pos.push_back(new_model);
+    else next_a.pos[0] = new_model;
     if (j.contains("model_id") && !j["model_id"].is_null()) {
       if (!j["model_id"].is_string() || j["model_id"].get<std::string>().empty()) {
         return swap_err(400, "'model_id' must be a non-empty string", "invalid_request_error");
@@ -2211,16 +2033,10 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
         return swap_err(400, "'drafter' must be a string", "invalid_request_error");
       }
       const std::string d = j["drafter"].get<std::string>();
-      if (d.empty() || is_off_serve(d)) {
+      if (d.empty() || d == "none" || d == "off") {
         next_a.opt.erase("drafter");
-        next_a.opt.erase("drafter-auto");
-        next_a.opt.erase("dflash2-dir");
         next_a.opt["no-drafter"] = "1";
       } else {
-        if (!allow_path_swap && !spec::is_embedded_drafter_spec(d)) {
-          return swap_err(403, "runtime drafter path override on non-loopback host requires --enable-swap or --swap-dir",
-                          "permission_error");
-        }
         if ((want_gpu || !swap_root.empty()) && !spec::is_embedded_drafter_spec(d)) {
           std::string perr;
           if (!validate_swap_file(d, "drafter", perr, /*allow_fitq_dir=*/false, /*allow_dflash_dir=*/true)) {
@@ -2228,16 +2044,10 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
           }
         }
         next_a.opt.erase("no-drafter");
-        next_a.opt.erase("drafter-auto");
-        next_a.opt.erase("dflash2-dir");
         next_a.opt["drafter"] = d;
       }
     }
     if (j.contains("lora") && !j["lora"].is_null()) {
-      if (!allow_path_swap) {
-        return swap_err(403, "runtime LoRA loading on non-loopback host requires --enable-swap or --swap-dir",
-                        "permission_error");
-      }
       std::vector<std::string> raw_specs;
       auto push_csv = [&](const std::string& raw) {
         std::stringstream ss(raw);
@@ -2313,23 +2123,15 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       next_a.opt.erase("requests");
     }
     if (j.contains("ctx") && !j["ctx"].is_null()) {
-      if (j["ctx"].is_string() && to_lower_copy(j["ctx"].get<std::string>()) == "auto") {
-        next_a.opt.erase("ctx");
-        next_a.opt.erase("max-context");
-        next_a.opt["ctx-auto"] = "1";
-      } else {
-        int64_t cv = 0;
-        std::string err;
-        if (!parse_swap_int(j["ctx"], "ctx", 2, std::numeric_limits<int>::max(), cv, err)) {
-          return swap_err(400, err, "invalid_request_error");
-        }
-        next_a.opt["ctx"] = std::to_string(cv);
-        next_a.opt.erase("max-context");
-        next_a.opt.erase("ctx-auto");
+      int64_t cv = 0;
+      std::string err;
+      if (!parse_swap_int(j["ctx"], "ctx", 2, std::numeric_limits<int>::max(), cv, err)) {
+        return swap_err(400, err, "invalid_request_error");
       }
+      next_a.opt["ctx"] = std::to_string(cv);
+      next_a.opt.erase("max-context");
     }
 
-    // Phase 2: Pre-load candidate model metadata/tokenizer & validate api_config/arch options/embedded drafter BEFORE tearing down `rt`.
     auto next_rt = std::make_unique<ServeRuntime>();
     try {
       load_model(next_a, next_rt->m, want_gpu);
@@ -2401,7 +2203,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     return HttpReply{200, "application/json", out.dump(-1, ' ', false, json::error_handler_t::replace)};
   });
 
-  if (allow_swap_endpoint) http.set_unload_handler([&](std::function<void(Api*)> publish) -> HttpReply {
+  if (allow_swap) http.set_unload_handler([&](std::function<void(Api*)> publish) -> HttpReply {
     publish(nullptr);
     if (rt) {
       if (rt->sched) rt->sched->stop();
@@ -2506,44 +2308,12 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
                     "--temperature 0.6 --top-p 0.90 --top-k 30 --min-p 0.05` (see docs/QUALITY_GUIDE.ko.md)\n");
               }
             }
-            const std::string pub_id = rt->api->model_id();
-            if (!catalog_map.empty()) {
-              if (auto cat_it = catalog_map.find(pub_id); cat_it != catalog_map.end()) {
-                if (!same_physical_model_path(initial_model_path, cat_it->second.model_path)) {
-                  if (rt && rt->sched) rt->sched->stop();
-                  rt.reset();
-                  init_fatal_conflict.store(true, std::memory_order_release);
-                  fail("vx serve: initial model '{}' ({}) conflicts with --models-dir catalog entry '{}' ({}); pass a distinct --alias or remove the conflicting file",
-                       pub_id,
-                       initial_model_path.empty() ? "(virtual)" : path_to_utf8(initial_model_path),
-                       cat_it->first,
-                       path_to_utf8(cat_it->second.model_path));
-                }
-              }
-            }
-            {
-              std::lock_guard lk(init_meta_mu);
-              initial_model_id = pub_id;
-              initial_model_args = a_serve;
-            }
-            if (!http_catalog.empty()) {
-              const bool already_in_cat = std::any_of(http_catalog.begin(), http_catalog.end(),
-                                                      [&](const HttpModelEntry& e) { return e.id == pub_id; });
-              if (!already_in_cat) {
-                HttpModelEntry entry;
-                entry.id = pub_id;
-                entry.meta = rt->api->model_meta();
-                entry.loaded = true;
-                http_catalog.insert(http_catalog.begin(), std::move(entry));
-                http.set_model_catalog(http_catalog);
-              }
-            }
             std::fflush(stdout);
             return rt->api.get();
           },
           init_load_error);
       if (!ok) {
-        if (http_catalog.empty() || init_fatal_conflict.load(std::memory_order_acquire)) {
+        if (http_catalog.empty()) {
           g_stop.store(true, std::memory_order_release);
         } else {
           std::fprintf(stderr, "router: initial load of '%s' failed: %s (server stays ready for other catalog models)\n",
@@ -3190,13 +2960,11 @@ int cmd_ctl(const Args& a) {
     cli.set_read_timeout(600, 0);
     json body = {{"model", a.pos[1]}};
     if (a.has("kv")) body["kv"] = a.get("kv");
-    if (a.get("no-drafter", "0") != "0") body["drafter"] = "off";
-    else if (a.has("drafter")) body["drafter"] = a.get("drafter");
+    if (a.has("drafter")) body["drafter"] = a.get("drafter");
     if (a.has("lora")) body["lora"] = a.get("lora");
     if (a.has("model-id")) body["model_id"] = a.get("model-id");
     if (a.has("slots")) body["slots"] = a.geti("slots", 8);
-    if (a.has("ctx-auto")) body["ctx"] = "auto";
-    else if (a.has("ctx")) body["ctx"] = a.geti("ctx", 8192);
+    if (a.has("ctx")) body["ctx"] = a.geti("ctx", 8192);
     res = cli.Post(base + "/models/swap", hd, body.dump(), "application/json");
   } else if (what == "lora") {
     if (a.pos.size() == 1) {
@@ -4841,27 +4609,18 @@ int cmd_export_tokenizer(const Args& a) {
 }  // namespace
 
 #ifndef CX_BRAND_NAME
-#define CX_BRAND_NAME "BlackwellXceed"
+#define CX_BRAND_NAME "CUDAXceed"
 #endif
-std::vector<fs::path> resolve_list_rm_extra_dirs(const Args& a, bool include_pos_dirs) {
+int cmd_list(const Args& a) {
   std::vector<fs::path> extra_dirs;
-  for (const auto& d : split_lines(a.get("models-dir", ""))) {
-    if (!d.empty()) extra_dirs.push_back(utf8_path(d));
-  }
-  if (include_pos_dirs) {
-    for (const auto& p : a.pos) {
-      if (!p.empty()) extra_dirs.push_back(utf8_path(p));
+  for (const auto& d : split_lines(a.get("models-dir", ""))) extra_dirs.push_back(utf8_path(d));
+  for (const auto& p : a.pos) extra_dirs.push_back(utf8_path(p));
+  {
+    std::error_code ec;
+    if (extra_dirs.empty() && fs::is_directory(fs::path("models"), ec)) {
+      extra_dirs.push_back(fs::path("models"));
     }
   }
-  std::error_code ec;
-  if (extra_dirs.empty() && fs::is_directory(fs::path("models"), ec)) {
-    extra_dirs.push_back(fs::path("models"));
-  }
-  return extra_dirs;
-}
-
-int cmd_list(const Args& a) {
-  const auto extra_dirs = resolve_list_rm_extra_dirs(a, /*include_pos_dirs=*/true);
   const fs::path cache_override = a.has("cache-dir") ? utf8_path(a.get("cache-dir")) : fs::path{};
   const auto items = list_cached_serve_models(extra_dirs, cache_override);
   if (a.has("json")) {
@@ -4899,14 +4658,10 @@ int cmd_list(const Args& a) {
 }
 
 int cmd_rm(const Args& a) {
-  if (a.pos.empty() || a.pos.size() > 1) {
-    fail("usage: vx rm <model_id> [--cache-dir DIR] [--models-dir DIR] [--config FILE]");
-  }
+  if (a.pos.empty()) fail("usage: vx rm <model_id> [--cache-dir DIR]");
   const fs::path cache_override = a.has("cache-dir") ? utf8_path(a.get("cache-dir")) : fs::path{};
-  // P0-1: Share the exact same external-root resolution as `cmd_list()` (including `--models-dir` and `--config models_dir`).
-  const auto extra_list_dirs = resolve_list_rm_extra_dirs(a, /*include_pos_dirs=*/false);
   std::string removed_id, err;
-  if (!remove_cached_serve_model(a.pos[0], removed_id, err, cache_override, extra_list_dirs)) {
+  if (!remove_cached_serve_model(a.pos[0], removed_id, err, cache_override)) {
     fail("{}", err.empty() ? ("no cached model matched '" + a.pos[0] + "'") : err);
   }
   std::printf("Removed cached model '%s'\n", removed_id.c_str());
@@ -4915,75 +4670,6 @@ int cmd_rm(const Args& a) {
 
 std::map<std::string, std::string> parse_serve_argv(int argc, char** argv, int from) {
   return parse(argc, argv, from).opt;
-}
-
-std::map<std::string, std::string> resolve_serve_bundle_opts(int argc, char** argv, int from) {
-  Args a = parse(argc, argv, from);
-  apply_serve_bundle_discovery(a);
-  return a.opt;
-}
-
-bool resolve_serve_catalog_or_initial_opts(
-    const std::string& req_model,
-    const std::string& initial_model_id,
-    const std::map<std::string, std::string>& initial_opt,
-    const std::string& initial_pos0,
-    const std::map<std::string, DiscoveredServeBundle>& catalog_map,
-    bool effective_no_drafter,
-    bool effective_no_vision,
-    std::map<std::string, std::string>& out_opt,
-    std::string& out_pos0,
-    bool* out_from_initial) {
-  if (out_from_initial) *out_from_initial = false;
-  if (!initial_model_id.empty() && req_model == initial_model_id) {
-    // P1-1: Prioritize verified initial model preset BEFORE `catalog_map` lookup so reloading the initial
-    // model (even when it also exists inside `--models-dir`) preserves explicit `--drafter`, `--mmproj`, etc.!
-    out_opt = initial_opt;
-    out_pos0 = initial_pos0;
-    if (out_from_initial) *out_from_initial = true;
-    return true;
-  }
-  const auto cat_it = catalog_map.find(req_model);
-  if (cat_it == catalog_map.end()) return false;
-  out_opt.erase("model");
-  out_opt.erase("model-id");
-  out_opt.erase("drafter");
-  out_opt.erase("drafter-auto");
-  out_opt.erase("dflash2-dir");
-  out_opt.erase("no-drafter");
-  out_opt.erase("mmproj");
-  out_opt.erase("no-vision");
-  out_opt.erase("no-external-mmproj");
-  out_opt.erase("mmproj-auto");
-  const auto& b = cat_it->second;
-  out_pos0 = path_to_utf8(b.model_path);
-  out_opt["model-id"] = b.model_id;
-  // P1-2: Use the EXACT same explicit drafter/vision env+flag resolver as direct startup so `VX_DRAFTER`,
-  // `VX_DFLASH2_MODEL`, and `VX_MMPROJ` strictly override catalog auto-discovery!
-  const auto st = inspect_explicit_drafter_vision_state(out_opt, effective_no_drafter, effective_no_vision);
-  if (st.effective_no_drafter) {
-    out_opt["no-drafter"] = "1";
-  } else {
-    if (!st.explicit_drafter && !b.drafter_path.empty()) {
-      out_opt["drafter"] = path_to_utf8(b.drafter_path);
-      out_opt["drafter-auto"] = "1";
-    }
-    if (!st.explicit_drafter && !st.explicit_dflash2 && !b.dflash_dir.empty()) {
-      out_opt["dflash2-dir"] = path_to_utf8(b.dflash_dir);
-    }
-  }
-  if (st.effective_no_vision) {
-    out_opt["mmproj"] = "off";
-    out_opt["no-vision"] = "1";
-  } else if (!st.explicit_mmproj) {
-    if (!b.vision_path.empty()) {
-      out_opt["mmproj"] = path_to_utf8(b.vision_path);
-      out_opt["mmproj-auto"] = "1";
-    } else if (b.vision_external_suppressed) {
-      out_opt["no-external-mmproj"] = "1";
-    }
-  }
-  return true;
 }
 
 void usage() {
@@ -5001,7 +4687,7 @@ void usage() {
       "           [--no-remote-images] [--allow-private-image-urls] [--verbose]\n"
       "           [--lang-guard off|auto|force|auto-en|force-en|auto-latin|force-latin|auto-ko-only|force-ko-only] [--lang-profile ko-en|en|latin|ko]\n"
       "           [--mode default|exact|lossless|reproducible|fast] [--no-relax] [--no-async-overlap] [--disable LIST] [--opt-in LIST]\n"
-      "           [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--kv-ram] [--remeasure] [--backend gpu|mock]\n"
+      "           [--parallel|--gpu-mode auto|pp|split|tp_ep|hybrid|peer] [--gpu-share|--tensor-split 70:30] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--kv-ram] [--remeasure] [--backend gpu|mock]\n"
       "  vx chat [<model|dir>] [--config FILE] [--mmproj <mmproj.gguf>] [--no-vision] [--no-drafter] [--image <img.png>] [--drafter <vxd>] [--ctx auto|N] [--system TEXT] [--max-tokens N] [--no-think] [--show-reasoning]\n"
       "  vx chat [--url http://127.0.0.1:8080/v1] [--image <img.png>] [--system TEXT] [--no-think] [--show-reasoning]\n"
       "  vx list [--models-dir DIR] [--cache-dir DIR] [--json]\n"

@@ -1371,6 +1371,9 @@ class GpuBackend final : public Backend {
     gpu::resolve_max_context(mb, c);
     spec::SpecConfig sc;
     sc.allow_dflash2 = allow_d2_session;
+    sc.adaptive_draft_k = !explicit_draft_opt.has_value() &&
+                          (c.sel.mode == kern::Mode::Default || c.sel.lossless_preset) &&
+                          !c.sel.require_batch_invariance && !c.sel.verify && !o.count("arm");
     sc.dflash2_plan.prefer_en_vocab = prefer_en_vocab_early;
     sc.auto_max_rows = !explicit_rows;
     bool d2_model_on = allow_d2_env && (d2_env && !d2_env->empty());
@@ -2196,8 +2199,14 @@ class GpuBackend final : public Backend {
     ws_lend_on_ = (!env_ws_lend || !*env_ws_lend || std::atoi(env_ws_lend) != 0) &&
                   cfg_.prefill_allowed && !multi_tpep && cfg_.sel.mode == kern::Mode::Default && !cfg_.sel.verify;
     if (ws_lend_on_) {
-      (void)se_->release_prefill_workspace();
-      ws_lent_ = true;
+      try {
+        (void)se_->release_prefill_workspace();
+        ws_lent_ = true;
+      } catch (const ResourceExhaustedError& ex) {
+        ws_lend_on_ = false;
+        ws_lent_ = false;
+        std::fprintf(stderr, "[vx serve] warning: prefill workspace lending disabled at startup (%s)\n", ex.what());
+      }
     }
 
     info_.name = std::format("gpu: S2 verify windows on S1{}{}", c.tracks_off.empty() ? " + tracks" : " (tracks off: " + track_off + ")",
@@ -3431,8 +3440,14 @@ class GpuBackend final : public Backend {
     next_se->set_device_sampler(scfg_.device_sampler);
     if (kv_evict_cb_) next_se->set_kv_evict_callback(kv_evict_cb_);
     if (ws_lend_on_) {
-      (void)next_se->release_prefill_workspace();
-      next_lent = true;
+      try {
+        (void)next_se->release_prefill_workspace();
+        next_lent = true;
+      } catch (const ResourceExhaustedError& ex) {
+        ws_lend_on_ = false;
+        next_lent = false;
+        std::fprintf(stderr, "[vx serve] warning: prefill workspace lending disabled on wake (%s)\n", ex.what());
+      }
     }
     measured_short_cap_ = resolve_short_prefill_cap(*next_se);
     scfg_.pf_short_max = measured_short_cap_;

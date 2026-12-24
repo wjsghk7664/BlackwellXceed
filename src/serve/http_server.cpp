@@ -23,10 +23,6 @@
 #include "serve/sha256.h"
 #include "serve/webui_html.h"
 
-#ifndef CX_BRAND_SLUG
-#define CX_BRAND_SLUG "blackwellxceed"
-#endif
-
 namespace vx::serve {
 
 bool is_loopback(const std::string& host) {
@@ -106,38 +102,38 @@ bool accepts_html(const httplib::Request& req) {
   for (unsigned char ch : acc) lo.push_back(static_cast<char>(std::tolower(ch)));
   return lo.find("text/html") != std::string::npos;
 }
-// P0-4: Recognize strict same-origin browser requests (`Origin: http://<Host>` or `https://<Host>`)
-// so the embedded WebUI works natively on loopback with default CORS disabled (`cors_allow_origin == ""`)
-// while still blocking cross-origin requests (e.g. different host or different port).
-bool is_same_origin_request(std::string_view origin_hdr, std::string_view host_hdr) {
-  if (origin_hdr.empty() || host_hdr.empty()) return false;
-  std::string_view rest = origin_hdr;
-  std::string_view default_port;
-  if (rest.rfind("http://", 0) == 0) {
-    rest.remove_prefix(7);
-    default_port = "80";
-  } else if (rest.rfind("https://", 0) == 0) {
-    rest.remove_prefix(8);
-    default_port = "443";
-  } else {
-    return false;
+// Exact same-origin check (RFC 6454): compares `Origin` (`http://host[:port]` or `https://host[:port]`)
+// against the request `Host` header (normalized lowercase + default port elision) so same-origin browser
+// WebUI requests succeed even when `cors_allow_origin == ""`, while all cross-origin browser requests stay blocked.
+bool is_same_origin(std::string_view origin_hdr, std::string_view raw_host) {
+  if (origin_hdr.empty() || raw_host.empty()) return false;
+  const size_t sep = origin_hdr.find("://");
+  if (sep == std::string_view::npos) return false;
+  std::string scheme;
+  scheme.reserve(sep);
+  for (size_t i = 0; i < sep; ++i) scheme.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(origin_hdr[i]))));
+  if (scheme != "http" && scheme != "https") return false;
+  const std::string_view auth = origin_hdr.substr(sep + 3);
+  if (auth.empty()) return false;
+  for (unsigned char ch : auth) {
+    if (ch <= 0x20u || ch == 0x7fu || ch == '/' || ch == '?' || ch == '#' || ch == '@' || ch == '\\') return false;
   }
-  if (rest.empty()) return false;
-  for (unsigned char ch : rest) {
-    if (ch <= 0x20 || ch == '/' || ch == '?' || ch == '#' || ch == '@') return false;
-  }
-  auto lower = [](std::string_view sv) {
-    std::string s;
-    s.reserve(sv.size());
-    for (unsigned char c : sv) s.push_back(static_cast<char>(std::tolower(c)));
-    return s;
+  auto normalize_authority = [&](std::string_view a) -> std::string {
+    std::string lo;
+    lo.reserve(a.size());
+    for (unsigned char ch : a) lo.push_back(static_cast<char>(std::tolower(ch)));
+    const std::string def_port = (scheme == "https") ? ":443" : ":80";
+    if (lo.size() > def_port.size() && lo.ends_with(def_port)) {
+      const size_t cut = lo.size() - def_port.size();
+      if (lo.front() == '[') {
+        if (cut > 0 && lo[cut - 1] == ']') lo.resize(cut);
+      } else if (lo.find(':') == cut) {
+        lo.resize(cut);
+      }
+    }
+    return lo;
   };
-  const std::string lo_o = lower(rest);
-  const std::string lo_h = lower(host_hdr);
-  if (lo_o == lo_h) return true;
-  if (lo_o == lo_h + ":" + std::string(default_port)) return true;
-  if (lo_h == lo_o + ":" + std::string(default_port)) return true;
-  return false;
+  return normalize_authority(auth) == normalize_authority(raw_host);
 }
 }  // namespace
 
@@ -151,16 +147,15 @@ struct HttpServer::Impl {
   Api* active_api = nullptr;  // nullptr while loading, swapping, unloaded, or shutting down
   Api* cancel_api = nullptr;  // stays valid until inflight == 0 so /v1/cancel and shutdown can cancel active work safely
   int inflight = 0;
-  std::shared_ptr<std::atomic<int>> active_streams = std::make_shared<std::atomic<int>>(0);
   int max_concurrent_req = 32;
   bool shutting_down = false;
   bool loading = false;
   bool swapping = false;
   std::string pending_model;
   std::vector<HttpModelEntry> catalog;
+  std::shared_ptr<ResponseStore> resp_store = make_response_store();
   HttpServer::SwapFn swap_fn;
   HttpServer::UnloadFn unload_fn;
-  std::shared_ptr<ResponseStore> shared_resp_store = make_response_store();
   HttpConfig c;
   httplib::Server svr;
   std::thread th;
@@ -169,6 +164,7 @@ struct HttpServer::Impl {
   std::ofstream log;
 
   Impl(Api* a, const HttpConfig& cfg) : active_api(a), cancel_api(a), c(cfg) {
+    if (a) a->set_response_store(resp_store);
     svr.set_tcp_nodelay(true);
   }
 
@@ -202,21 +198,15 @@ struct HttpServer::Impl {
     explicit operator bool() const { return api != nullptr; }
   };
 
-  struct StreamCounterGuard {
-    std::shared_ptr<std::atomic<int>> counter;
-    bool active = false;
-    explicit StreamCounterGuard(std::shared_ptr<std::atomic<int>> cnt) : counter(std::move(cnt)), active(true) {
-      if (counter) counter->fetch_add(1, std::memory_order_acq_rel);
-    }
-    ~StreamCounterGuard() { release(); }
-    void release() {
-      if (active) {
-        active = false;
-        if (counter) counter->fetch_sub(1, std::memory_order_acq_rel);
-      }
-    }
-    StreamCounterGuard(const StreamCounterGuard&) = delete;
-    StreamCounterGuard& operator=(const StreamCounterGuard&) = delete;
+  // Holds an `ApiLease` for the FULL lifetime of an active SSE/NDJSON stream so concurrent hot-swaps
+  // wait cleanly on `inflight == 0` instead of tearing down or cancelling the scheduler mid-stream!
+  struct StreamLeaseGuard {
+    ApiLease lease;
+    explicit StreamLeaseGuard(ApiLease&& l) : lease(std::move(l)) {}
+    ~StreamLeaseGuard() { release(); }
+    void release() { lease = ApiLease{}; }
+    StreamLeaseGuard(const StreamLeaseGuard&) = delete;
+    StreamLeaseGuard& operator=(const StreamLeaseGuard&) = delete;
   };
 
   ApiLease acquire_api(bool allow_during_drain = false, bool* out_busy = nullptr, bool exempt_overload = false) {
@@ -232,203 +222,9 @@ struct HttpServer::Impl {
     return ApiLease(this, a);
   }
 
-  static std::string json_error(std::string_view msg, std::string_view type = "server_error",
-                                std::string_view param = {}, std::string_view code = {}) {
-    nlohmann::json j = {{"error",
-                         {{"message", sanitize_log_field(msg)},
-                          {"type", std::string(type)},
-                          {"param", param.empty() ? nlohmann::json(nullptr) : nlohmann::json(std::string(param))},
-                          {"code", code.empty() ? nlohmann::json(nullptr) : nlohmann::json(std::string(code))}}}};
+  static std::string json_error(std::string_view msg, std::string_view type = "server_error") {
+    nlohmann::json j = {{"error", {{"message", sanitize_log_field(msg)}, {"type", std::string(type)}}}};
     return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
-  }
-
-  // Global lock order invariant: ALWAYS acquire `swap_mu` BEFORE `state_mu`, NEVER `state_mu` -> `swap_mu`.
-  // Returns an unlocked unique_lock immediately when `shutting_down` is true (never deadlocks with `load_initial_api`).
-  std::unique_lock<std::mutex> wait_for_initial_load_and_lock_swap() {
-    while (true) {
-      {
-        std::unique_lock lk(state_mu);
-        load_cv.wait(lk, [this] { return !loading || shutting_down; });
-        if (shutting_down) return {};
-      }
-      std::unique_lock<std::mutex> slk(swap_mu);
-      std::lock_guard lk(state_mu);
-      if (shutting_down) return {};
-      if (!loading) return slk;
-    }
-  }
-
-  // Shared swap execution helper serialized under `swap_mu` (caller holds `slk`).
-  HttpReply execute_swap_locked(std::unique_lock<std::mutex>& slk, const std::string& swap_body, HttpServer::SwapFn fn_copy) {
-    (void)slk;
-    {
-      std::lock_guard lk(state_mu);
-      if (shutting_down) {
-        return HttpReply{503, "application/json", json_error("server is shutting down", "server_error")};
-      }
-      swapping = true;
-    }
-    struct SwapGuard {
-      Impl* self;
-      ~SwapGuard() {
-        std::lock_guard lk(self->state_mu);
-        self->swapping = false;
-      }
-    } sguard{this};
-    auto publish = [this](Api* next_api) {
-      std::unique_lock lk(state_mu);
-      if (!next_api) {
-        active_api = nullptr;
-        inflight_cv.wait(lk, [this] { return inflight == 0; });
-        cancel_api = nullptr;
-      } else if (!shutting_down) {
-        active_api = next_api;
-        cancel_api = next_api;
-        loading = false;
-        pending_model.clear();
-      }
-    };
-    try {
-      return fn_copy(swap_body, publish);
-    } catch (const std::exception& e) {
-      return HttpReply{500, "application/json", json_error(e.what(), "server_error")};
-    }
-  }
-
-  struct ModelAcquireResult {
-    std::shared_ptr<ApiLease> lease;
-    HttpReply err;
-    bool busy = false;
-  };
-
-  // Unified atomic model routing + lease acquisition (P1-4, P1-5, P1-6):
-  // - Atomically verifies active model ID AND increments `inflight` in a single `state_mu` lock (eliminating
-  //   check-then-acquire races between concurrent requests targeting different models).
-  // - Auto-swaps cataloged models serialized under `swap_mu` (waits cleanly for any in-flight streams to finish
-  //   because streams hold their `ApiLease` until teardown!).
-  // - Rejects unknown models in Router Mode with 404 `model_not_found` WITHOUT unloading the live model.
-  ModelAcquireResult acquire_api_for_model(const std::string& body,
-                                           bool allow_ollama_latest_tag = false,
-                                           bool strict_single_model = false) {
-    std::string req_model;
-    try {
-      check_json_nesting_depth(body);
-      const auto j = nlohmann::json::parse(body);
-      if (j.is_object() && j.contains("model") && j["model"].is_string()) {
-        req_model = j["model"].get<std::string>();
-      }
-    } catch (...) {
-      // Malformed JSON is handled by the downstream endpoint handler (400).
-    }
-    if (req_model == "default") req_model.clear();
-
-    auto matches_id = [&](const std::string& candidate_id, const std::string& want) -> bool {
-      if (want.empty()) return true;
-      if (candidate_id == want) return true;
-      if (allow_ollama_latest_tag && want.size() > 7 && want.compare(want.size() - 7, 7, ":latest") == 0) {
-        return candidate_id == want.substr(0, want.size() - 7);
-      }
-      return false;
-    };
-
-    for (int attempt = 0; attempt < 8; ++attempt) {
-      std::string matched_cat_id;
-      bool has_catalog = false;
-      bool has_swap = false;
-      {
-        std::lock_guard lk(state_mu);
-        if (shutting_down) {
-          return {{}, HttpReply{503, "application/json", json_error("server is shutting down", "server_error")}, false};
-        }
-        has_catalog = !catalog.empty();
-        has_swap = static_cast<bool>(swap_fn);
-        if (active_api) {
-          const bool id_ok = req_model.empty() || matches_id(active_api->model_id(), req_model) ||
-                             (!has_catalog && !strict_single_model);
-          if (id_ok) {
-            if (max_concurrent_req > 0 && inflight >= max_concurrent_req) {
-              return {{}, unavailable_reply_locked(/*busy=*/true), true};
-            }
-            ++inflight;
-            return {std::make_shared<ApiLease>(this, active_api), {}, false};
-          }
-        }
-        if (!has_catalog) {
-          if (!active_api) return {{}, unavailable_reply_locked(false), false};
-          return {{},
-                  HttpReply{404, "application/json",
-                            json_error("model '" + req_model + "' not found", "invalid_request_error", "model", "model_not_found")},
-                  false};
-        }
-        if (req_model.empty()) {
-          return {{}, unavailable_reply_locked(false), false};
-        }
-        for (const auto& entry : catalog) {
-          if (matches_id(entry.id, req_model)) {
-            matched_cat_id = entry.id;
-            break;
-          }
-        }
-      }
-      if (matched_cat_id.empty()) {
-        return {{},
-                HttpReply{404, "application/json",
-                          json_error("model '" + req_model + "' not found", "invalid_request_error", "model", "model_not_found")},
-                false};
-      }
-      if (!has_swap) {
-        return {{},
-                HttpReply{404, "application/json",
-                          json_error("model '" + matched_cat_id + "' is not loaded and hot-swap is disabled",
-                                     "invalid_request_error", "model", "model_not_found")},
-                false};
-      }
-
-      std::unique_lock slk = wait_for_initial_load_and_lock_swap();
-      if (!slk.owns_lock()) {
-        return {{}, HttpReply{503, "application/json", json_error("server is shutting down", "server_error")}, false};
-      }
-      HttpServer::SwapFn fn_copy;
-      {
-        std::lock_guard lk(state_mu);
-        if (shutting_down) {
-          return {{}, HttpReply{503, "application/json", json_error("server is shutting down", "server_error")}, false};
-        }
-        if (active_api && active_api->model_id() == matched_cat_id) {
-          if (max_concurrent_req > 0 && inflight >= max_concurrent_req) {
-            return {{}, unavailable_reply_locked(/*busy=*/true), true};
-          }
-          ++inflight;
-          return {std::make_shared<ApiLease>(this, active_api), {}, false};
-        }
-        fn_copy = swap_fn;
-      }
-      if (!fn_copy) {
-        return {{}, HttpReply{501, "application/json", json_error("model hot-swap not enabled on this server", "invalid_request_error")}, false};
-      }
-      const std::string swap_body =
-          nlohmann::json{{"model", matched_cat_id}}.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
-      HttpReply sr = execute_swap_locked(slk, swap_body, std::move(fn_copy));
-      if (sr.status != 200) {
-        return {{}, std::move(sr), false};
-      }
-      // Still holding `swap_mu`! Atomically verify the newly published API and take the `ApiLease` BEFORE
-      // releasing `swap_mu` so no competing request can swap it out from under us (P1-5)!
-      {
-        std::lock_guard lk(state_mu);
-        if (shutting_down) {
-          return {{}, HttpReply{503, "application/json", json_error("server is shutting down", "server_error")}, false};
-        }
-        if (active_api && matches_id(active_api->model_id(), req_model)) {
-          if (max_concurrent_req > 0 && inflight >= max_concurrent_req) {
-            return {{}, unavailable_reply_locked(/*busy=*/true), true};
-          }
-          ++inflight;
-          return {std::make_shared<ApiLease>(this, active_api), {}, false};
-        }
-      }
-    }
-    return {{}, unavailable_reply(false), false};
   }
 
   static std::string sanitize_log_field(std::string_view s) {
@@ -466,10 +262,8 @@ struct HttpServer::Impl {
 
   // A streaming reply: SSE events pulled from the request's queue on this connection's thread. A failed write = the
   // client is gone: the queue is marked and the scheduler cancels the request at the next window boundary.
-  // P1-6: Holds `lease` (`inflight`) for the full lifetime of the stream so concurrent swaps wait cleanly.
   static void stream(httplib::Response& res, const Api::Result& r, std::function<bool()> is_closed = {},
-                     std::shared_ptr<StreamCounterGuard> sg = nullptr,
-                     std::shared_ptr<ApiLease> lease = nullptr) {
+                     std::shared_ptr<StreamLeaseGuard> sg = nullptr) {
     auto q = r.stream;
     auto idle_ticks = std::make_shared<int>(0);
     res.status = 200;
@@ -525,17 +319,15 @@ struct HttpServer::Impl {
           }
           return true;
         },
-        [q, sg, lease](bool success) mutable {
+        [q, sg](bool success) {
           if (!success) q->client_gone();
           if (sg) sg->release();
-          lease.reset();
         });
   }
 
   // Ollama's streaming form: one JSON object per line (application/x-ndjson), converted from the OpenAI events
   static void stream_lines(httplib::Response& res, const OllamaResult& o, std::function<bool()> is_closed = {},
-                           std::shared_ptr<StreamCounterGuard> sg = nullptr,
-                           std::shared_ptr<ApiLease> lease = nullptr) {
+                           std::shared_ptr<StreamLeaseGuard> sg = nullptr) {
     auto q = o.stream;
     auto conv = o.line;
     res.status = 200;
@@ -569,17 +361,15 @@ struct HttpServer::Impl {
           }
           return true;
         },
-        [q, sg, lease](bool success) mutable {
+        [q, sg](bool success) {
           if (!success) q->client_gone();
           if (sg) sg->release();
-          lease.reset();
         });
   }
 
   // Anthropic Messages API streaming SSE: typed `event: <type>\ndata: <json>\n\n` frames converted from OpenAI events.
   static void stream_anthropic(httplib::Response& res, const AnthropicResult& ar, std::function<bool()> is_closed = {},
-                               std::shared_ptr<StreamCounterGuard> sg = nullptr,
-                               std::shared_ptr<ApiLease> lease = nullptr) {
+                               std::shared_ptr<StreamLeaseGuard> sg = nullptr) {
     auto q = ar.stream;
     auto conv = ar.sse_chunk;
     auto idle_ticks = std::make_shared<int>(0);
@@ -633,17 +423,15 @@ struct HttpServer::Impl {
           }
           return true;
         },
-        [q, sg, lease](bool success) mutable {
+        [q, sg](bool success) {
           if (!success) q->client_gone();
           if (sg) sg->release();
-          lease.reset();
         });
   }
 
   // OpenAI Responses API streaming SSE: typed `event: response.*\ndata: <json>\n\n` frames converted from OpenAI events.
   static void stream_responses(httplib::Response& res, const Api::ResponsesResult& rr, std::function<bool()> is_closed = {},
-                               std::shared_ptr<StreamCounterGuard> sg = nullptr,
-                               std::shared_ptr<ApiLease> lease = nullptr) {
+                               std::shared_ptr<StreamLeaseGuard> sg = nullptr) {
     auto q = rr.stream;
     auto conv = rr.sse_chunk;
     auto idle_ticks = std::make_shared<int>(0);
@@ -669,7 +457,7 @@ struct HttpServer::Impl {
               bool nb_to = false;
               if (!q->pop(ev, 0, nb_to)) {
                 if (!nb_to) {
-                  batch.append(conv("[CANCELLED]"));
+                  batch.append(conv("[STREAM_ABORTED]"));
                   done = true;
                 }
                 break;
@@ -683,8 +471,11 @@ struct HttpServer::Impl {
             return true;
           }
           if (!timed_out) {
-            const std::string cancel_ev = conv("[CANCELLED]");
-            if (!cancel_ev.empty()) (void)sink.write(cancel_ev.data(), cancel_ev.size());
+            const std::string tail = conv("[STREAM_ABORTED]");
+            if (!tail.empty() && !sink.write(tail.data(), tail.size())) {
+              q->client_gone();
+              return false;
+            }
             sink.done();
             return true;
           }
@@ -702,18 +493,25 @@ struct HttpServer::Impl {
           }
           return true;
         },
-        [q, sg, lease](bool success) mutable {
+        [q, sg](bool success) {
           if (!success) q->client_gone();
           if (sg) sg->release();
-          lease.reset();
         });
   }
 
-  static HttpReply unavailable_reply_from_state(bool busy, bool is_loading, bool is_swapping,
-                                                const std::string& pmodel) {
+  HttpReply unavailable_reply(bool busy) const {
     if (busy) {
       return HttpReply{503, "application/json",
                        R"({"error":{"message":"server_busy: HTTP worker capacity reached","type":"server_error","code":"server_busy"}})"};
+    }
+    bool is_loading = false;
+    bool is_swapping = false;
+    std::string pmodel;
+    {
+      std::lock_guard lk(state_mu);
+      is_loading = loading;
+      is_swapping = swapping;
+      pmodel = pending_model;
     }
     if (is_loading) {
       nlohmann::ordered_json j = {
@@ -728,25 +526,6 @@ struct HttpServer::Impl {
     }
     return HttpReply{503, "application/json",
                      R"({"error":{"message":"no model loaded; POST /v1/models/load first","type":"server_error","code":"no_model_loaded"}})"};
-  }
-
-  // Caller ALREADY holds `state_mu` (never re-locks non-recursive `state_mu`).
-  HttpReply unavailable_reply_locked(bool busy) const {
-    return unavailable_reply_from_state(busy, loading, swapping, pending_model);
-  }
-
-  HttpReply unavailable_reply(bool busy) const {
-    if (busy) return unavailable_reply_from_state(true, false, false, {});
-    bool is_loading = false;
-    bool is_swapping = false;
-    std::string pmodel;
-    {
-      std::lock_guard lk(state_mu);
-      is_loading = loading;
-      is_swapping = swapping;
-      pmodel = pending_model;
-    }
-    return unavailable_reply_from_state(false, is_loading, is_swapping, pmodel);
   }
 
   void routes() {
@@ -799,12 +578,16 @@ struct HttpServer::Impl {
           return httplib::Server::HandlerResponse::Handled;
         }
         const std::string origin_hdr = req.get_header_value("Origin");
-        if (!origin_hdr.empty() && !is_same_origin_request(origin_hdr, raw_host) &&
-            (c.cors_allow_origin.empty() || (c.cors_allow_origin != "*" && c.cors_allow_origin != origin_hdr))) {
-          res.status = 403;
-          res.set_content(R"json({"error":{"message":"cross-origin browser request blocked on unauthenticated localhost; pass --cors-allow-origin <origin> or --api-key <key> (with --host 0.0.0.0 if listening beyond loopback)","type":"invalid_request_error","param":null,"code":"forbidden_origin"}})json",
-                          "application/json");
-          return httplib::Server::HandlerResponse::Handled;
+        if (!origin_hdr.empty()) {
+          const bool same_orig = !raw_host.empty() && is_same_origin(origin_hdr, raw_host);
+          const bool cors_ok = !c.cors_allow_origin.empty() &&
+                               (c.cors_allow_origin == "*" || c.cors_allow_origin == origin_hdr);
+          if (!same_orig && !cors_ok) {
+            res.status = 403;
+            res.set_content(R"json({"error":{"message":"cross-origin browser request blocked on unauthenticated localhost; pass --cors-allow-origin <origin> or --api-key <key> (with --host 0.0.0.0 if listening beyond loopback)","type":"invalid_request_error","param":null,"code":"forbidden_origin"}})json",
+                            "application/json");
+            return httplib::Server::HandlerResponse::Handled;
+          }
         }
         // RFC 9112 §6.3: requests without Content-Length or Transfer-Encoding carry a 0-length body.
         const bool has_post_body = !req.body.empty() ||
@@ -843,19 +626,21 @@ struct HttpServer::Impl {
     auto post_gen = [this](bool chat) {
       return [this, chat](const httplib::Request& req, httplib::Response& res) {
         auto is_closed = req.is_connection_closed;
-        auto acq = acquire_api_for_model(req.body, /*allow_ollama_latest_tag=*/false, /*strict_single_model=*/false);
-        if (!acq.lease) {
-          if (acq.busy) res.set_header("Retry-After", "1");
-          reply(res, acq.err);
-          return;
+        Api::Result r;
+        std::shared_ptr<StreamLeaseGuard> sg;
+        {
+          bool busy = false;
+          auto lease = acquire_api(/*allow_during_drain=*/false, &busy);
+          if (!lease) {
+            if (busy) res.set_header("Retry-After", "1");
+            reply(res, unavailable_reply(busy));
+            return;
+          }
+          r = chat ? lease.api->chat(req.body, is_closed) : lease.api->completions(req.body, is_closed);
+          if (r.stream) sg = std::make_shared<StreamLeaseGuard>(std::move(lease));
         }
-        Api::Result r = chat ? acq.lease->api->chat(req.body, is_closed) : acq.lease->api->completions(req.body, is_closed);
-        if (r.stream) {
-          auto sg = std::make_shared<StreamCounterGuard>(active_streams);
-          stream(res, r, is_closed, std::move(sg), std::move(acq.lease));
-        } else {
-          reply(res, r.reply);
-        }
+        if (r.stream) stream(res, r, is_closed, std::move(sg));
+        else reply(res, r.reply);
       };
     };
     svr.Get("/", [](const httplib::Request& req, httplib::Response& res) {
@@ -877,90 +662,161 @@ struct HttpServer::Impl {
     });
     svr.Post("/v1/chat/completions", post_gen(true));
     svr.Post("/v1/completions", post_gen(false));
-    svr.Post("/v1/responses", [this](const httplib::Request& req, httplib::Response& res) {
+    auto wait_for_initial_load_and_lock_swap = [this]() -> std::unique_lock<std::mutex> {
+      while (true) {
+        {
+          std::unique_lock lk(state_mu);
+          load_cv.wait(lk, [this] { return !loading || shutting_down; });
+          // P1-9: NEVER acquire swap_mu while holding state_mu (strict global lock order: swap_mu BEFORE state_mu)!
+          if (shutting_down) return std::unique_lock<std::mutex>{};
+        }
+        std::unique_lock<std::mutex> slk(swap_mu);
+        std::lock_guard lk(state_mu);
+        if (shutting_down) return std::unique_lock<std::mutex>{};
+        if (!loading) return slk;
+      }
+    };
+    auto execute_swap_locked = [this](const std::string& swap_body, HttpServer::SwapFn& fn_copy) -> HttpReply {
+      struct SwapGuard {
+        Impl* self;
+        ~SwapGuard() {
+          std::lock_guard lk(self->state_mu);
+          self->swapping = false;
+        }
+      } sguard{this};
+      auto publish = [this](Api* next_api) {
+        std::unique_lock lk(state_mu);
+        if (!next_api) {
+          active_api = nullptr;
+          inflight_cv.wait(lk, [this] { return inflight == 0; });
+          cancel_api = nullptr;
+        } else if (!shutting_down) {
+          next_api->set_response_store(resp_store);
+          active_api = next_api;
+          cancel_api = next_api;
+          loading = false;
+          pending_model.clear();
+        }
+      };
+      try {
+        return fn_copy(swap_body, publish);
+      } catch (const std::exception& e) {
+        return HttpReply{500, "application/json", json_error(e.what(), "server_error")};
+      }
+    };
+    svr.Post("/v1/responses", [this, wait_for_initial_load_and_lock_swap, execute_swap_locked](
+                                  const httplib::Request& req, httplib::Response& res) {
       auto is_closed = req.is_connection_closed;
-      auto acq = acquire_api_for_model(req.body, /*allow_ollama_latest_tag=*/false, /*strict_single_model=*/true);
-      if (!acq.lease) {
-        if (acq.busy) res.set_header("Retry-After", "1");
-        reply(res, acq.err);
-        return;
+      // Optional Router Mode on-demand load/swap when requested model is in catalog (NEVER swaps on unknown models!).
+      std::string want_model;
+      try {
+        const auto j = nlohmann::json::parse(req.body);
+        if (j.is_object() && j.contains("model") && j["model"].is_string()) {
+          want_model = j["model"].get<std::string>();
+        }
+      } catch (...) {
       }
-      Api::ResponsesResult rr = acq.lease->api->responses(req.body, is_closed);
-      if (rr.stream) {
-        auto sg = std::make_shared<StreamCounterGuard>(active_streams);
-        stream_responses(res, rr, is_closed, std::move(sg), std::move(acq.lease));
-      } else {
-        reply(res, rr.reply);
+      if (!want_model.empty()) {
+        bool need_router_swap = false;
+        {
+          std::lock_guard lk(state_mu);
+          const bool active_matches = (active_api != nullptr && active_api->model_id() == want_model);
+          if (!active_matches && swap_fn) {
+            for (const auto& entry : catalog) {
+              if (entry.id == want_model) {
+                need_router_swap = true;
+                break;
+              }
+            }
+          }
+        }
+        if (need_router_swap) {
+          std::unique_lock slk = wait_for_initial_load_and_lock_swap();
+          if (!slk.owns_lock()) {
+            reply(res, HttpReply{503, "application/json", R"({"error":{"message":"server is shutting down","type":"server_error"}})"});
+            return;
+          }
+          HttpServer::SwapFn fn_copy;
+          bool already_loaded = false;
+          {
+            std::lock_guard lk(state_mu);
+            if (shutting_down) {
+              reply(res, HttpReply{503, "application/json", R"({"error":{"message":"server is shutting down","type":"server_error"}})"});
+              return;
+            }
+            if (active_api && active_api->model_id() == want_model) {
+              already_loaded = true;
+            } else {
+              fn_copy = swap_fn;
+              if (fn_copy) swapping = true;
+            }
+          }
+          if (!already_loaded && fn_copy) {
+            const HttpReply sr = execute_swap_locked(nlohmann::json{{"model", want_model}}.dump(), fn_copy);
+            if (sr.status != 200) {
+              reply(res, sr);
+              return;
+            }
+          }
+        }
       }
+      Api::ResponsesResult rr;
+      std::shared_ptr<StreamLeaseGuard> sg;
+      {
+        bool busy = false;
+        auto lease = acquire_api(/*allow_during_drain=*/false, &busy);
+        if (!lease) {
+          if (busy) res.set_header("Retry-After", "1");
+          reply(res, unavailable_reply(busy));
+          return;
+        }
+        rr = lease.api->responses(req.body, is_closed);
+        if (rr.stream) sg = std::make_shared<StreamLeaseGuard>(std::move(lease));
+      }
+      if (rr.stream) stream_responses(res, rr, is_closed, std::move(sg));
+      else reply(res, rr.reply);
     });
     svr.Get(R"(/v1/responses/(.+))", [this](const httplib::Request& req, httplib::Response& res) {
-      const std::string rid = req.matches[1];
-      if (shared_resp_store) {
-        HttpReply r = response_store_get(*shared_resp_store, rid);
-        if (r.status == 200) {
-          reply(res, r);
-          return;
-        }
-      }
-      auto lease = acquire_api();
-      if (lease) {
-        reply(res, lease.api->response_get(rid));
-        return;
-      }
-      reply(res, shared_resp_store ? response_store_get(*shared_resp_store, rid) : unavailable_reply(false));
+      reply(res, response_get_from_store(*resp_store, req.matches[1]));
     });
     svr.Delete(R"(/v1/responses/(.+))", [this](const httplib::Request& req, httplib::Response& res) {
-      const std::string rid = req.matches[1];
-      if (shared_resp_store) {
-        HttpReply r = response_store_delete(*shared_resp_store, rid);
-        if (r.status == 200) {
-          reply(res, r);
-          return;
-        }
-      }
-      auto lease = acquire_api();
-      if (lease) {
-        reply(res, lease.api->response_delete(rid));
-        return;
-      }
-      reply(res, shared_resp_store ? response_store_delete(*shared_resp_store, rid) : unavailable_reply(false));
+      reply(res, response_delete_from_store(*resp_store, req.matches[1]));
     });
     auto post_embed = [this](const httplib::Request& req, httplib::Response& res) {
       auto is_closed = req.is_connection_closed;
-      auto acq = acquire_api_for_model(req.body, /*allow_ollama_latest_tag=*/false, /*strict_single_model=*/false);
-      if (!acq.lease) {
-        if (acq.busy) res.set_header("Retry-After", "1");
-        reply(res, acq.err);
+      bool busy = false;
+      auto lease = acquire_api(/*allow_during_drain=*/false, &busy);
+      if (!lease) {
+        if (busy) res.set_header("Retry-After", "1");
+        reply(res, unavailable_reply(busy));
         return;
       }
-      reply(res, acq.lease->api->embeddings(req.body, is_closed));
+      reply(res, lease.api->embeddings(req.body, is_closed));
     };
     svr.Post("/v1/embeddings", post_embed);
     svr.Post("/embeddings", post_embed);
     svr.Post("/v1/messages", [this](const httplib::Request& req, httplib::Response& res) {
       auto is_closed = req.is_connection_closed;
-      auto acq = acquire_api_for_model(req.body, /*allow_ollama_latest_tag=*/false, /*strict_single_model=*/false);
-      if (!acq.lease) {
-        if (acq.busy) res.set_header("Retry-After", "1");
-        reply(res, acq.err);
-        return;
+      AnthropicResult ar;
+      std::shared_ptr<StreamLeaseGuard> sg;
+      {
+        bool busy = false;
+        auto lease = acquire_api(/*allow_during_drain=*/false, &busy);
+        if (!lease) {
+          if (busy) res.set_header("Retry-After", "1");
+          reply(res, unavailable_reply(busy));
+          return;
+        }
+        ar = anthropic_messages(*lease.api, req.body, lease.api->model_id(), is_closed);
+        if (ar.stream) sg = std::make_shared<StreamLeaseGuard>(std::move(lease));
       }
-      AnthropicResult ar = anthropic_messages(*acq.lease->api, req.body, acq.lease->api->model_id(), is_closed);
-      if (ar.stream) {
-        auto sg = std::make_shared<StreamCounterGuard>(active_streams);
-        stream_anthropic(res, ar, is_closed, std::move(sg), std::move(acq.lease));
-      } else {
-        reply(res, ar.reply);
-      }
+      if (ar.stream) stream_anthropic(res, ar, is_closed, std::move(sg));
+      else reply(res, ar.reply);
     });
     svr.Post("/v1/messages/count_tokens", [this](const httplib::Request& req, httplib::Response& res) {
-      auto acq = acquire_api_for_model(req.body, /*allow_ollama_latest_tag=*/false, /*strict_single_model=*/false);
-      if (!acq.lease) {
-        if (acq.busy) res.set_header("Retry-After", "1");
-        reply(res, acq.err);
-        return;
-      }
-      reply(res, anthropic_count_tokens(*acq.lease->api, req.body, acq.lease->api->model_id()));
+      auto lease = acquire_api();
+      if (!lease) { reply(res, unavailable_reply(false)); return; }
+      reply(res, anthropic_count_tokens(*lease.api, req.body, lease.api->model_id()));
     });
     svr.Get("/v1/models", [this](const httplib::Request&, httplib::Response& res) {
       auto lease = acquire_api(/*allow_during_drain=*/false, nullptr, /*exempt_overload=*/true);
@@ -981,32 +837,31 @@ struct HttpServer::Impl {
       for (const auto& entry : cat_copy) {
         const bool is_loaded = (!active_id.empty() && entry.id == active_id);
         if (is_loaded) saw_active = true;
-        arr.push_back(nlohmann::ordered_json::object({{"id", entry.id},
-                                                      {"object", "model"},
-                                                      {"created", now_ts},
-                                                      {"owned_by", CX_BRAND_SLUG},
-                                                      {"loaded", is_loaded}}));
+        arr.push_back({{"id", entry.id},
+                       {"object", "model"},
+                       {"created", now_ts},
+                       {"owned_by", "cudaxceed"},
+                       {"loaded", is_loaded}});
       }
       if (!active_id.empty() && !saw_active) {
-        // P1-3: Construct explicit single JSON object so `arr.insert` never hits initializer_list range overload!
-        nlohmann::ordered_json active_obj = nlohmann::ordered_json::object({{"id", active_id},
-                                                                            {"object", "model"},
-                                                                            {"created", now_ts},
-                                                                            {"owned_by", CX_BRAND_SLUG},
-                                                                            {"loaded", true}});
+        nlohmann::ordered_json active_obj = {{"id", active_id},
+                                             {"object", "model"},
+                                             {"created", now_ts},
+                                             {"owned_by", "cudaxceed"},
+                                             {"loaded", true}};
         arr.insert(arr.begin(), std::move(active_obj));
       }
       nlohmann::ordered_json out = {{"object", "list"}, {"data", std::move(arr)}};
       reply(res, HttpReply{200, "application/json", out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)});
     });
-    auto handle_swap_or_load = [this](const httplib::Request& req, httplib::Response& res) {
+    auto handle_swap_or_load = [this, wait_for_initial_load_and_lock_swap, execute_swap_locked](
+                                   const httplib::Request& req, httplib::Response& res) {
       std::unique_lock slk = wait_for_initial_load_and_lock_swap();
       if (!slk.owns_lock()) {
         reply(res, HttpReply{503, "application/json", R"({"error":{"message":"server is shutting down","type":"server_error"}})"});
         return;
       }
       HttpServer::SwapFn fn_copy;
-      std::vector<HttpModelEntry> cat_copy;
       {
         std::lock_guard lk(state_mu);
         if (shutting_down) {
@@ -1014,108 +869,37 @@ struct HttpServer::Impl {
           return;
         }
         fn_copy = swap_fn;
-        cat_copy = catalog;
+        if (fn_copy) swapping = true;
       }
       if (!fn_copy) {
         reply(res, HttpReply{501, "application/json", R"({"error":{"message":"model hot-swap not enabled on this server","type":"invalid_request_error"}})"});
         return;
       }
-      // Router Mode unknown-model guard: reject unknown model IDs with 404 BEFORE setting swapping=true or unloading live model!
-      if (!cat_copy.empty()) {
-        try {
-          check_json_nesting_depth(req.body);
-          const auto j = nlohmann::json::parse(req.body);
-          if (j.is_object() && j.contains("model") && j["model"].is_string()) {
-            const std::string want = j["model"].get<std::string>();
-            if (!want.empty()) {
-              bool found_in_cat = false;
-              for (const auto& entry : cat_copy) {
-                if (entry.id == want) {
-                  found_in_cat = true;
-                  break;
-                }
-              }
-              if (!found_in_cat) {
-                std::error_code ec;
-                const std::filesystem::path p(
-                    std::u8string_view(reinterpret_cast<const char8_t*>(want.data()), want.size()));
-                const bool exists_on_disk = std::filesystem::exists(p, ec) && !ec;
-                if (!exists_on_disk) {
-                  reply(res, HttpReply{404, "application/json",
-                                       json_error("model '" + want + "' not found in model catalog",
-                                                  "invalid_request_error", "model", "model_not_found")});
-                  return;
-                }
-              }
-            }
-          }
-        } catch (...) {
-          // Invalid JSON is handled cleanly by `fn_copy` with 400.
-        }
-      }
-      reply(res, execute_swap_locked(slk, req.body, std::move(fn_copy)));
+      reply(res, execute_swap_locked(req.body, fn_copy));
     };
     svr.Post("/v1/models/swap", handle_swap_or_load);
     svr.Post("/v1/models/load", handle_swap_or_load);
-    svr.Post("/v1/models/unload", [this](const httplib::Request& req, httplib::Response& res) {
-      std::string want_model;
-      if (!req.body.empty()) {
-        try {
-          check_json_nesting_depth(req.body);
-          const auto j = nlohmann::json::parse(req.body);
-          if (!j.is_object()) {
-            reply(res, HttpReply{400, "application/json", json_error("request body must be a JSON object", "invalid_request_error")});
-            return;
-          }
-          if (j.contains("model") && !j["model"].is_null()) {
-            if (!j["model"].is_string()) {
-              reply(res, HttpReply{400, "application/json", json_error("'model' must be a string", "invalid_request_error", "model")});
-              return;
-            }
-            want_model = j["model"].get<std::string>();
-          }
-        } catch (const std::exception& e) {
-          reply(res, HttpReply{400, "application/json", json_error(std::string("invalid JSON body: ") + e.what(), "invalid_request_error")});
-          return;
-        }
-      }
+    svr.Post("/v1/models/unload", [this, wait_for_initial_load_and_lock_swap](const httplib::Request&, httplib::Response& res) {
       std::unique_lock slk = wait_for_initial_load_and_lock_swap();
       if (!slk.owns_lock()) {
         reply(res, HttpReply{503, "application/json", R"({"error":{"message":"server is shutting down","type":"server_error"}})"});
         return;
       }
       HttpServer::UnloadFn fn_copy;
-      bool can_reload = false;
-      bool model_mismatch = false;
       {
         std::lock_guard lk(state_mu);
         if (shutting_down) {
           reply(res, HttpReply{503, "application/json", R"({"error":{"message":"server is shutting down","type":"server_error"}})"});
           return;
         }
-        fn_copy = unload_fn;
-        can_reload = static_cast<bool>(swap_fn);
-        if (fn_copy && can_reload && !want_model.empty()) {
-          if (!active_api || active_api->model_id() != want_model) {
-            model_mismatch = true;
-          }
+        // P1-6: Never allow unload without a reloadable swap_fn (would permanently brick the server)!
+        if (swap_fn && unload_fn) {
+          fn_copy = unload_fn;
+          swapping = true;
         }
-        if (fn_copy && can_reload && !model_mismatch) swapping = true;
       }
       if (!fn_copy) {
         reply(res, HttpReply{501, "application/json", R"({"error":{"message":"model unload not enabled on this server","type":"invalid_request_error"}})"});
-        return;
-      }
-      if (!can_reload) {
-        reply(res, HttpReply{501, "application/json",
-                             json_error("model unload requires model load/swap capability to avoid leaving the server unrecoverable",
-                                        "invalid_request_error")});
-        return;
-      }
-      if (model_mismatch) {
-        reply(res, HttpReply{404, "application/json",
-                             json_error("model '" + want_model + "' is not currently loaded",
-                                        "invalid_request_error", "model", "model_not_found")});
         return;
       }
       struct SwapGuard {
@@ -1134,6 +918,7 @@ struct HttpServer::Impl {
           loading = false;
           pending_model.clear();
         } else if (!shutting_down) {
+          next_api->set_response_store(resp_store);
           active_api = next_api;
           cancel_api = next_api;
         }
@@ -1163,7 +948,7 @@ struct HttpServer::Impl {
           nlohmann::ordered_json m = {{"id", entry.id},
                                       {"object", "model"},
                                       {"created", now_ts},
-                                      {"owned_by", CX_BRAND_SLUG},
+                                      {"owned_by", "cudaxceed"},
                                       {"loaded", false}};
           reply(res, HttpReply{200, "application/json", m.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)});
           return;
@@ -1204,14 +989,12 @@ struct HttpServer::Impl {
       bool is_loading = false;
       bool is_swapping = false;
       bool has_catalog = false;
-      bool has_swap = false;
       std::string pmodel;
       {
         std::lock_guard lk(state_mu);
         is_loading = loading;
         is_swapping = swapping;
         has_catalog = !catalog.empty();
-        has_swap = static_cast<bool>(swap_fn);
         pmodel = pending_model;
       }
       if (is_loading) {
@@ -1220,7 +1003,7 @@ struct HttpServer::Impl {
         reply(res, HttpReply{503, "application/json", j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)});
       } else if (is_swapping) {
         reply(res, HttpReply{503, "application/json", R"({"status":"swapping"})"});
-      } else if (has_catalog || has_swap) {
+      } else if (has_catalog) {
         reply(res, HttpReply{200, "application/json", R"({"status":"ok","loaded":false})"});
       } else {
         reply(res, HttpReply{503, "application/json", R"({"status":"swapping"})"});
@@ -1241,43 +1024,47 @@ struct HttpServer::Impl {
     auto ollama = [this](bool chat) {
       return [this, chat](const httplib::Request& req, httplib::Response& res) {
         auto is_closed = req.is_connection_closed;
-        auto acq = acquire_api_for_model(req.body, /*allow_ollama_latest_tag=*/true, /*strict_single_model=*/false);
-        if (!acq.lease) {
-          if (acq.busy) res.set_header("Retry-After", "1");
-          reply(res, acq.err);
-          return;
+        OllamaResult o;
+        std::shared_ptr<StreamLeaseGuard> sg;
+        {
+          bool busy = false;
+          auto lease = acquire_api(/*allow_during_drain=*/false, &busy);
+          if (!lease) {
+            if (busy) res.set_header("Retry-After", "1");
+            reply(res, unavailable_reply(busy));
+            return;
+          }
+          o = chat ? ollama_chat(*lease.api, req.body, lease.api->model_id(), is_closed)
+                   : ollama_generate(*lease.api, req.body, lease.api->model_id(), is_closed);
+          if (o.stream) sg = std::make_shared<StreamLeaseGuard>(std::move(lease));
         }
-        OllamaResult o = chat ? ollama_chat(*acq.lease->api, req.body, acq.lease->api->model_id(), is_closed)
-                              : ollama_generate(*acq.lease->api, req.body, acq.lease->api->model_id(), is_closed);
-        if (o.stream) {
-          auto sg = std::make_shared<StreamCounterGuard>(active_streams);
-          stream_lines(res, o, is_closed, std::move(sg), std::move(acq.lease));
-        } else {
-          reply(res, o.reply);
-        }
+        if (o.stream) stream_lines(res, o, is_closed, std::move(sg));
+        else reply(res, o.reply);
       };
     };
     svr.Post("/api/chat", ollama(true));
     svr.Post("/api/generate", ollama(false));
     svr.Post("/api/embed", [this](const httplib::Request& req, httplib::Response& res) {
       auto is_closed = req.is_connection_closed;
-      auto acq = acquire_api_for_model(req.body, /*allow_ollama_latest_tag=*/true, /*strict_single_model=*/false);
-      if (!acq.lease) {
-        if (acq.busy) res.set_header("Retry-After", "1");
-        reply(res, acq.err);
+      bool busy = false;
+      auto lease = acquire_api(/*allow_during_drain=*/false, &busy);
+      if (!lease) {
+        if (busy) res.set_header("Retry-After", "1");
+        reply(res, unavailable_reply(busy));
         return;
       }
-      reply(res, ollama_embed(*acq.lease->api, req.body, acq.lease->api->model_id(), is_closed));
+      reply(res, ollama_embed(*lease.api, req.body, lease.api->model_id(), is_closed));
     });
     svr.Post("/api/embeddings", [this](const httplib::Request& req, httplib::Response& res) {
       auto is_closed = req.is_connection_closed;
-      auto acq = acquire_api_for_model(req.body, /*allow_ollama_latest_tag=*/true, /*strict_single_model=*/false);
-      if (!acq.lease) {
-        if (acq.busy) res.set_header("Retry-After", "1");
-        reply(res, acq.err);
+      bool busy = false;
+      auto lease = acquire_api(/*allow_during_drain=*/false, &busy);
+      if (!lease) {
+        if (busy) res.set_header("Retry-After", "1");
+        reply(res, unavailable_reply(busy));
         return;
       }
-      reply(res, ollama_embeddings(*acq.lease->api, req.body, acq.lease->api->model_id(), is_closed));
+      reply(res, ollama_embeddings(*lease.api, req.body, lease.api->model_id(), is_closed));
     });
     svr.Get("/api/tags", [this](const httplib::Request&, httplib::Response& res) {
       auto lease = acquire_api(/*allow_during_drain=*/false, nullptr, /*exempt_overload=*/true);
@@ -1490,6 +1277,7 @@ bool HttpServer::load_initial_api(std::string pending_model,
     }
     std::lock_guard lk(impl_->state_mu);
     if (!impl_->shutting_down) {
+      api->set_response_store(impl_->resp_store);
       impl_->active_api = api;
       impl_->cancel_api = api;
     }
@@ -1508,6 +1296,7 @@ void HttpServer::publish_api(Api* api) {
       impl_->inflight_cv.wait(lk, [this] { return impl_->inflight == 0; });
       impl_->cancel_api = nullptr;
     } else if (!impl_->shutting_down) {
+      api->set_response_store(impl_->resp_store);
       impl_->active_api = api;
       impl_->cancel_api = api;
       impl_->loading = false;
@@ -1515,6 +1304,10 @@ void HttpServer::publish_api(Api* api) {
     }
   }
   if (api) impl_->load_cv.notify_all();
+}
+
+std::shared_ptr<ResponseStore> HttpServer::response_store() const {
+  return impl_->resp_store;
 }
 
 void HttpServer::set_model_catalog(std::vector<HttpModelEntry> catalog) {
@@ -1530,10 +1323,6 @@ void HttpServer::set_swap_handler(SwapFn fn) {
 void HttpServer::set_unload_handler(UnloadFn fn) {
   std::lock_guard lk(impl_->state_mu);
   impl_->unload_fn = std::move(fn);
-}
-
-std::shared_ptr<ResponseStore> HttpServer::response_store() const {
-  return impl_->shared_resp_store;
 }
 
 }  // namespace vx::serve

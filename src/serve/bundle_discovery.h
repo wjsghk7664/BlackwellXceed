@@ -1,7 +1,7 @@
 #pragma once
 // Self-contained host-only model bundle discovery, cache management (`vx list` / `vx rm`),
 // `--models-dir` Router Mode scanning, `.toml`/`.json` config loading, and Levenshtein CLI
-// typo suggestions for the unified BlackwellXceed server (`vx`).
+// typo suggestions for the unified CUDAXceed server (`vx`).
 // Intentionally has zero dependency on `src/dense/` so `CX_ENABLE_DENSE_MODELS=0` builds cleanly.
 
 #include <cstdint>
@@ -38,9 +38,9 @@ struct CachedServeModelInfo {
   int64_t modified_unix = 0;
 };
 
-// Default BlackwellXceed model cache directory:
-//   override_dir -> $VX_CACHE_DIR -> %LOCALAPPDATA%/BlackwellXceed/models (Win32)
-//   -> $XDG_CACHE_HOME/blackwellxceed/models or $HOME/.cache/blackwellxceed/models (POSIX).
+// Default CUDAXceed model cache directory:
+//   override_dir -> $VX_CACHE_DIR -> %LOCALAPPDATA%/CUDAXceed/models (Win32)
+//   -> $XDG_CACHE_HOME/cudaxceed/models or $HOME/.cache/cudaxceed/models (POSIX).
 std::filesystem::path default_vx_cache_dir(const std::filesystem::path& override_dir = {});
 
 // Auto-discover main model (.gguf single/split with completeness check, .fitq, or DS41 directory)

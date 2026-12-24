@@ -11,6 +11,16 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
 </p>
 
+
+<!-- XCEED_V1_CONVERGENCE_START -->
+> [!NOTE]
+> **v1.0.0 Ecosystem Convergence (`BlackwellXceed` · `vx`, `vx-serve`, `vx-prefill`, `vx-spec`, `vx-tier`)** — Synced from `CUDAXceed v1.0.0` SSOT for NVIDIA Blackwell (`sm_120a` RTX 50xx / PRO 6000 & `sm_121a` DGX Spark GB10).
+> - Synced 1:1 from **CUDAXceed v1.0.0 SSOT** with active `fork/profile.cmake` (`blackwell;ampere;portable` arch packs, `sm_120a` / ARM64 `sm_121a`). Local-only branch pending Blackwell MoE Vast.ai physical benchmarks.
+> - Unifies **5th-gen `NVFP4`/`MXFP4` (`m16n8k64.kind::mxf4nvf4`)** and **`MXFP8`** MoE kernels for Qwen4Exp, Mistral 5 (incl. Flash-422B ragged `ffn_exp_ff`), and DeepSeek-V4.1 with **Hyper Waves 1A–2**, **PR #58 `logprobs`**, `/v1/embeddings`, and full OpenAI/Ollama/Anthropic + Router serving.
+> - Includes the converged **Blackwell Dense/VLM v1.0.0** core (`pp_engine`, `kv_page_pool`, `gguf_writer`, `DGX Spark sm_121a`, `W4A4`/`NVFP4`/`MXFP8`, zero-spill `audit_ptxas_spills.py`).
+> - Verified on Linux GCC 13.3 `-Werror` (**27/27 CTest PASS**, 0 warnings).
+<!-- XCEED_V1_CONVERGENCE_END -->
+
 **BlackwellXceed** is a dedicated **MoE-only** fork of `CUDAXceed` engineered for peak throughput on **NVIDIA Blackwell (`sm_120a` RTX 5060–5090 & RTX PRO 6000 Blackwell 96 GB; `sm_121a` Grace Blackwell DGX Spark GB10 128 GB ARM64 UMA)** via 5th-generation block-scaled **`NVFP4`/`MXFP4` (`m16n8k64.kind::mxf4nvf4`)** and full-rate **`MXFP8` (`m16n8k32.kind::mxf8f6f4`)** Tensor Core kernels under **`vx` / `bx`** (`vx`, `bx`, `vx-serve`, `vx-prefill`, `vx-spec`, `vx-tier`). See [`profiles/blackwell/README.md`](profiles/blackwell/README.md) for SKU recipes and env toggles.
 
 Target MoE families (strict priority order; `sm_100a` B200/GB200 and `gemma4` MoE are non-priority):

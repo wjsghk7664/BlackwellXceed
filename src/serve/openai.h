@@ -30,13 +30,8 @@ class ChatTemplate;
 class VocabTrie;
 class ResponseStore;
 
-// Server-lifetime bounded LRU store for OpenAI Responses API (`POST /v1/responses`, `GET/DELETE /v1/responses/{id}`).
-// Pass the same `std::shared_ptr<ResponseStore>` into `ApiConfig::response_store` across model hot-swaps so stored
-// responses survive swaps and rollbacks (partitioned/verified by runtime `model_id`).
+// Creates a server-lifetime Responses API LRU store (shared across model hot-swaps, partitioned by model_id).
 std::shared_ptr<ResponseStore> make_response_store();
-struct HttpReply;
-HttpReply response_store_get(const ResponseStore& store, const std::string& id);
-HttpReply response_store_delete(ResponseStore& store, const std::string& id);
 
 // Rejects JSON payloads that exceed nesting depth, per-object key count, total object keys, or total JSON node limits
 // before ordered_json DOM construction (prevents O(n^2) ordered_map CPU amplification on wide shallow objects).
@@ -78,7 +73,7 @@ struct ApiConfig {
   int penalty_last_n = 64;          // server-default penalty lookback window (-1 = full history)
   // Optional path validator for runtime `POST /v1/lora` {"action":"load","path":...} (enforces --swap-dir / host policy).
   std::function<bool(const std::string& path, std::string& err_out)> validate_lora_path;
-  // Optional shared Responses API store (owned by HttpServer so state survives model swaps & rollbacks).
+  // Optional server-lifetime Responses API state store (shared across hot-swaps; null creates a private per-Api store).
   std::shared_ptr<ResponseStore> response_store;
 };
 
@@ -161,10 +156,14 @@ class Api {
   const std::string& model_id() const;
   ModelMeta model_meta() const;
   bool sleeping() const;
+  void set_response_store(std::shared_ptr<ResponseStore> store);
 
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+HttpReply response_get_from_store(ResponseStore& store, const std::string& id);
+HttpReply response_delete_from_store(ResponseStore& store, const std::string& id);
 
 }  // namespace vx::serve

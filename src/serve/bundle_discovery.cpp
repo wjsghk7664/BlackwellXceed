@@ -34,10 +34,10 @@
 #endif
 
 #ifndef CX_BRAND_NAME
-#define CX_BRAND_NAME "BlackwellXceed"
+#define CX_BRAND_NAME "CUDAXceed"
 #endif
 #ifndef CX_BRAND_SLUG
-#define CX_BRAND_SLUG "blackwellxceed"
+#define CX_BRAND_SLUG "cudaxceed"
 #endif
 
 namespace vx::serve {

@@ -11,6 +11,16 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
 </p>
 
+
+<!-- XCEED_V1_CONVERGENCE_START -->
+> [!NOTE]
+> **v1.0.0 생태계 통합 수렴 (`BlackwellXceed` · `vx`, `vx-serve`, `vx-prefill`, `vx-spec`, `vx-tier`)** — NVIDIA Blackwell (`sm_120a` RTX 50xx / PRO 6000 및 `sm_121a` DGX Spark GB10) 전용으로 `CUDAXceed v1.0.0` SSOT에서 동기화되었습니다.
+> - **CUDAXceed v1.0.0 SSOT**에서 `fork/profile.cmake`(`blackwell;ampere;portable` 팩, `sm_120a` / ARM64 `sm_121a`)로 1:1 동기화했습니다 (Blackwell MoE Vast.ai 실측 전 로컬 전용 브랜치).
+> - Qwen4Exp, Mistral 5(Flash-422B 가변 `ffn_exp_ff` 포함), DeepSeek-V4.1용 **5세대 `NVFP4`/`MXFP4`(`m16n8k64.kind::mxf4nvf4`)** 및 **`MXFP8`** 커널과 **Hyper Waves 1A–2**, **PR #58 `logprobs`**, `/v1/embeddings`, OpenAI/Ollama/Anthropic + Router 서빙을 통합했습니다.
+> - `pp_engine`, `kv_page_pool`, `gguf_writer`, `DGX Spark sm_121a`, `W4A4`/`NVFP4`/`MXFP8`, zero-spill `audit_ptxas_spills.py`가 포함된 **Blackwell Dense/VLM v1.0.0** 코어를 내장합니다.
+> - Linux GCC 13.3 `-Werror` **27/27 CTest PASS**(경고 0건) 검증 완료.
+<!-- XCEED_V1_CONVERGENCE_END -->
+
 **BlackwellXceed**는 **NVIDIA Blackwell(`sm_120a` RTX 5060–5090 · RTX PRO 6000 Blackwell 96 GB 및 `sm_121a` Grace Blackwell DGX Spark GB10 128 GB ARM64 UMA)**에서 초거대 MoE 추론 성능을 극대화하기 위해 `CUDAXceed`에서 분기한 **MoE 전용** 엔진입니다(`vx` + `bx` 호환 별칭 스위트). 5세대 블록 스케일 **`NVFP4`/`MXFP4`(`m16n8k64.kind::mxf4nvf4`)** 및 풀레이트 **`MXFP8`(`m16n8k32.kind::mxf8f6f4`)** 텐서코어 커널을 탑재합니다. 상세 하드웨어 레시피와 환경 변수는 [`profiles/blackwell/README.md`](profiles/blackwell/README.md)를 참고하세요.
 
 타깃 MoE 모델 우선순위 (`sm_100a` B200/GB200 및 `gemma4` MoE 비우선):
