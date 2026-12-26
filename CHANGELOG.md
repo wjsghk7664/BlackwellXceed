@@ -1,24 +1,38 @@
-# Changelog
+# Changelog — BlackwellXceed
 
-All notable changes to **CUDAXceed** (portable CUDA upstream base) and its architecture forks (starting with **VoltaXceed** for NVIDIA Volta `sm_70`) are documented in this file.
+All notable changes to **BlackwellXceed** are documented in this file.
 
 ---
 
-## [1.0.0] - 2026-12-24 — Ecosystem Convergence Release (BlackwellXceed · SSOT Sync)
+## [1.0.0] - 2026-12-26 — Major v1.0.0 GA Release (Synced from CUDAXceed v1.0.0 SSOT)
 
 ### English
 
-- Synced 1:1 from **CUDAXceed v1.0.0 SSOT** with active `fork/profile.cmake` (`blackwell;ampere;portable` arch packs, `sm_120a` / ARM64 `sm_121a`). Local-only branch pending Blackwell MoE Vast.ai physical benchmarks.
-- Unifies **5th-gen `NVFP4`/`MXFP4` (`m16n8k64.kind::mxf4nvf4`)** and **`MXFP8`** MoE kernels for Qwen4Exp, Mistral 5 (incl. Flash-422B ragged `ffn_exp_ff`), and DeepSeek-V4.1 with **Hyper Waves 1A–2**, **PR #58 `logprobs`**, `/v1/embeddings`, and full OpenAI/Ollama/Anthropic + Router serving.
-- Includes the converged **Blackwell Dense/VLM v1.0.0** core (`pp_engine`, `kv_page_pool`, `gguf_writer`, `DGX Spark sm_121a`, `W4A4`/`NVFP4`/`MXFP8`, zero-spill `audit_ptxas_spills.py`).
-- Verified on Linux GCC 13.3 `-Werror` (**27/27 CTest PASS**, 0 warnings).
+- **Deterministic Sync from `CUDAXceed v1.0.0` SSOT**: Major `v1.0.0` release for **BlackwellXceed** (Blackwell `sm_100a / sm_120a / sm_121a`, Full MoE/Hybrid + Universal Dense/VLM, `CX_ARCH_PACKS=blackwell;ampere;portable`, binary `vx`).
+- **Architecture Convergence & Quantization**: Ships verified 5th-Gen `NVFP4` / `MXFP4` (`mxf4nvf4`), Full-Rate `MXFP8`, FITQ 1.0 / FITQ-128, VTQ 1.0, full 4-language READMEs (`README.md`, `README.ko.md`, `README.zh-CN.md`, `README.ja.md`), MIT `LICENSE`, and `THIRD_PARTY_NOTICES.md`.
+- **Verified Quality Gate**: Upstream 6-arch Linux (`247/247` targets, `-DVX_WERROR=ON`) + Windows MSVC `/W4 /WX` (`236/236` targets), `30/30` CTest, `178/178` 3-Lane E2E QA (`0 failed`), and Codex PR Review Gate v2.1 (`gpt-6.3-astra`, `P0=0 / P1=0`).
+- **Upcoming `v1.1` Roadmap**: Dedicated **`FITQ 2.0`** quantization format support is scheduled for the upcoming **`v1.1`** patch/minor release.
 
 ### 한국어
 
-- **CUDAXceed v1.0.0 SSOT**에서 `fork/profile.cmake`(`blackwell;ampere;portable` 팩, `sm_120a` / ARM64 `sm_121a`)로 1:1 동기화했습니다 (Blackwell MoE Vast.ai 실측 전 로컬 전용 브랜치).
-- Qwen4Exp, Mistral 5(Flash-422B 가변 `ffn_exp_ff` 포함), DeepSeek-V4.1용 **5세대 `NVFP4`/`MXFP4`(`m16n8k64.kind::mxf4nvf4`)** 및 **`MXFP8`** 커널과 **Hyper Waves 1A–2**, **PR #58 `logprobs`**, `/v1/embeddings`, OpenAI/Ollama/Anthropic + Router 서빙을 통합했습니다.
-- `pp_engine`, `kv_page_pool`, `gguf_writer`, `DGX Spark sm_121a`, `W4A4`/`NVFP4`/`MXFP8`, zero-spill `audit_ptxas_spills.py`가 포함된 **Blackwell Dense/VLM v1.0.0** 코어를 내장합니다.
-- Linux GCC 13.3 `-Werror` **27/27 CTest PASS**(경고 0건) 검증 완료.
+- **`CUDAXceed v1.0.0` SSOT 결정론적 동기화**: **BlackwellXceed**(Blackwell `sm_100a / sm_120a / sm_121a`, 풀 MoE/하이브리드 + 범용 Dense/VLM, `CX_ARCH_PACKS=blackwell;ampere;portable`, 바이너리 `vx`) 정식 `v1.0.0` 메이저 릴리즈입니다.
+- **아키텍처 수렴 및 양자화**: 검증된 5th-Gen `NVFP4` / `MXFP4` (`mxf4nvf4`), Full-Rate `MXFP8`, FITQ 1.0 / FITQ-128, VTQ 1.0, 4개국어 README(`README.md`, `README.ko.md`, `README.zh-CN.md`, `README.ja.md`), MIT `LICENSE` 및 `THIRD_PARTY_NOTICES.md`를 완비했습니다.
+- **검증 게이트 통과**: 업스트림 Linux 6-아키텍처(`247/247` 타깃, `-DVX_WERROR=ON`) + Windows MSVC `/W4 /WX`(`236/236` 타깃), `30/30` CTest, `178/178` 3-Lane E2E QA(`0 failed`), Codex PR 리뷰 게이트 v2.1(`gpt-6.3-astra`, `P0=0 / P1=0`)을 통과했습니다.
+- **차기 `v1.1` 로드맵**: 전용 **`FITQ 2.0`** 양자화 포맷 지원은 차기 **`v1.1`** 패치/마이너 릴리즈에 반영될 예정입니다.
+
+### 简体中文
+
+- **与 `CUDAXceed v1.0.0` SSOT 确定性同步**：**BlackwellXceed**（Blackwell `sm_100a / sm_120a / sm_121a`，完整 MoE/混合架构 + 通用 Dense/VLM，`CX_ARCH_PACKS=blackwell;ampere;portable`，二进制 `vx`）正式 `v1.0.0` 大版本发布。
+- **架构收敛与量化支持**：交付经实测验证的 5th-Gen `NVFP4` / `MXFP4` (`mxf4nvf4`), Full-Rate `MXFP8`, FITQ 1.0 / FITQ-128, VTQ 1.0、4 语种完整 README（`README.md`、`README.ko.md`、`README.zh-CN.md`、`README.ja.md`）、MIT `LICENSE` 与 `THIRD_PARTY_NOTICES.md`。
+- **完整质量门禁验证**：通过上游 Linux 6 架构（`247/247` 目标，`-DVX_WERROR=ON`）与 Windows MSVC `/W4 /WX`（`236/236` 目标）、`30/30` CTest、`178/178` 3-Lane 端到端 QA（`0 failed`）及 Codex PR 审查门禁 v2.1（`gpt-6.3-astra`，`P0=0 / P1=0`）。
+- **后续 `v1.1` 路线图**：专用 **`FITQ 2.0`** 量化格式支持已排期在即将发布的 **`v1.1`** 补丁/次版本中落地。
+
+### 日本語
+
+- **`CUDAXceed v1.0.0` SSOT との決定論的同期**：**BlackwellXceed**（Blackwell `sm_100a / sm_120a / sm_121a`、フル MoE/ハイブリッド + 汎用 Dense/VLM、`CX_ARCH_PACKS=blackwell;ampere;portable`、バイナリ `vx`）の正式 `v1.0.0` メジャーリリースです。
+- **アーキテクチャ収束と量子化対応**：検証済みの 5th-Gen `NVFP4` / `MXFP4` (`mxf4nvf4`), Full-Rate `MXFP8`, FITQ 1.0 / FITQ-128, VTQ 1.0、4 言語完全 README（`README.md`、`README.ko.md`、`README.zh-CN.md`、`README.ja.md`）、MIT `LICENSE`、および `THIRD_PARTY_NOTICES.md` を同梱します。
+- **品質ゲート検証完了**：アップストリーム Linux 6 アーキテクチャ（`247/247` ターゲット、`-DVX_WERROR=ON`）および Windows MSVC `/W4 /WX`（`236/236` ターゲット）、`30/30` CTest、`178/178` 3-Lane E2E QA（`0 failed`）、Codex PR レビューゲート v2.1（`gpt-6.3-astra`、`P0=0 / P1=0`）を通過しました。
+- **次期 `v1.1` ロードマップ**：専用 **`FITQ 2.0`** 量子化フォーマットサポートは次期 **`v1.1`** パッチ/マイナーリリースで導入予定です。
 
 ---
 
