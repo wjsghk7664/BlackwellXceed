@@ -1,4 +1,5 @@
-name: Release
+# Auto-generated from CUDAXceed v1.0.1 SSOT via scripts/export_fork.py (blackwellxceed)
+name: Release (BlackwellXceed)
 
 on:
   push:
@@ -23,7 +24,7 @@ jobs:
       image: ubuntu:22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
       - name: Install build tools (Ubuntu 22.04 glibc 2.35 + GCC 13 + CMake 3.28+)
         env:
@@ -31,7 +32,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            ca-certificates software-properties-common gpg-agent ninja-build python3 python3-pip binutils
+            ca-certificates curl software-properties-common gpg-agent ninja-build python3 python3-pip binutils
           add-apt-repository -y ppa:ubuntu-toolchain-r/test
           apt-get update
           apt-get install -y --no-install-recommends g++-13
@@ -54,8 +55,6 @@ jobs:
         run: |
           for bin in build-host/vx build-host/vx-serve build-host/vx-spec; do
             test -x "$bin" || continue
-            echo "=== Dynamic deps of $bin ==="
-            ldd "$bin"
             if ldd "$bin" | grep -q 'libstdc++\.so'; then
               echo "ERROR: $bin dynamically links libstdc++.so" >&2
               exit 1
@@ -72,7 +71,7 @@ jobs:
           REL_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           SAFE_TAG="$(printf '%s' "${REL_TAG}" | tr -c 'A-Za-z0-9._-' '-')"
-          PKG="amperexceed-${SAFE_TAG}-linux-x86_64-host"
+          PKG="blackwellxceed-${SAFE_TAG}-linux-x86_64-host"
           cmake --install build-host --prefix "${PWD}/dist/${PKG}"
           tar -C "${PWD}/dist" -czf "${PKG}.tar.gz" "${PKG}"
           sha256sum "${PKG}.tar.gz" > "${PKG}.sha256"
@@ -82,18 +81,18 @@ jobs:
         with:
           name: release-host
           path: |
-            amperexceed-*-linux-x86_64-host.tar.gz
-            amperexceed-*-linux-x86_64-host.sha256
+            blackwellxceed-*-linux-x86_64-host.tar.gz
+            blackwellxceed-*-linux-x86_64-host.sha256
 
-  build-ampere:
-    name: Build Ampere sm_80+sm_86 CUDA 12.9 Tarball (Linux x86_64, glibc 2.35+)
+  build-cuda:
+    name: Build CUDA 12.9 Tarball (120a-real, Linux x86_64, glibc 2.35+)
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 180
     container:
       image: nvidia/cuda:12.9.1-devel-ubuntu22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
       - name: Install build tools (Ubuntu 22.04 glibc 2.35 + GCC 13 + CMake 3.28+)
         env:
@@ -101,34 +100,32 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            ca-certificates software-properties-common gpg-agent ninja-build python3 python3-pip binutils
+            ca-certificates curl software-properties-common gpg-agent ninja-build python3 python3-pip binutils
           add-apt-repository -y ppa:ubuntu-toolchain-r/test
           apt-get update
           apt-get install -y --no-install-recommends g++-13
           pip3 install --no-cache-dir "cmake>=3.28,<4.0"
 
-      - name: Configure & Build (Ampere sm_80+sm_86, WERROR, Portable glibc 2.35)
+      - name: Configure & Build (120a-real, WERROR, Portable glibc 2.35)
         run: |
           SHORT_SHA="$(printf '%s' "${GITHUB_SHA}" | cut -c1-12)"
-          cmake -S . -B build-ampere -G Ninja \
+          cmake -S . -B build-cuda -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_COMPILER=g++-13 \
             -DCMAKE_CUDA_HOST_COMPILER=g++-13 \
             -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
             -DVX_CUDA=ON \
-            -DCX_CUDA_ARCH="80-real;86-real" \
+            -DVX_CUDA_ARCH="120a-real" \
             -DVX_NVCC_THREADS=1 \
             -DVX_WERROR=ON \
             -DVX_GIT_SHA="${SHORT_SHA}"
-          cmake --build build-ampere -j 2
-          ctest --test-dir build-ampere --output-on-failure
+          cmake --build build-cuda -j 2
+          ctest --test-dir build-cuda --output-on-failure
 
       - name: Verify GLIBC <= 2.35 & Static libstdc++ Portability
         run: |
-          for bin in build-ampere/vx build-ampere/vx-serve build-ampere/vx-spec build-ampere/vx-prefill; do
+          for bin in build-cuda/vx build-cuda/vx-serve build-cuda/vx-spec build-cuda/vx-prefill build-cuda/vx-tier; do
             test -x "$bin" || continue
-            echo "=== Dynamic deps of $bin ==="
-            ldd "$bin"
             if ldd "$bin" | grep -q 'libstdc++\.so'; then
               echo "ERROR: $bin dynamically links libstdc++.so" >&2
               exit 1
@@ -140,29 +137,181 @@ jobs:
             fi
           done
 
-      - name: Package Ampere Tarball
+      - name: Package CUDA Tarball (cuda12.9-sm120a)
         env:
           REL_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           SAFE_TAG="$(printf '%s' "${REL_TAG}" | tr -c 'A-Za-z0-9._-' '-')"
-          PKG="amperexceed-${SAFE_TAG}-linux-x86_64-ampere-sm80-sm86-cuda12.9"
-          cmake --install build-ampere --prefix "${PWD}/dist/${PKG}"
+          PKG="blackwellxceed-${SAFE_TAG}-linux-x86_64-cuda12.9-sm120a"
+          cmake --install build-cuda --prefix "${PWD}/dist/${PKG}"
+          rm -rf build-cuda
           tar -C "${PWD}/dist" -czf "${PKG}.tar.gz" "${PKG}"
+          rm -rf "${PWD}/dist"
           sha256sum "${PKG}.tar.gz" > "${PKG}.sha256"
 
-      - name: Upload Ampere Artifact
+      - name: Upload CUDA Artifact (cuda12.9-sm120a)
         uses: actions/upload-artifact@v4
         with:
-          name: release-ampere
+          name: release-cuda12.9-sm120a
           path: |
-            amperexceed-*-linux-x86_64-ampere-sm80-sm86-cuda12.9.tar.gz
-            amperexceed-*-linux-x86_64-ampere-sm80-sm86-cuda12.9.sha256
+            blackwellxceed-*-linux-x86_64-cuda12.9-sm120a.tar.gz
+            blackwellxceed-*-linux-x86_64-cuda12.9-sm120a.sha256
+
+  build-windows:
+    name: Build Windows x64 Archive (${{ matrix.label }})
+    runs-on: windows-2022
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suffix: cuda12.9-sm120a
+            label: "CUDA 12.9 (120a-real)"
+            cuda: "ON"
+            archs: "120a-real"
+          - suffix: host
+            label: "Host-Only"
+            cuda: "OFF"
+            archs: ""
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Activate Visual Studio 2022 x64 MSVC toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ensure Ninja is installed
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install -y --no-progress ninja
+          }
+
+      - name: Install CUDA 12.9 Toolkit (minimal compiler & runtime dev)
+        if: matrix.cuda == 'ON'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cudaUrl = "https://developer.download.nvidia.com/compute/cuda/12.9.1/network_installers/cuda_12.9.1_windows_network.exe"
+          $installer = Join-Path $env:RUNNER_TEMP "cuda_12.9.1_windows_network.exe"
+          curl.exe -fsSL "$cudaUrl" -o "$installer"
+          $args = @("-s", "nvcc_12.9", "cudart_12.9", "cublas_dev_12.9", "cublas_12.9", "cccl_12.9", "crt_12.9", "curand_dev_12.9")
+          $p = Start-Process -FilePath $installer -ArgumentList $args -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "CUDA 12.9 installer exited with $($p.ExitCode)" }
+          $cudaRoot = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9"
+          if (-not (Test-Path "$cudaRoot\bin\nvcc.exe")) { throw "nvcc.exe not found under $cudaRoot" }
+          "$cudaRoot\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CUDA_PATH=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDAToolkit_ROOT=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Remove-Item -Force -ErrorAction SilentlyContinue $installer
+
+      - name: Configure, Build & Test (${{ matrix.label }}, /WX)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $shortSha = $env:GITHUB_SHA.Substring(0, [Math]::Min(12, $env:GITHUB_SHA.Length))
+          $cmakeArgs = @(
+            "-S", ".", "-B", "build-win", "-G", "Ninja",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DVX_CUDA=${{ matrix.cuda }}",
+            "-DVX_WERROR=ON",
+            "-DVX_GIT_SHA=$shortSha"
+          )
+          if ("${{ matrix.cuda }}" -eq "ON") {
+            $cmakeArgs += @("-DVX_CUDA_ARCH=${{ matrix.archs }}", "-DVX_NVCC_THREADS=1")
+          }
+          cmake @cmakeArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $jobs = if ("${{ matrix.cuda }}" -eq "ON") { 2 } else { 4 }
+          cmake --build build-win --parallel $jobs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build-win --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package Windows Zip Archive (${{ matrix.suffix }})
+        shell: pwsh
+        env:
+          REL_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $safeTag = ($env:REL_TAG -replace '[^A-Za-z0-9._-]', '-')
+          $pkg = "blackwellxceed-$safeTag-windows-x64-${{ matrix.suffix }}"
+          $stage = Join-Path $PWD "dist\$pkg"
+          cmake --install build-win --prefix "$stage"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -Recurse -Force build-win
+          Compress-Archive -Path "$stage" -DestinationPath "$pkg.zip" -CompressionLevel Optimal
+          Remove-Item -Recurse -Force dist
+          $hash = (Get-FileHash -Path "$pkg.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("$PWD\$pkg.sha256", "$hash  $pkg.zip`n", [System.Text.UTF8Encoding]::new($false))
+
+      - name: Upload Windows Artifact (${{ matrix.suffix }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-${{ matrix.suffix }}
+          path: |
+            blackwellxceed-*-windows-x64-${{ matrix.suffix }}.zip
+            blackwellxceed-*-windows-x64-${{ matrix.suffix }}.sha256
+
+  build-arm64:
+    name: Build ARM64 DGX Spark Tarball (sm_121a, CUDA 13.0)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install CUDA 13.0 SBSA Compiler & Runtime Dev (sm_121a)
+        run: |
+          set -euo pipefail
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build cuda-nvcc-13-0 cuda-cudart-dev-13-0 cuda-cccl-13-0 cuda-crt-13-0
+          echo "/usr/local/cuda-13.0/bin" >> "$GITHUB_PATH"
+          echo "CUDAToolkit_ROOT=/usr/local/cuda-13.0" >> "$GITHUB_ENV"
+
+      - name: Configure, Build & Test (ARM64 sm_121a, -Werror)
+        run: |
+          set -euo pipefail
+          SHORT_SHA="$(printf '%s' "${GITHUB_SHA}" | cut -c1-12)"
+          cmake -S . -B build-arm64 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DVX_CUDA=ON \
+            -DVX_CUDA_ARCH="121a-real" \
+            -DVX_WERROR=ON \
+            -DVX_GIT_SHA="${SHORT_SHA}"
+          cmake --build build-arm64 -j 2
+          ctest --test-dir build-arm64 --output-on-failure
+
+      - name: Package ARM64 Tarball
+        env:
+          REL_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          SAFE_TAG="$(printf '%s' "${REL_TAG}" | tr -c 'A-Za-z0-9._-' '-')"
+          PKG="blackwellxceed-${SAFE_TAG}-linux-arm64-cuda13.0-sm121a"
+          cmake --install build-arm64 --prefix "${PWD}/dist/${PKG}"
+          rm -rf build-arm64
+          tar -C "${PWD}/dist" -czf "${PKG}.tar.gz" "${PKG}"
+          rm -rf "${PWD}/dist"
+          sha256sum "${PKG}.tar.gz" > "${PKG}.sha256"
+
+      - name: Upload ARM64 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-arm64-sm121a
+          path: |
+            blackwellxceed-*-linux-arm64-cuda13.0-sm121a.tar.gz
+            blackwellxceed-*-linux-arm64-cuda13.0-sm121a.sha256
 
   publish-release:
     name: Publish GitHub Release Assets
-    needs: [build-host, build-ampere]
+    needs: [build-host, build-cuda, build-windows, build-arm64]
     runs-on: ubuntu-24.04
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
     permissions:
       contents: write
     steps:
@@ -175,18 +324,20 @@ jobs:
       - name: Combine SHA256SUMS.txt
         run: |
           cd release-assets
-          cat *.sha256 | sort > SHA256SUMS.txt
+          cat *.sha256 | tr -d '\r' | sort -k2,2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Upload assets to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          REL_TAG: ${{ github.ref_name }}
+          REL_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
+          shopt -s nullglob
+          ASSETS=(release-assets/*.tar.gz release-assets/*.zip release-assets/SHA256SUMS.txt)
           if gh release view "${REL_TAG}" >/dev/null 2>&1; then
-            gh release upload "${REL_TAG}" release-assets/*.tar.gz release-assets/SHA256SUMS.txt --clobber
+            gh release upload "${REL_TAG}" "${ASSETS[@]}" --clobber
           else
-            gh release create "${REL_TAG}" release-assets/*.tar.gz release-assets/SHA256SUMS.txt \
-              --verify-tag --title "AmpereXceed ${REL_TAG}" --generate-notes
+            gh release create "${REL_TAG}" "${ASSETS[@]}" \
+              --verify-tag --title "BlackwellXceed ${REL_TAG}" --generate-notes
           fi
